@@ -1992,7 +1992,9 @@ func (r *Repository) ResolveRevision(in plumbing.Revision) (*plumbing.Hash, erro
 				commit = c
 			}
 		case revision.CaretReg:
-			history := object.NewCommitPreorderIter(commit, nil, nil)
+			// Git looks for the match in committer date order, not depth
+			// first, see get_oid_oneline in object-name.c.
+			history := object.NewCommitIterCTime(commit, nil, nil)
 
 			re := item.Regexp
 			negate := item.Negate
