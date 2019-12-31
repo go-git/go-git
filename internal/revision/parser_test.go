@@ -138,6 +138,17 @@ func (s *ParserSuite) TestParseWithValidExpression() {
 			Ref("v0.99.8"),
 			CaretType{"tag"},
 		},
+		"v0.99.8^{}^": []Revisioner{
+			Ref("v0.99.8"),
+			CaretType{"tag"},
+			CaretPath{1},
+		},
+		"v0.99.8^{}~2^{commit}": []Revisioner{
+			Ref("v0.99.8"),
+			CaretType{"tag"},
+			TildePath{2},
+			CaretType{"commit"},
+		},
 		"HEAD^{/fix nasty bug}": []Revisioner{
 			Ref("HEAD"),
 			CaretReg{regexp.MustCompile("fix nasty bug"), false},

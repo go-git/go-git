@@ -401,6 +401,10 @@ func (p *Parser) parseCaretBraces() (Revisioner, error) {
 		case tok == word && nextTok == cbrace && (lit == "commit" || lit == "tree" || lit == "blob" || lit == "tag" || lit == "object"):
 			return CaretType{lit}, nil
 		case re == "" && tok == cbrace:
+			// nextTok is the token after the closing brace. Hand it back
+			// so that the suffix that follows, as in `HEAD^{}^`, is parsed.
+			p.unscan()
+
 			return CaretType{"tag"}, nil
 		case re == "" && tok == emark && nextTok == emark:
 			re += lit
