@@ -89,6 +89,13 @@ const (
 	// a reference that fails to store, but one only go-git can move, that
 	// git reports as unlockable whenever something finally tries.
 	maxRefLeafLen = maxRefComponentLen - len(refLockSuffix)
+
+	// maxHeadRefSize is how much of HEAD is examined. A longer file is
+	// accepted, as Git accepts it.
+	maxHeadRefSize = 255
+
+	// maxCommonDirSize limits allocation when reading a commondir file.
+	maxCommonDirSize = 1 << 20
 )
 
 var (
@@ -120,6 +127,9 @@ var (
 	// resolve outside the modules/ subtree, mirroring canonical Git's
 	// "ignoring suspicious submodule name" defence.
 	ErrModuleNameEscape = errors.New("submodule name escapes modules/ directory")
+	// ErrModuleGitDirNested is wrapped by the error returned by [DotGit.Module]
+	// when a submodule's Git directory is inside another submodule's Git directory.
+	ErrModuleGitDirNested = errors.New("submodule git dir is inside another submodule's git dir")
 	// ErrReferenceNameEscape is returned when a reference name fails the
 	// filesystem storage's name checks. Reads and deletes require a safe path;
 	// writes also require a valid reference name. These errors also wrap
@@ -2018,18 +2028,21 @@ func (d *DotGit) PackRefs() (err error) {
 	return nil
 }
 
-// Module return a billy.Filesystem pointing to the module folder
+// Module returns a filesystem rooted at the named submodule's Git directory.
 //
-// As a defence in depth against submodule name path traversal,
-// refuse names whose joined path leaves the modules/ subtree once
-// cleaned. The config-layer parser also validates submodule names,
-// but Module may be reached from any caller that constructs a
-// Submodule struct programmatically and so bypasses the parser.
+// It returns [ErrModuleNameEscape] if the joined path leaves the modules
+// directory, or an error wrapping [ErrModuleGitDirNested] if a proper prefix
+// of the name identifies another submodule's Git directory. It also returns
+// an error if a prefix's commondir file is empty, unreadable, larger than
+// 1 MiB, or resolves outside the filesystem.
 //
-// path.Clean does not account for filesystem-specific aliases of the
-// current or the parent directory, so the name is checked with
-// pathutil.ValidStorageName, as the config layer checks it, before the
-// path is constructed.
+// Names may contain separators. Nesting is checked on every call, so a name
+// may be refused after a prefix becomes a Git directory. Names without
+// separators require no such check.
+//
+// The name is checked with pathutil.ValidStorageName, as the config layer
+// checks it, before the path is constructed: path.Clean does not account
+// for filesystem-specific aliases of the current or the parent directory.
 func (d *DotGit) Module(name string) (billy.Filesystem, error) {
 	if err := d.checkModuleName(name, runtime.GOOS == "windows"); err != nil {
 		return nil, err
@@ -2039,6 +2052,11 @@ func (d *DotGit) Module(name string) (billy.Filesystem, error) {
 	if cleaned != modulePath && !strings.HasPrefix(cleaned, modulePath+"/") {
 		return nil, ErrModuleNameEscape
 	}
+
+	if err := d.checkModuleGitDirNesting(cleaned); err != nil {
+		return nil, err
+	}
+
 	return d.fs.Chroot(p)
 }
 

@@ -117,6 +117,355 @@ func (s *SuiteDotGit) TestModuleAcceptsBenignNames() {
 	}
 }
 
+func (s *SuiteDotGit) initModule(d *DotGit, name string) billy.Filesystem {
+	s.T().Helper()
+
+	fs, err := d.Module(name)
+	s.Require().NoError(err)
+	s.Require().NoError(New(fs).Initialize())
+	s.Require().NoError(util.WriteFile(fs, "HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+	return fs
+}
+
+func (s *SuiteDotGit) TestModuleRejectsNameNestedInAnotherGitDir() {
+	// These names collide with another module's metadata or nested submodule.
+	for _, name := range []string{"lib/refs/heads", "lib/packed-refs", "lib/refs", "lib/modules/x"} {
+		s.Run(name, func() {
+			d := New(s.EmptyFS())
+			s.initModule(d, "lib")
+
+			_, err := d.Module(name)
+			s.ErrorIs(err, ErrModuleGitDirNested)
+		})
+	}
+}
+
+// statErrorFS fails Stat of one path with err.
+type statErrorFS struct {
+	billy.Filesystem
+	path string
+	err  error
+}
+
+func (fs *statErrorFS) Stat(name string) (os.FileInfo, error) {
+	if filepath.ToSlash(name) == fs.path {
+		return nil, &os.PathError{Op: "stat", Path: name, Err: fs.err}
+	}
+	return fs.Filesystem.Stat(name)
+}
+
+// TestModuleNestingFailsClosedOnUncheckableEntry covers an objects or refs
+// entry of a prefix without commondir that cannot be checked for a reason
+// other than its absence. Git may still find the prefix a Git directory, so
+// the nesting is refused with the error rather than accepted.
+func (s *SuiteDotGit) TestModuleNestingFailsClosedOnUncheckableEntry() {
+	for _, entry := range []string{"objects", "refs"} {
+		s.Run(entry, func() {
+			fs := &statErrorFS{Filesystem: s.EmptyFS(), path: "modules/lib/" + entry, err: os.ErrPermission}
+			d := New(fs)
+			s.initModule(d, "lib")
+
+			_, err := d.Module("lib/hooks")
+			s.Require().ErrorIs(err, os.ErrPermission)
+			s.NotErrorIs(err, ErrModuleGitDirNested)
+			s.Contains(err.Error(), fmt.Sprintf("%q", filepath.Join("modules", "lib", entry)))
+		})
+	}
+}
+
+// A prefix of the name that cannot be examined for a reason other than its
+// absence refuses the name, as it may be a Git directory.
+func (s *SuiteDotGit) TestModuleNestingFailsClosedOnUncheckablePrefix() {
+	fs := &statErrorFS{Filesystem: s.EmptyFS(), path: "modules/lib", err: os.ErrPermission}
+	d := New(fs)
+	s.initModule(d, "lib")
+
+	_, err := d.Module("lib/hooks")
+	s.Require().ErrorIs(err, os.ErrPermission)
+	s.NotErrorIs(err, ErrModuleGitDirNested)
+	s.Contains(err.Error(), "modules/lib")
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithSymlinkHead() {
+	// A target spelled with a backslash is a reference where that is the path
+	// separator, and an ordinary file name everywhere else. Targets written
+	// with a slash reach Windows in this form, as billy stores them with the
+	// host path separator.
+	var backslashSeparated error
+	if filepath.Separator == '\\' {
+		backslashSeparated = ErrModuleGitDirNested
+	}
+	tests := []struct {
+		name    string
+		target  string
+		wantErr error
+	}{
+		{name: "unborn branch", target: "refs/heads/master", wantErr: ErrModuleGitDirNested},
+		{name: "outside refs", target: "../HEAD"},
+		{name: "host separators", target: `refs\heads\master`, wantErr: backslashSeparated},
+	}
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			d := New(s.EmptyFS())
+			fs := s.initModule(d, "lib")
+			s.Require().NoError(fs.Remove("HEAD"))
+			s.Require().NoError(fs.Symlink(tc.target, "HEAD"))
+
+			_, err := d.Module("lib/refs/heads")
+			s.ErrorIs(err, tc.wantErr)
+		})
+	}
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithCommonDir() {
+	tests := []struct {
+		name      string
+		directory string
+		contents  string
+	}{
+		{name: "relative", directory: "common", contents: "../../common\n"},
+		{name: "absolute", directory: "common", contents: "/common\n"},
+		{name: "CRLF", directory: "common", contents: "../../common\r\n"},
+		{name: "trailing space", directory: "common ", contents: "../../common \r\n"},
+		{name: "absolute trailing space", directory: "common ", contents: "/common \r\n"},
+		{name: "NUL terminated", directory: "modules/lib", contents: ".\x00ignored\n"},
+	}
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			fs := s.EmptyFS()
+			common, err := fs.Chroot(tc.directory)
+			s.Require().NoError(err)
+			s.Require().NoError(New(common).Initialize())
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", []byte(tc.contents), 0o644))
+
+			_, err = New(fs).Module("lib/refs/heads")
+			s.ErrorIs(err, ErrModuleGitDirNested)
+		})
+	}
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithCommonDirOnDisk() {
+	tests := []struct {
+		name              string
+		relativeRoot      bool
+		absoluteCommonDir bool
+	}{
+		{name: "absolute root and relative common directory"},
+		{name: "absolute root and absolute common directory", absoluteCommonDir: true},
+		{name: "relative root and relative common directory", relativeRoot: true},
+		{name: "relative root and absolute common directory", relativeRoot: true, absoluteCommonDir: true},
+	}
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			root := s.T().TempDir()
+			if tc.relativeRoot {
+				// The temporary directory may be on another volume than the
+				// working directory, leaving no relative path between them.
+				// Create the root below the working directory instead.
+				dir, err := os.MkdirTemp(".", "dotgit")
+				s.Require().NoError(err)
+				s.T().Cleanup(func() { s.NoError(os.RemoveAll(dir)) })
+				root = dir
+			}
+			commonPath := "../../common"
+			if tc.absoluteCommonDir {
+				absRoot, err := filepath.Abs(root)
+				s.Require().NoError(err)
+				commonPath = filepath.Join(absRoot, "common")
+			}
+			fs := osfs.New(root)
+			common, err := fs.Chroot("common")
+			s.Require().NoError(err)
+			s.Require().NoError(New(common).Initialize())
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", []byte(commonPath+"\r\n"), 0o644))
+
+			_, err = New(fs).Module("lib/refs/heads")
+			s.ErrorIs(err, ErrModuleGitDirNested)
+		})
+	}
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithInvalidCommonDir() {
+	tests := []struct {
+		name     string
+		contents string
+	}{
+		{name: "empty"},
+		{name: "outside filesystem", contents: "../../../outside"},
+		{name: "oversized", contents: strings.Repeat("x", (1<<20)+1)},
+	}
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			fs := s.EmptyFS()
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", []byte(tc.contents), 0o644))
+
+			_, err := New(fs).Module("lib/refs/heads")
+			s.Error(err)
+		})
+	}
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithDanglingCommonDirSymlink() {
+	if runtime.GOOS == "windows" {
+		s.T().Skip("symlink creation is privileged on windows")
+	}
+
+	// Git does not take a directory whose commondir is a symlink to nothing
+	// for a Git directory, though it holds objects and refs.
+	fs := osfs.New(s.T().TempDir())
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+	s.Require().NoError(fs.Symlink("missing", "modules/lib/commondir"))
+
+	_, err := New(fs).Module("lib/refs/heads")
+	s.Require().Error(err)
+	s.NotErrorIs(err, ErrModuleGitDirNested)
+}
+
+// A commondir naming a file has no objects or refs, so the prefix is not a
+// Git directory, as Git finds it.
+func (s *SuiteDotGit) TestModuleNestingWithCommonDirNamingAFile() {
+	fs := osfs.New(s.T().TempDir())
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/file", []byte("file"), 0o644))
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", []byte("file"), 0o644))
+
+	_, err := New(fs).Module("lib/refs/heads")
+	s.NoError(err)
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithCommonDirOutsideFilesystem() {
+	fs := osfs.New(s.T().TempDir())
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+	target := filepath.Join(fs.Root(), "..", "outside")
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", []byte(target), 0o644))
+
+	_, err := New(fs).Module("lib/refs/heads")
+	s.Error(err)
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithCommonDirThroughSymlink() {
+	if runtime.GOOS == "windows" {
+		s.T().Skip("symlink creation is privileged on windows")
+	}
+
+	// The containment check reads the commondir text, where nothing
+	// leaves the filesystem. A symlink puts the escape in the path
+	// instead, where only resolving it can find it.
+	outside := s.T().TempDir()
+	s.Require().NoError(New(osfs.New(outside)).Initialize())
+
+	fs := osfs.New(s.T().TempDir())
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", []byte("link\n"), 0o644))
+	s.Require().NoError(fs.Symlink(outside, "modules/lib/link"))
+
+	_, err := New(fs).Module("lib/refs/heads")
+	s.Error(err)
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithNonDirectoryObjectsAndRefs() {
+	for _, mode := range []os.FileMode{0o644, 0o755} {
+		s.Run(mode.String(), func() {
+			fs := s.EmptyFS()
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/objects", []byte("not a directory\n"), mode))
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/refs", []byte("not a directory\n"), mode))
+
+			_, err := New(fs).Module("lib/refs/heads")
+			s.ErrorIs(err, ErrModuleGitDirNested)
+		})
+	}
+}
+
+func (s *SuiteDotGit) TestModuleNestingWithCommonDirReadError() {
+	fs := s.EmptyFS()
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+	s.Require().NoError(fs.MkdirAll("modules/lib/commondir", 0o755))
+
+	_, err := New(fs).Module("lib/refs/heads")
+	s.Error(err)
+}
+
+func (s *SuiteDotGit) TestModuleRejectsNestingOnceOuterModuleExists() {
+	d := New(s.EmptyFS())
+	s.initModule(d, "lib/refs/heads")
+	s.initModule(d, "lib")
+
+	_, err := d.Module("lib/refs/heads")
+	s.ErrorIs(err, ErrModuleGitDirNested)
+}
+
+func (s *SuiteDotGit) TestModuleAcceptsSlashNamesOnRepeatAccess() {
+	d := New(s.EmptyFS())
+	s.initModule(d, "lib/foo")
+
+	for _, name := range []string{"lib/foo", "lib/bar", "deps/x"} {
+		_, err := d.Module(name)
+		s.NoError(err, "name %q", name)
+	}
+}
+
+func (s *SuiteDotGit) TestModuleAcceptsNestingUnderIncompleteGitDir() {
+	tests := []struct {
+		name     string
+		path     string
+		contents []byte
+	}{
+		{name: "no HEAD", path: "HEAD"},
+		{name: "invalid HEAD", path: "HEAD", contents: []byte("master\n")},
+		{name: "no objects directory", path: "objects"},
+		{name: "no refs directory", path: "refs"},
+		{name: "missing common directory", path: "commondir", contents: []byte("missing\n")},
+	}
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			d := New(s.EmptyFS())
+			fs := s.initModule(d, "lib")
+			s.Require().NoError(util.RemoveAll(fs, tc.path))
+			if tc.contents != nil {
+				s.Require().NoError(util.WriteFile(fs, tc.path, tc.contents, 0o644))
+			}
+
+			_, err := d.Module("lib/refs/heads")
+			s.NoError(err)
+		})
+	}
+}
+
+type countingFS struct {
+	billy.Filesystem
+	probes int
+}
+
+func (c *countingFS) Stat(path string) (fs.FileInfo, error) {
+	c.probes++
+	return c.Filesystem.Stat(path)
+}
+
+func (c *countingFS) Lstat(path string) (fs.FileInfo, error) {
+	c.probes++
+	return c.Filesystem.Lstat(path)
+}
+
+func (c *countingFS) Open(path string) (billy.File, error) {
+	c.probes++
+	return c.Filesystem.Open(path)
+}
+
+func (s *SuiteDotGit) TestModuleDoesNotProbeForSeparatorFreeNames() {
+	fs := &countingFS{Filesystem: s.EmptyFS()}
+	d := New(fs)
+	s.initModule(d, "lib")
+	fs.probes = 0
+
+	_, err := d.Module("lib")
+	s.Require().NoError(err)
+	s.Zero(fs.probes)
+}
+
 func (s *SuiteDotGit) TestReferenceNameRejectsEscapingNames() {
 	d := New(s.EmptyFS())
 	s.Require().NoError(d.Initialize())
@@ -2426,4 +2775,18 @@ func (s *SuiteDotGit) TestModuleRejectsRootShapedNames() {
 		_, err := d.Module(n)
 		s.ErrorIs(err, ErrModuleNameEscape, "name %q", n)
 	}
+}
+
+// An error from deciding whether a prefix is a Git directory names the
+// prefix that was being checked, as the error of an unexaminable prefix
+// does.
+func (s *SuiteDotGit) TestModuleNestingGitDirErrorNamesPrefix() {
+	fs := memfs.New()
+	s.initModule(New(fs), "lib")
+	s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", nil, 0o644))
+
+	_, err := New(fs).Module("lib/sub")
+	s.Require().Error(err)
+	s.NotErrorIs(err, ErrModuleGitDirNested)
+	s.Contains(err.Error(), `check "modules/lib": `)
 }
