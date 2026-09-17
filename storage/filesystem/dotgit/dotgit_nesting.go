@@ -38,17 +38,17 @@ func (d *DotGit) checkModuleGitDirNesting(gitdir string) error {
 		case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ENAMETOOLONG):
 			return nil
 		case err != nil:
-			return fmt.Errorf("check %q: %w", prefix, err)
+			return fmt.Errorf("check %q: %w", elide(prefix), err)
 		case !fi.IsDir():
 			return nil
 		}
 
 		nested, err := d.isGitDir(prefix)
 		if err != nil {
-			return fmt.Errorf("check %q: %w", prefix, err)
+			return fmt.Errorf("check %q: %w", elide(prefix), err)
 		}
 		if nested {
-			return fmt.Errorf("%w: %q", ErrModuleGitDirNested, prefix)
+			return fmt.Errorf("%w: %q", ErrModuleGitDirNested, elide(prefix))
 		}
 	}
 
@@ -73,27 +73,27 @@ func (d *DotGit) isGitDir(p string) (bool, error) {
 	switch _, err := d.fs.Lstat(commonFile); {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		return false, fmt.Errorf("examine commondir %q: %w", commonFile, err)
+		return false, fmt.Errorf("examine commondir %q: %w", elide(commonFile), err)
 	default:
 		fi, err := d.fs.Stat(commonFile)
 		if err != nil {
-			return false, fmt.Errorf("examine commondir %q: %w", commonFile, err)
+			return false, fmt.Errorf("examine commondir %q: %w", elide(commonFile), err)
 		}
 		if !fi.Mode().IsRegular() {
-			return false, fmt.Errorf("commondir %q is not a regular file", commonFile)
+			return false, fmt.Errorf("commondir %q is not a regular file", elide(commonFile))
 		}
 
 		f, err := d.fs.Open(commonFile)
 		if err != nil {
-			return false, fmt.Errorf("read commondir %q: %w", commonFile, err)
+			return false, fmt.Errorf("read commondir %q: %w", elide(commonFile), err)
 		}
 		content, err := io.ReadAll(io.LimitReader(f, maxCommonDirSize+1))
 		_ = f.Close()
 		if err != nil {
-			return false, fmt.Errorf("read commondir %q: %w", commonFile, err)
+			return false, fmt.Errorf("read commondir %q: %w", elide(commonFile), err)
 		}
 		if len(content) > maxCommonDirSize {
-			return false, fmt.Errorf("commondir %q exceeds %d bytes", commonFile, maxCommonDirSize)
+			return false, fmt.Errorf("commondir %q exceeds %d bytes", elide(commonFile), maxCommonDirSize)
 		}
 
 		content = bytes.TrimRight(content, "\r\n")
@@ -101,7 +101,7 @@ func (d *DotGit) isGitDir(p string) (bool, error) {
 			content = content[:i]
 		}
 		if len(content) == 0 {
-			return false, fmt.Errorf("commondir %q is empty", commonFile)
+			return false, fmt.Errorf("commondir %q is empty", elide(commonFile))
 		}
 
 		if fsys, root, err = d.resolveCommonDir(p, string(content)); err != nil {
@@ -111,7 +111,7 @@ func (d *DotGit) isGitDir(p string) (bool, error) {
 		case errors.Is(err, os.ErrNotExist):
 			return false, nil
 		case err != nil:
-			return false, fmt.Errorf("examine %q: %w", root, err)
+			return false, fmt.Errorf("examine %q: %w", elide(root), err)
 		case !fi.IsDir():
 			return false, nil
 		}
@@ -124,7 +124,7 @@ func (d *DotGit) isGitDir(p string) (bool, error) {
 		case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 			return false, nil
 		case err != nil:
-			return false, fmt.Errorf("examine %q: %w", name, err)
+			return false, fmt.Errorf("examine %q: %w", elide(name), err)
 		}
 	}
 
