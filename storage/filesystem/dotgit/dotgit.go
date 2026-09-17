@@ -94,7 +94,8 @@ const (
 	// accepted, as Git accepts it.
 	maxHeadRefSize = 255
 
-	// maxCommonDirSize limits allocation when reading a commondir file.
+	// maxCommonDirSize bounds commondir reads. Oversized files are rejected;
+	// truncating a path could redirect the check to a different directory.
 	maxCommonDirSize = 1 << 20
 )
 
@@ -2033,9 +2034,9 @@ func (d *DotGit) PackRefs() (err error) {
 // It returns [ErrModuleNameEscape] if the joined path leaves the modules
 // directory, or an error wrapping [ErrModuleGitDirNested] if a proper prefix
 // of the name identifies another submodule's Git directory. It also returns
-// an error if a prefix's commondir file is empty, unreadable, larger than
-// 1 MiB, resolves outside the filesystem, or names a path this cannot resolve
-// the way Git does.
+// an error if a prefix's commondir file is empty, unreadable, not a regular
+// file, or larger than 1 MiB, or if its path cannot be resolved within the
+// filesystem with Git's path semantics.
 //
 // Names may contain separators. Nesting is checked on every call, so a name
 // may be refused after a prefix becomes a Git directory. Names without
@@ -2045,6 +2046,7 @@ func (d *DotGit) PackRefs() (err error) {
 // checks it, before the path is constructed: path.Clean does not account
 // for filesystem-specific aliases of the current or the parent directory.
 func (d *DotGit) Module(name string) (billy.Filesystem, error) {
+	// Callers constructing config.Submodule values may bypass validation.
 	if err := d.checkModuleName(name, runtime.GOOS == "windows"); err != nil {
 		return nil, err
 	}
@@ -2152,7 +2154,7 @@ func (d *DotGit) resolveRelativeCommonDir(p, common string) (string, error) {
 	}
 
 	if slashed := filepath.ToSlash(p); slashed != "" && slashed != "." {
-		for _, segment := range strings.Split(slashed, "/") {
+		for segment := range strings.SplitSeq(slashed, "/") {
 			descend(segment)
 		}
 	}
