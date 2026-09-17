@@ -7,12 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
-
-	"github.com/go-git/go-billy/v6"
 )
 
 // gitSpace is the set of bytes skipped between "ref:" and the reference
@@ -175,32 +172,4 @@ func (d *DotGit) validHeadRef(p string) bool {
 	}
 	_, err = hex.DecodeString(string(head[:hashLen]))
 	return err == nil
-}
-
-// resolveCommonDir returns the backing filesystem and path named by commondir.
-// Relative paths are resolved against p. Absolute paths must name a location
-// within the filesystem.
-func (d *DotGit) resolveCommonDir(p, common string) (billy.Filesystem, string, error) {
-	absolute := filepath.IsAbs(common)
-	if absolute || path.IsAbs(filepath.ToSlash(common)) {
-		root := d.fs.Root()
-		if absolute && !filepath.IsAbs(root) {
-			var err error
-			if root, err = filepath.Abs(root); err != nil {
-				return nil, "", fmt.Errorf("resolve filesystem root: %w", err)
-			}
-		}
-		rel, err := filepath.Rel(root, common)
-		if err != nil {
-			return nil, "", fmt.Errorf("resolve submodule common directory: %w", err)
-		}
-		common = rel
-	} else {
-		common = d.fs.Join(p, common)
-	}
-	cleaned := filepath.ToSlash(filepath.Clean(common))
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return nil, "", fmt.Errorf("submodule common directory %q is outside the filesystem", common)
-	}
-	return d.fs, common, nil
 }
