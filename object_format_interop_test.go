@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/config"
+	servergit "github.com/go-git/go-git/v6/internal/server/git"
 	serverhttp "github.com/go-git/go-git/v6/internal/server/http"
 	"github.com/go-git/go-git/v6/internal/test/gitenv"
 	transporttest "github.com/go-git/go-git/v6/internal/transport/test"
@@ -32,6 +33,10 @@ func requireInteropGit(t *testing.T) {
 		t.Skipf("interop: git cannot create sha256 repositories: %v: %s", err, out)
 	}
 }
+
+// interopAuthHeader satisfies go-git's HTTP backend, which requires an
+// Authorization header for receive-pack.
+const interopAuthHeader = "http.extraHeader=Authorization: Basic dTpw"
 
 // withUserinfo adds credentials to an http:// endpoint for go-git's client.
 func withUserinfo(endpoint string) string {
@@ -71,14 +76,35 @@ func newClientRepo(t *testing.T, format string) string {
 	return dir
 }
 
-// startGoGitHTTP serves base over HTTP with go-git's server. HTTP rather than
-// go-git's git:// server: the latter hangs on any push carrying a pack (the
-// pack copy reads to EOF and a stateful client never half-closes), a
-// pre-existing bug outside this change.
+// goGitServer starts go-git's server for the repositories under base and
+// returns its base URL. The URL carries no credentials: go-git's HTTP
+// backend requires an Authorization header for receive-pack, which callers
+// add with withUserinfo or interopAuthHeader; both are ignored over git://.
+type goGitServer struct {
+	name  string
+	start func(t *testing.T, base string) string
+}
+
+var goGitServers = []goGitServer{
+	{name: "git", start: startGoGitGit},
+	{name: "http", start: startGoGitHTTP},
+}
+
+// startGoGitHTTP serves base over HTTP with go-git's server.
 func startGoGitHTTP(t *testing.T, base string) string {
 	t.Helper()
 	srv, err := serverhttp.FromLoader(transport.NewFilesystemLoader(osfs.New(base), false))
 	require.NoError(t, err)
+	endpoint, err := srv.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.Close() })
+	return strings.TrimSuffix(endpoint, "/")
+}
+
+// startGoGitGit serves base over git:// with go-git's server.
+func startGoGitGit(t *testing.T, base string) string {
+	t.Helper()
+	srv := servergit.FromLoader(transport.NewFilesystemLoader(osfs.New(base), false))
 	endpoint, err := srv.Start()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Close() })
@@ -130,13 +156,92 @@ func TestInteropGoGitClientPushSHA256ToGoGitServer(t *testing.T) {
 	t.Parallel()
 	requireInteropGit(t)
 
-	base := t.TempDir()
-	bare := newBareRepo(t, base, "s256.git", "sha256")
-	url := withUserinfo(startGoGitHTTP(t, base))
-	client := newClientRepo(t, "sha256")
+	for _, srv := range goGitServers {
+		t.Run(srv.name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			bare := newBareRepo(t, base, "s256.git", "sha256")
+			url := withUserinfo(srv.start(t, base))
+			client := newClientRepo(t, "sha256")
 
-	require.NoError(t, goGitPush(t, client, url+"/s256.git", "refs/heads/main:refs/heads/main"))
-	require.Equal(t,
-		interopGit(t, client, "rev-parse", "HEAD"),
-		interopGit(t, bare, "rev-parse", "refs/heads/main"))
+			require.NoError(t, goGitPush(t, client, url+"/s256.git", "refs/heads/main:refs/heads/main"))
+			require.Equal(t,
+				interopGit(t, client, "rev-parse", "HEAD"),
+				interopGit(t, bare, "rev-parse", "refs/heads/main"))
+		})
+	}
+}
+
+// Native git pushes a sha256 repository once the go-git server advertises
+// object-format.
+func TestInteropNativePushSHA256ToGoGitServer(t *testing.T) {
+	t.Parallel()
+	requireInteropGit(t)
+
+	for _, srv := range goGitServers {
+		t.Run(srv.name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			bare := newBareRepo(t, base, "s256.git", "sha256")
+			url := srv.start(t, base)
+			client := newClientRepo(t, "sha256")
+
+			interopGit(t, client, "-c", interopAuthHeader, "push", url+"/s256.git", "HEAD:refs/heads/main")
+			require.Equal(t,
+				interopGit(t, client, "rev-parse", "HEAD"),
+				interopGit(t, bare, "rev-parse", "refs/heads/main"))
+		})
+	}
+}
+
+// A sha1 push into a sha256 repository. git refuses it before sending
+// anything, because the server advertises its format. The server-side
+// check itself is covered by the receive-pack unit tests.
+func TestInteropNativePushSHA1ToGoGitServerSHA256Rejected(t *testing.T) {
+	t.Parallel()
+	requireInteropGit(t)
+
+	for _, srv := range goGitServers {
+		t.Run(srv.name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			bare := newBareRepo(t, base, "s256.git", "sha256")
+			url := srv.start(t, base)
+			client := newClientRepo(t, "sha1")
+
+			out, err := interopGitErr(t, client, "-c", interopAuthHeader, "push", url+"/s256.git", "HEAD:refs/heads/main")
+			require.Error(t, err, out)
+			require.Contains(t, out, "the receiving end does not support this repository's hash algorithm")
+
+			refs := interopGit(t, bare, "for-each-ref")
+			require.Empty(t, refs)
+			tmp, err := filepath.Glob(filepath.Join(bare, "objects", "pack", "tmp_pack_*"))
+			require.NoError(t, err)
+			require.Empty(t, tmp)
+		})
+	}
+}
+
+// A git v2 client sends object-format; the go-git server must keep serving
+// it after the check.
+func TestInteropNativeFetchV2SHA256FromGoGitServer(t *testing.T) {
+	t.Parallel()
+	requireInteropGit(t)
+
+	for _, srv := range goGitServers {
+		t.Run(srv.name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			newBareRepo(t, base, "s256.git", "sha256")
+			src := newClientRepo(t, "sha256")
+			interopGit(t, src, "push", "-q", filepath.Join(base, "s256.git"), "HEAD:refs/heads/main")
+			url := srv.start(t, base)
+
+			dst := t.TempDir()
+			interopGit(t, dst, "-c", "protocol.version=2", "clone", "-q", url+"/s256.git", "clone")
+			require.Equal(t,
+				interopGit(t, src, "rev-parse", "HEAD"),
+				interopGit(t, filepath.Join(dst, "clone"), "rev-parse", "HEAD"))
+		})
+	}
 }
