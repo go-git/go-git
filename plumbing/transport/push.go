@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 
+	internal "github.com/go-git/go-git/v6/internal/transport"
 	"github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
@@ -48,6 +49,8 @@ func SendPack(
 	}
 
 	upreq := buildUpdateRequests(caps, format, req)
+	upreq.Commands = sizeZeroIDs(upreq.Commands, format)
+
 	if err := upreq.Encode(writer); err != nil {
 		return err
 	}
@@ -129,19 +132,12 @@ func SendPack(
 }
 
 // pushObjectFormat returns the repository's object format after checking that
-// the server accepts it, as Git's send-pack does before sending any command.
-// A server that advertises no object-format only speaks sha1. Any of the
-// advertised values may match.
+// the server accepts it, before any command is sent. A server that advertises
+// no object-format only speaks sha1. Any of the advertised values may match.
 func pushObjectFormat(st storage.Storer, caps capability.List) (config.ObjectFormat, error) {
-	format := config.SHA1
-	if st != nil {
-		cfg, err := st.Config()
-		if err != nil {
-			return config.UnsetObjectFormat, fmt.Errorf("reading object format: %w", err)
-		}
-		if cfg != nil && cfg.Extensions.ObjectFormat != config.UnsetObjectFormat {
-			format = cfg.Extensions.ObjectFormat
-		}
+	format, err := internal.ConfiguredObjectFormat(st)
+	if err != nil {
+		return config.UnsetObjectFormat, err
 	}
 
 	advertised := caps.Get(capability.ObjectFormat)
