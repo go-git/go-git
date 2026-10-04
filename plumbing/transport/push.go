@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 
 	internal "github.com/go-git/go-git/v6/internal/transport"
 	"github.com/go-git/go-git/v6/plumbing/format/config"
@@ -43,7 +42,8 @@ func SendPack(
 		return fmt.Errorf("packfile is required for push request with new objects")
 	}
 
-	format, err := pushObjectFormat(st, caps)
+	// A server that cannot store the local format is refused before anything is sent.
+	format, err := internal.PushObjectFormat(st, caps)
 	if err != nil {
 		return err
 	}
@@ -129,25 +129,6 @@ func SendPack(
 	}
 
 	return reportError
-}
-
-// pushObjectFormat returns the repository's object format after checking that
-// the server accepts it, before any command is sent. A server that advertises
-// no object-format only speaks sha1. Any of the advertised values may match.
-func pushObjectFormat(st storage.Storer, caps capability.List) (config.ObjectFormat, error) {
-	format, err := internal.ConfiguredObjectFormat(st)
-	if err != nil {
-		return config.UnsetObjectFormat, err
-	}
-
-	advertised := caps.Get(capability.ObjectFormat)
-	if !caps.Supports(capability.ObjectFormat) {
-		advertised = []string{config.SHA1.String()}
-	}
-	if !slices.Contains(advertised, format.String()) {
-		return config.UnsetObjectFormat, fmt.Errorf("the receiving end does not support this repository's hash algorithm %q", format)
-	}
-	return format, nil
 }
 
 func buildUpdateRequests(caps capability.List, format config.ObjectFormat, req *PushRequest) *packp.UpdateRequests {
