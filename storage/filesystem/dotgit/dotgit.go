@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	iofs "io/fs"
 	"maps"
 	"os"
 	"path"
@@ -2183,6 +2184,15 @@ func (d *DotGit) resolveRelativeCommonDir(p, common string) (string, error) {
 	}
 
 	return d.fs.Join(resolved...), nil
+}
+
+// pathErrCause returns the cause of a path error, so an error message that
+// already quotes the path does not repeat it, and err itself otherwise.
+func pathErrCause(err error) error {
+	if pe, ok := errors.AsType[*iofs.PathError](err); ok {
+		return pe.Err
+	}
+	return err
 }
 
 // elide truncates a path for use in an error message.

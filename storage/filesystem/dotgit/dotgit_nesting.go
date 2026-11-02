@@ -38,7 +38,7 @@ func (d *DotGit) checkModuleGitDirNesting(gitdir string) error {
 		case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, syscall.ENAMETOOLONG):
 			return nil
 		case err != nil:
-			return fmt.Errorf("check %q: %w", elide(prefix), err)
+			return fmt.Errorf("check %q: %w", elide(prefix), pathErrCause(err))
 		case !fi.IsDir():
 			return nil
 		}
@@ -73,11 +73,11 @@ func (d *DotGit) isGitDir(p string) (bool, error) {
 	switch _, err := d.fs.Lstat(commonFile); {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		return false, fmt.Errorf("examine commondir %q: %w", elide(commonFile), err)
+		return false, fmt.Errorf("examine commondir %q: %w", elide(commonFile), pathErrCause(err))
 	default:
 		fi, err := d.fs.Stat(commonFile)
 		if err != nil {
-			return false, fmt.Errorf("examine commondir %q: %w", elide(commonFile), err)
+			return false, fmt.Errorf("examine commondir %q: %w", elide(commonFile), pathErrCause(err))
 		}
 		if !fi.Mode().IsRegular() {
 			return false, fmt.Errorf("commondir %q is not a regular file", elide(commonFile))
@@ -85,12 +85,12 @@ func (d *DotGit) isGitDir(p string) (bool, error) {
 
 		f, err := d.fs.Open(commonFile)
 		if err != nil {
-			return false, fmt.Errorf("read commondir %q: %w", elide(commonFile), err)
+			return false, fmt.Errorf("read commondir %q: %w", elide(commonFile), pathErrCause(err))
 		}
 		content, err := io.ReadAll(io.LimitReader(f, maxCommonDirSize+1))
 		_ = f.Close()
 		if err != nil {
-			return false, fmt.Errorf("read commondir %q: %w", elide(commonFile), err)
+			return false, fmt.Errorf("read commondir %q: %w", elide(commonFile), pathErrCause(err))
 		}
 		if len(content) > maxCommonDirSize {
 			return false, fmt.Errorf("commondir %q exceeds %d bytes", elide(commonFile), maxCommonDirSize)
@@ -111,7 +111,7 @@ func (d *DotGit) isGitDir(p string) (bool, error) {
 		case errors.Is(err, os.ErrNotExist):
 			return false, nil
 		case err != nil:
-			return false, fmt.Errorf("examine %q: %w", elide(root), err)
+			return false, fmt.Errorf("examine %q: %w", elide(root), pathErrCause(err))
 		case !fi.IsDir():
 			return false, nil
 		}
@@ -124,7 +124,7 @@ func (d *DotGit) isGitDir(p string) (bool, error) {
 		case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 			return false, nil
 		case err != nil:
-			return false, fmt.Errorf("examine %q: %w", elide(name), err)
+			return false, fmt.Errorf("examine %q: %w", elide(name), pathErrCause(err))
 		}
 	}
 
