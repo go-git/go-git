@@ -2059,7 +2059,8 @@ func (d *DotGit) Module(name string) (billy.Filesystem, error) {
 		return nil, ErrModuleNameEscape
 	}
 
-	if err := d.checkModuleGitDirNesting(cleaned); err != nil {
+	// The walk uses the name as given, so "a/." is checked against modules/a.
+	if err := d.checkModuleGitDirNesting(modulePath + "/" + filepath.ToSlash(name)); err != nil {
 		return nil, err
 	}
 
