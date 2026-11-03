@@ -450,6 +450,88 @@ func (s *SuiteDotGit) TestModuleNestingWithAbsoluteCommonDirToMissing() {
 	}
 }
 
+// A last component that is a symbolic link to nothing is resolved through
+// its target, as Git resolves it: a link to a missing name names no Git
+// directory, and a link to an invalid path is invalid.
+func (s *SuiteDotGit) TestModuleNestingWithCommonDirLinkToNothing() {
+	if runtime.GOOS == "windows" {
+		s.T().Skip("symlink creation is privileged on windows")
+	}
+
+	for _, tc := range []struct {
+		name, common string
+		links        map[string]string
+		valid        bool
+	}{
+		{name: "link to a missing name", common: "dang", links: map[string]string{"dang": "nowhere"}, valid: true},
+		{name: "chain to a missing name", common: "chain", links: map[string]string{"chain": "dang", "dang": "nowhere"}, valid: true},
+		{name: "link to a missing directory's child", common: "dang", links: map[string]string{"dang": "nothere/deeper"}},
+		{name: "link with a trailing separator", common: "dang", links: map[string]string{"dang": "nothere/"}},
+		{name: "link with a trailing dot", common: "dang", links: map[string]string{"dang": "nothere/."}},
+		{name: "link through a missing directory and dot-dot", common: "dang", links: map[string]string{"dang": "nothere/../x"}},
+		{name: "link reached past dot-dot", common: "../lib/dang", links: map[string]string{"dang": "nothere/deeper"}},
+	} {
+		s.Run(tc.name, func() {
+			fs := osfs.New(s.T().TempDir())
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", []byte(tc.common), 0o644))
+			for name, target := range tc.links {
+				s.Require().NoError(fs.Symlink(target, "modules/lib/"+name))
+			}
+
+			_, err := New(fs).Module("lib/refs/heads")
+			if tc.valid {
+				s.NoError(err)
+			} else {
+				s.ErrorContains(err, "invalid path")
+			}
+		})
+	}
+}
+
+// danglingStatFS reports every symbolic link as missing from Stat, as a
+// filesystem that does not follow links would, so a chain of links reaches
+// the commondir resolution instead of failing in the filesystem.
+type danglingStatFS struct{ billy.Filesystem }
+
+func (f danglingStatFS) Stat(name string) (os.FileInfo, error) {
+	if fi, err := f.Lstat(name); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, os.ErrNotExist
+	}
+	return f.Filesystem.Stat(name)
+}
+
+// TestModuleNestingWithCommonDirLinkChainLimit covers a chain of symbolic
+// links ending in nothing. Git 2.54.0 resolves a chain of 33 and fails one of
+// 34 with "More than 32 nested symlinks".
+func (s *SuiteDotGit) TestModuleNestingWithCommonDirLinkChainLimit() {
+	for _, tc := range []struct {
+		name  string
+		links int
+		want  string
+	}{
+		{name: "33 links", links: 33},
+		{name: "34 links", links: 34, want: "too many levels of symbolic links"},
+	} {
+		s.Run(tc.name, func() {
+			fs := memfs.New()
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/HEAD", []byte("ref: refs/heads/master\n"), 0o644))
+			s.Require().NoError(fs.Symlink("nowhere", "modules/lib/link1"))
+			for i := 2; i <= tc.links; i++ {
+				s.Require().NoError(fs.Symlink(fmt.Sprintf("link%d", i-1), fmt.Sprintf("modules/lib/link%d", i)))
+			}
+			s.Require().NoError(util.WriteFile(fs, "modules/lib/commondir", []byte(fmt.Sprintf("link%d", tc.links)), 0o644))
+
+			_, err := New(danglingStatFS{fs}).Module("lib/refs/heads")
+			if tc.want == "" {
+				s.NoError(err)
+			} else {
+				s.ErrorContains(err, tc.want)
+			}
+		})
+	}
+}
+
 // A commondir naming a file has no objects or refs, so the prefix is not a
 // Git directory, as Git finds it.
 func (s *SuiteDotGit) TestModuleNestingWithCommonDirNamingAFile() {
