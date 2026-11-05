@@ -238,6 +238,22 @@ func (s *SuiteDotGit) TestModuleRejectsDeepName() {
 	s.ErrorIs(err, ErrModuleNameTooDeep)
 }
 
+// A name whose Git directory path is longer than 4096 bytes is
+// refused, so long components cannot make every lookup walk many bytes on a
+// filesystem that does not bound path length.
+func (s *SuiteDotGit) TestModuleRejectsLongName() {
+	d := New(s.EmptyFS())
+	longest := "a/" + strings.Repeat("b", 4096-len(modulePath)-1-len("a/"))
+	s.Require().Len(modulePath+"/"+longest, 4096)
+	s.initModule(d, longest)
+
+	_, err := d.Module(longest)
+	s.Require().NoError(err)
+	_, err = d.Module(longest + "b")
+	s.ErrorIs(err, ErrModuleNameTooLong)
+	s.NotErrorIs(err, ErrModuleNameTooDeep)
+}
+
 func (s *SuiteDotGit) TestModuleNestingWithSymlinkHead() {
 	// A target spelled with a backslash is a reference where that is the path
 	// separator, and an ordinary file name everywhere else. Targets written

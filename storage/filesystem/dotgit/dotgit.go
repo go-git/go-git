@@ -140,6 +140,10 @@ var (
 	// its separators plus one. go-git sets the limit to bound the nesting
 	// check.
 	ErrModuleNameTooDeep = errors.New("submodule name has too many components")
+	// ErrModuleNameTooLong is wrapped by the error returned by
+	// [DotGit.Module] for a name whose Git directory path, modules/ and the
+	// name, is longer than 4096 bytes.
+	ErrModuleNameTooLong = errors.New("submodule name is too long")
 	// ErrReferenceNameEscape is returned when a reference name fails the
 	// filesystem storage's name checks. Reads and deletes require a safe path;
 	// writes also require a valid reference name. These errors also wrap
@@ -2038,16 +2042,28 @@ func (d *DotGit) PackRefs() (err error) {
 	return nil
 }
 
-// maxModuleNameDepth is the most components a submodule name may have. Git
-// has no such limit; go-git sets one to bound the nesting check.
-const maxModuleNameDepth = 255
+// maxModuleNameDepth is the most components a submodule name may have, and
+// maxModuleGitDirLen the most bytes its Git directory path, modules/ and the
+// name, may have. go-git sets them to bound the nesting check, whose cost
+// grows with both. The length is a limit of go-git's, not of the
+// filesystem.
+//
+// The length alone does not bound the cost: a 2040-component name fits in
+// 4096 bytes and took 22s per call on memfs, so the depth is capped too.
+const (
+	maxModuleNameDepth = 255
+	maxModuleGitDirLen = 4096
+)
 
 // Module returns a filesystem rooted at the named submodule's Git directory.
 //
-// It returns [ErrModuleNameEscape] if the joined path leaves the modules
-// directory, an error wrapping [ErrModuleNameTooDeep] if the name has more
-// than 255 components, or an error wrapping [ErrModuleGitDirNested] if a
-// proper prefix of the name identifies another submodule's Git directory.
+// It returns [ErrModuleNameEscape] if the name addresses the modules
+// directory itself or leaves it, [ErrModuleNameInvalid] if it cannot name a
+// directory there, an error wrapping [ErrModuleNameTooLong] if modules/ and
+// the name are longer than 4096 bytes, an error wrapping
+// [ErrModuleNameTooDeep] if the name has more than 255 components, or an
+// error wrapping [ErrModuleGitDirNested] if a proper prefix of the name
+// identifies another submodule's Git directory.
 // It also returns an error if a prefix's commondir file is empty,
 // unreadable, not a regular file, or larger than 1 MiB, or if its path
 // cannot be resolved within the filesystem with Git's path semantics.
@@ -2070,10 +2086,15 @@ func (d *DotGit) Module(name string) (billy.Filesystem, error) {
 		return nil, ErrModuleNameEscape
 	}
 
-	// Every lookup walks each prefix of the name, and a name from
-	// .gitmodules has no other bound on its depth, so it could otherwise
-	// make every Status or Update cost minutes. Real names are a few
-	// components deep.
+	// Every lookup walks each prefix of the name, and go-git's
+	// .gitmodules parser sets no other bound on a name's depth or length,
+	// so a name from .gitmodules could otherwise make every Status or
+	// Update cost minutes on a filesystem that does not bound path
+	// length, such as memfs. Real names are a few components deep and far
+	// shorter.
+	if n := len(modulePath) + 1 + len(name); n > maxModuleGitDirLen {
+		return nil, fmt.Errorf("%w: %d bytes, more than %d", ErrModuleNameTooLong, n, maxModuleGitDirLen)
+	}
 	if n := strings.Count(filepath.ToSlash(name), "/") + 1; n > maxModuleNameDepth {
 		return nil, fmt.Errorf("%w: %d, more than %d", ErrModuleNameTooDeep, n, maxModuleNameDepth)
 	}
