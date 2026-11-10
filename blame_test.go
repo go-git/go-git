@@ -149,6 +149,39 @@ func (s *BlameSuite) TestBlameMergeWithFileTypeChangeInFirstParent() {
 	s.Equal([]plumbing.Hash{base, edit, base}, h.blame(merge, "p"))
 }
 
+func (s *BlameSuite) TestBlameRevertedEdit() {
+	h := newBlameHistory(s)
+	added := h.commit(h.tree(h.file("f", "a\nm\nn\n")))
+	rewritten := h.commit(h.tree(h.file("f", "a\nz\n")), added)
+	edited := h.commit(h.tree(h.file("f", "m\nn\na\nz\n")), rewritten)
+	reverted := h.commit(h.tree(h.file("f", "a\nz\n")), edited)
+
+	// reverted has the same blob as rewritten, but edited, between them,
+	// moves m and n from added before a.
+	s.Equal([]plumbing.Hash{added, rewritten}, h.blame(reverted, "f"))
+}
+
+func (s *BlameSuite) TestBlameMergeOfTwoEdits() {
+	h := newBlameHistory(s)
+	base := h.commit(h.tree(h.file("f", "a\nb\nc\n")))
+	left := h.commit(h.tree(h.file("f", "A\nb\nc\n")), base)
+	right := h.commit(h.tree(h.file("f", "a\nb\nC\n")), base)
+	merge := h.commit(h.tree(h.file("f", "A\nb\nC\n")), left, right)
+
+	s.Equal([]plumbing.Hash{left, base, right}, h.blame(merge, "f"))
+}
+
+func (s *BlameSuite) TestBlameMergeIdenticalToSecondParent() {
+	h := newBlameHistory(s)
+	base := h.commit(h.tree(h.file("f", "a\nb\nc\n"), h.file("g", "1\n")))
+	branch := h.commit(h.tree(h.file("f", "a\nB\nc\n"), h.file("g", "1\n")), base)
+	unrelated := h.commit(h.tree(h.file("f", "a\nb\nc\n"), h.file("g", "2\n")), base)
+	unrelated = h.commit(h.tree(h.file("f", "a\nb\nc\n"), h.file("g", "3\n")), unrelated)
+	merge := h.commit(h.tree(h.file("f", "a\nB\nc\n"), h.file("g", "3\n")), unrelated, branch)
+
+	s.Equal([]plumbing.Hash{base, branch, base}, h.blame(merge, "f"))
+}
+
 // blameHistory writes a history to memory, for blaming histories that no
 // fixture has.
 type blameHistory struct {
