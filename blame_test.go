@@ -182,6 +182,38 @@ func (s *BlameSuite) TestBlameMergeIdenticalToSecondParent() {
 	s.Equal([]plumbing.Hash{base, branch, base}, h.blame(merge, "f"))
 }
 
+func (s *BlameSuite) TestBlameFileReplacingDirectory() {
+	h := newBlameHistory(s)
+	directory := h.commit(h.tree(h.dir("p", h.file("x", "x\n"))))
+	file := h.commit(h.tree(h.file("p", "a\nb\n")), directory)
+
+	s.Equal([]plumbing.Hash{file, file}, h.blame(file, "p"))
+}
+
+func (s *BlameSuite) TestBlameFileBelowFormerFile() {
+	h := newBlameHistory(s)
+	file := h.commit(h.tree(h.file("a", "x\n")))
+	below := h.commit(h.tree(h.dir("a", h.file("b", "y\n"))), file)
+
+	s.Equal([]plumbing.Hash{below}, h.blame(below, "a/b"))
+}
+
+func (s *BlameSuite) TestBlameRename() {
+	h := newBlameHistory(s)
+	added := h.commit(h.tree(h.dir("d", h.file("f", "a\nb\nc\n"))))
+	renamed := h.commit(h.tree(h.dir("d", h.file("g", "a\nb\nc\n"))), added)
+
+	s.Equal([]plumbing.Hash{added, added, added}, h.blame(renamed, "d/g"))
+}
+
+func (s *BlameSuite) TestBlameRenameWithEdit() {
+	h := newBlameHistory(s)
+	added := h.commit(h.tree(h.dir("d", h.file("f", "a\nb\nc\nd\ne\n"))))
+	renamed := h.commit(h.tree(h.dir("d", h.file("g", "a\nb\nC\nd\ne\n"))), added)
+
+	s.Equal([]plumbing.Hash{added, added, renamed, added, added}, h.blame(renamed, "d/g"))
+}
+
 // blameHistory writes a history to memory, for blaming histories that no
 // fixture has.
 type blameHistory struct {
