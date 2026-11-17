@@ -1804,8 +1804,75 @@ func (d *DotGit) processLine(line string) (*plumbing.Reference, error) {
 	}
 }
 
+// perWorktreeRefDirs are the directories under refs that Git keeps per
+// worktree and does not pack. The refs inside them are not shared between
+// worktrees: https://git-scm.com/docs/git-worktree#_refs
+var perWorktreeRefDirs = []string{"bisect", "rewritten", "worktree"}
+
+// isPerWorktreeDirName reports whether name is that of a per-worktree
+// directory itself. A reference may be named so, and Git shares it between
+// the worktrees: only what lies below the directory is per worktree.
+func isPerWorktreeDirName(name string) bool {
+	return slices.ContainsFunc(perWorktreeRefDirs, func(dir string) bool { return name == refsPath+"/"+dir })
+}
+
+// commonFs is the filesystem of the common directory of a linked worktree,
+// and nil when there is none.
+func (d *DotGit) commonFs() billy.Filesystem {
+	if fs, ok := d.fs.(*RepositoryFilesystem); ok {
+		return fs.commonDotGitFs
+	}
+	return nil
+}
+
+func isPerWorktreeRef(name plumbing.ReferenceName) bool {
+	for _, dir := range perWorktreeRefDirs {
+		if strings.HasPrefix(name.String(), refsPath+"/"+dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// addRefsFromRefDir lists the loose references. In a linked worktree, refs
+// lists only the common directory, which may not have the per-worktree
+// directories, so those are walked on their own.
 func (d *DotGit) addRefsFromRefDir(refs *[]*plumbing.Reference, seen map[plumbing.ReferenceName]bool) error {
-	return d.walkReferencesTree(refs, []string{refsPath}, seen)
+	if err := d.walkReferencesTree(refs, []string{refsPath}, seen); err != nil {
+		return err
+	}
+	for _, dir := range perWorktreeRefDirs {
+		name := refsPath + "/" + dir
+		st, err := d.fs.Stat(name)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+
+		if st.IsDir() {
+			err = d.walkReferencesTree(refs, []string{refsPath, dir}, seen)
+			if err != nil {
+				return err
+			}
+			continue
+		}
+
+		// A reference may be named like the directory.
+		if seen[plumbing.ReferenceName(name)] {
+			continue
+		}
+		ref, err := d.readReferenceFile(".", name)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if ref != nil {
+			*refs = append(*refs, ref)
+			seen[ref.Name()] = true
+		}
+	}
+	return nil
 }
 
 func (d *DotGit) walkReferencesTree(refs *[]*plumbing.Reference, relPath []string, seen map[plumbing.ReferenceName]bool) error {
@@ -1829,7 +1896,19 @@ func (d *DotGit) walkReferencesTree(refs *[]*plumbing.Reference, relPath []strin
 			continue
 		}
 
-		ref, err := d.readReferenceFile(".", strings.Join(newRelPath, "/"))
+		name := strings.Join(newRelPath, "/")
+		if seen[plumbing.ReferenceName(name)] {
+			continue
+		}
+
+		// A reference named like a per-worktree directory is shared. A linked
+		// worktree reads it from the common directory, where the walk found
+		// it, and not from its own directory of that name.
+		fs := d.fs
+		if common := d.commonFs(); common != nil && isPerWorktreeDirName(name) {
+			fs = common
+		}
+		ref, err := d.readReferenceFileFrom(fs, ".", name)
 		if os.IsNotExist(err) {
 			// a race happened, and our file is gone now
 			continue
@@ -1862,8 +1941,12 @@ func (d *DotGit) addRefFromHEAD(refs *[]*plumbing.Reference) error {
 }
 
 func (d *DotGit) readReferenceFile(path, name string) (ref *plumbing.Reference, err error) {
-	path = d.fs.Join(path, d.fs.Join(strings.Split(name, "/")...))
-	st, err := d.fs.Stat(path)
+	return d.readReferenceFileFrom(d.fs, path, name)
+}
+
+func (d *DotGit) readReferenceFileFrom(fs billy.Filesystem, path, name string) (ref *plumbing.Reference, err error) {
+	path = fs.Join(path, fs.Join(strings.Split(name, "/")...))
+	st, err := fs.Stat(path)
 	if err != nil {
 		return nil, err
 	}
@@ -1871,7 +1954,7 @@ func (d *DotGit) readReferenceFile(path, name string) (ref *plumbing.Reference, 
 		return nil, ErrIsDir
 	}
 
-	f, err := d.fs.Open(path)
+	f, err := fs.Open(path)
 	if err != nil {
 		return nil, err
 	}
@@ -1927,7 +2010,8 @@ func (d *DotGit) PackRefs() (err error) {
 	}
 	packable := refs[:0]
 	for _, ref := range refs {
-		if ref.Type() != plumbing.HashReference || ref.Hash().IsZero() || ref.Name().Validate() != nil {
+		if ref.Type() != plumbing.HashReference || ref.Hash().IsZero() || ref.Name().Validate() != nil ||
+			isPerWorktreeRef(ref.Name()) {
 			delete(seen, ref.Name())
 			continue
 		}
@@ -2042,10 +2126,20 @@ func (d *DotGit) PackRefs() (err error) {
 
 	// Delete only the loose refs packed above, while holding the packed-refs lock.
 	for _, ref := range refs {
-		path := d.fs.Join(".", ref.Name().String())
-		err = d.fs.Remove(path)
-		if err != nil && !os.IsNotExist(err) {
-			return err
+		filesystems := []billy.Filesystem{d.fs}
+		if common := d.commonFs(); common != nil && isPerWorktreeDirName(ref.Name().String()) {
+			filesystems = append(filesystems, common)
+		}
+		for _, fs := range filesystems {
+			path := fs.Join(".", ref.Name().String())
+			// A directory of that name holds the refs of the worktree itself.
+			if st, statErr := fs.Stat(path); statErr == nil && st.IsDir() {
+				continue
+			}
+			err = fs.Remove(path)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 	}
 
