@@ -155,8 +155,16 @@ func readHostAttributes(name string) []gitattributes.MatchAttribute {
 // file as written, without converting its CRLF line endings, even under
 // core.autocrlf: text is unset, which the binary macro does too, or, with
 // text unspecified or of another value than auto or input, crlf is unset.
+//
+// It also reports true where it cannot tell what Git would hash: attr.tree
+// is set, or a filter with a clean command applies, which go-git does not
+// run. A reset then keeps the file as a change rather than overwrite it.
 func (a *checkinAttributes) keepsCRLF(name string) bool {
 	parts := strings.Split(name, "/")
+
+	if rawOption(a.cfg, "attr", "", "tree") != "" {
+		return true
+	}
 
 	info := a.infoAttributes()
 	global := a.globalAttributes()
@@ -175,7 +183,10 @@ func (a *checkinAttributes) keepsCRLF(name string) bool {
 			parts[i] = asciiLower(part)
 		}
 	}
-	results, _ := gitattributes.NewMatcher(stack).Match(parts, []string{"text", "crlf"})
+	results, _ := gitattributes.NewMatcher(stack).Match(parts, []string{"text", "crlf", "filter"})
+	if f := results["filter"]; f != nil && f.IsValueSet() && rawOption(a.cfg, "filter", f.Value(), "clean") != "" {
+		return true
+	}
 	if action, ok := crlfAction(results["text"]); ok {
 		return action
 	}
