@@ -114,8 +114,9 @@ func NewRootNodeWithOptions(idx *index.Index, options RootNodeOptions) noder.Nod
 // applyCacheTree gives each directory below root the hash of its tree from
 // idx's cache-tree, where that entry is valid and covers exactly the index
 // entries below the directory, none of which is a conflict stage or an
-// intent to add, as no tree can be written from those. leaves holds the node of each
-// entry of idx.
+// intent to add, as no tree can be written from those. An all-zero hash is
+// not used either, as it names no tree. leaves holds the node of each entry
+// of idx.
 func applyCacheTree(root *node, kids map[childKey]*node, leaves []*node, idx *index.Index) {
 	trees, ok := cacheTrees(idx.Cache.Entries, root, kids)
 	if !ok || len(trees) == 0 {
@@ -143,7 +144,7 @@ func applyCacheTree(root *node, kids map[childKey]*node, leaves []*node, idx *in
 
 	for n, t := range trees {
 		s := spans[n]
-		if !n.isDir || s.untreed || s.entries != t.Entries {
+		if !n.isDir || t.Hash.IsZero() || s.untreed || s.entries != t.Entries {
 			continue
 		}
 		n.treeHash = t.Hash
