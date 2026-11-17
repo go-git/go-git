@@ -75,6 +75,26 @@ func TestSetShallowWithoutRename(t *testing.T) {
 		}
 	})
 
+	t.Run("a symlinked file keeps the link and updates its target", func(t *testing.T) {
+		t.Parallel()
+		fsys := noRenameFS{Filesystem: memfs.New()}
+		require.NoError(t, util.WriteFile(fsys, "real-shallow", []byte("old\n"), 0o644))
+		require.NoError(t, fsys.Symlink("real-shallow", shallowPath))
+
+		require.NoError(t, New(fsys).SetShallow([]byte("new\n")))
+
+		target, err := fsys.Readlink(shallowPath)
+		require.NoError(t, err)
+		require.Equal(t, "real-shallow", target)
+		got, err := util.ReadFile(fsys, "real-shallow")
+		require.NoError(t, err)
+		require.Equal(t, "new\n", string(got))
+		for _, name := range []string{shallowLockPath, "real-shallow.lock"} {
+			_, err = fsys.Lstat(name)
+			require.ErrorIs(t, err, os.ErrNotExist, name)
+		}
+	})
+
 	t.Run("a failed write reports the error, truncates the file and leaves no lock", func(t *testing.T) {
 		t.Parallel()
 		inner := memfs.New()
