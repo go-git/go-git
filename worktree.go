@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -1478,8 +1480,12 @@ func (w *Worktree) Clean(opts *CleanOptions) error {
 	if err != nil {
 		return err
 	}
+	idx, err := w.r.Storer.Index()
+	if err != nil {
+		return err
+	}
 
-	guard := cleanGuard{ignoreCase: cfg.Core.IgnoreCase, gitDirs: w.gitDirInfos(), fs: w.filesystem.walkFilesystem()}
+	guard := cleanGuard{ignoreCase: cfg.Core.IgnoreCase, gitDirs: w.gitDirInfos(), fs: w.filesystem.walkFilesystem(), trackedDirs: indexDirs(idx)}
 	return w.doClean(s, opts, guard, root, files)
 }
 
@@ -1505,13 +1511,37 @@ func (w *Worktree) Clean(opts *CleanOptions) error {
 //     entry: a case-insensitive filesystem's view of a nested repository
 //     spelled .GIT, which Git keeps.
 //
+// doClean also skips a nested repository, as `git clean` does.
+//
 // Status follows Git and lists such a directory's files as untracked.
 //
 // [1]: https://github.com/git/git/blob/v2.54.0/dir.c#L2439
 type cleanGuard struct {
-	ignoreCase config.OptBool
-	gitDirs    []os.FileInfo
-	fs         billy.Filesystem
+	ignoreCase  config.OptBool
+	gitDirs     []os.FileInfo
+	fs          billy.Filesystem
+	trackedDirs map[string]struct{}
+}
+
+// tracked reports whether the index holds an entry below the directory at
+// path.
+func (g cleanGuard) tracked(path string) bool {
+	_, ok := g.trackedDirs[filepath.ToSlash(path)]
+	return ok
+}
+
+// indexDirs returns every directory that holds an index entry below it.
+func indexDirs(idx *index.Index) map[string]struct{} {
+	dirs := make(map[string]struct{})
+	for _, e := range idx.Entries {
+		for dir := path.Dir(e.Name); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			if _, ok := dirs[dir]; ok {
+				break
+			}
+			dirs[dir] = struct{}{}
+		}
+	}
+	return dirs
 }
 
 func (g cleanGuard) skip(dir string, e fs.DirEntry, siblings []fs.DirEntry) bool {
@@ -1573,7 +1603,279 @@ func (w *Worktree) gitDirInfos() []os.FileInfo {
 	return infos
 }
 
+// isNestedRepository reports whether the directory at path holds a .git
+// that `git clean` takes for a nested repository and leaves alone without a
+// second -f [1]. Only a directory with no index entries below it is
+// considered. The .git must be a Git directory or a gitfile pointing at
+// one, with a symlink followed at any step; any other, such as an empty directory, a junk
+// file or a dangling gitfile, does not count, and Clean removes the
+// directory. On a case-insensitive filesystem the lookup also finds a
+// .GIT.
+//
+// Where the worktree filesystem cannot decide, it reports true, which
+// keeps more, never less: a target that is absolute or above the root, a
+// read that crosses a symlink inside the worktree and so is refused as
+// a leading symlink, and a gitfile that cannot be read, which Git also
+// keeps. A symlink loop does not count: the operating system refuses it
+// with ELOOP and Git removes the directory. Nor does a gitfile whose
+// target is of pathMax bytes or more.
+//
+// [1]: https://git-scm.com/docs/git-clean
+func isNestedRepository(fs billy.Filesystem, path string) bool {
+	gitPath := fs.Join(path, GitDirName)
+	for range maxSymlinkHops + 1 {
+		fi, err := fs.Lstat(gitPath)
+		if err != nil {
+			return errors.Is(err, errLeadingSymlink)
+		}
+		switch {
+		case fi.Mode()&os.ModeSymlink != 0:
+			link, err := fs.Readlink(gitPath)
+			if err != nil {
+				return true
+			}
+			target, ok := worktreeRelative(fs, filepath.Dir(gitPath), link)
+			if !ok {
+				return true
+			}
+			gitPath = target
+		case fi.IsDir():
+			return isRepositoryDir(fs, gitPath)
+		case fi.Mode().IsRegular():
+			content, err := readGitFile(fs, gitPath)
+			if errors.Is(err, errGitFileTooLarge) {
+				return false
+			}
+			if err != nil {
+				return true
+			}
+			content, _, _ = bytes.Cut(bytes.TrimRight(content, "\r\n"), []byte{0})
+			target, ok := strings.CutPrefix(string(content), "gitdir: ")
+			if !ok {
+				return false
+			}
+			if target == "" || len(target) >= pathMax {
+				return false
+			}
+			target, ok = worktreeRelative(fs, path, target)
+			if !ok {
+				return true
+			}
+			return isRepositoryDir(fs, target)
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// pathMax approximates Linux's PATH_MAX, the size from which a gitfile or
+// commondir target is too long for Clean to resolve. The kernel refuses a path
+// of PATH_MAX bytes or more with "name too long", so a gitfile with such a
+// target is not a repository. A target a few bytes under pathMax can still
+// be refused once the directory prefix and a suffix such as "/objects" are
+// added, and removed by `git clean` where Clean keeps it. A commondir with
+// such a target is kept, which is go-git's conservative choice. The bound
+// also stops a planted target of 1 MiB from making the symlink checks walk
+// about 500k components.
+const pathMax = 4096
+
+// maxRelativeLstats is the number of symlink checks worktreeRelative makes
+// for one target. A target that climbs out of a directory it just entered,
+// again and again, repeats a check that costs as much as the depth of the
+// path, so past the budget the target is left to the caller as undecided.
+// The budget of 64 is go-git's own policy, not a limit observed in Git.
+const maxRelativeLstats = 64
+
+// maxSymlinkHops is the number of symlinks isNestedRepository follows
+// from a .git. On Linux, `git clean -n` keeps a directory whose .git is a
+// chain of up to 33 links to a repository, stops with an error from 34 to
+// 40, and removes it from 41, where the kernel refuses with ELOOP. Clean
+// keeps the directory up to 40 links and removes it beyond that, on every
+// platform; other systems have other limits, which were not probed.
+const maxSymlinkHops = 40
+
+// worktreeRelative resolves target, taken from a file or link in dir,
+// to a path under the worktree root. It reports false for a target that
+// is absolute or leaves the root, which the worktree filesystem cannot
+// reach, and for one with a ".." that follows a symlink or a component
+// that cannot be examined: the operating system resolves ".."
+// after following a link, so the lexical result may name another
+// directory.
+func worktreeRelative(fs billy.Filesystem, dir, target string) (string, bool) {
+	if len(target) >= pathMax {
+		return "", false
+	}
+	if isRootedPath(target) {
+		return "", false
+	}
+	var parts []string
+	lstats := 0
+	checked := 0 // parts[:checked] are known to be directories, not symlinks
+	for part := range strings.SplitSeq(filepath.ToSlash(dir)+"/"+filepath.ToSlash(target), "/") {
+		switch part {
+		case "", ".":
+		case "..":
+			if len(parts) == 0 {
+				return "", false
+			}
+			if len(parts) > checked {
+				if lstats == maxRelativeLstats {
+					return "", false
+				}
+				lstats++
+				fi, err := fs.Lstat(filepath.Join(parts...))
+				if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+					return "", false
+				}
+				checked = len(parts)
+			}
+			parts = parts[:len(parts)-1]
+			checked = min(checked, len(parts))
+		default:
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == 0 {
+		return ".", true
+	}
+	return filepath.Join(parts...), true
+}
+
+// isRootedPath reports whether p is absolute or rooted. On Windows,
+// that includes a leading slash or backslash and a
+// drive prefix with no separator after it, such as C:x. Windows path rules
+// treat these as rooted or drive-relative [1], so the worktree filesystem
+// cannot resolve them and Clean keeps the directory. That is go-git's
+// conservative policy; it was not probed with Git on Windows.
+//
+// [1]: https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats
+func isRootedPath(p string) bool {
+	if filepath.IsAbs(p) {
+		return true
+	}
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
+		return true
+	}
+	return len(p) >= 2 && p[1] == ':' && (p[0]|0x20) >= 'a' && (p[0]|0x20) <= 'z'
+}
+
+// maxGitFileSize is the largest gitfile `git clean` reads. The same bound
+// applies to commondir, to avoid reading a huge file into memory.
+const maxGitFileSize = 1 << 20
+
+var errGitFileTooLarge = errors.New("file too large")
+
+// readGitFile reads a gitfile or commondir file, refusing more than
+// maxGitFileSize, so a huge file is not read into memory.
+// It returns the bytes as stored.
+func readGitFile(fs billy.Filesystem, path string) ([]byte, error) {
+	f, err := fs.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	content, err := io.ReadAll(io.LimitReader(f, maxGitFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(content) > maxGitFileSize {
+		return nil, errGitFileTooLarge
+	}
+	return content, nil
+}
+
+// isRepositoryDir reports whether the directory at path looks like a Git
+// directory to `git clean`: it holds HEAD, objects and refs. A linked
+// worktree's directory keeps objects and refs in the common directory
+// named by its commondir file. Like isNestedRepository, it reports true
+// where it cannot decide. That includes a commondir that cannot be read,
+// that has no bytes at all, which `git clean -n` stops on with an error, or
+// that exceeds maxGitFileSize, and one below a directory that does not
+// exist. A commondir that is absent, or holds only a newline or a NUL,
+// names no other directory: `git clean -n` takes it as not a repository
+// unless HEAD, objects and refs are in the directory itself. Trailing CR and
+// LF are trimmed, then the content is read up to its first NUL byte, as a
+// gitfile is, so a newline before the NUL stays in the path. Keeping the
+// directory for a commondir with no bytes is go-git's fallback: `git clean -n`
+// stops with an error there, which Clean cannot report.
+// Objects and refs may be any file with an execute bit, not only a
+// directory.
+func isRepositoryDir(fs billy.Filesystem, path string) bool {
+	if _, err := fs.Lstat(fs.Join(path, "HEAD")); err != nil {
+		return errors.Is(err, errLeadingSymlink)
+	}
+	common := path
+	content, err := readGitFile(fs, fs.Join(path, "commondir"))
+	switch {
+	case err == nil:
+		var ok bool
+		if len(content) == 0 {
+			return true
+		}
+		content, _, _ = bytes.Cut(bytes.TrimRight(content, "\r\n"), []byte{0})
+		common, ok = worktreeRelative(fs, path, string(content))
+		if !ok {
+			return true
+		}
+		if parent := filepath.Dir(common); parent != "." {
+			if fi, err := fs.Stat(parent); err != nil || !fi.IsDir() {
+				return true
+			}
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return true
+	}
+	for _, name := range []string{"objects", "refs"} {
+		fi, err := fs.Stat(fs.Join(common, name))
+		if err != nil {
+			return errors.Is(err, errLeadingSymlink)
+		}
+		if !fi.IsDir() && runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// cleanStep is one removal doClean plans: an untracked file, or a directory
+// removed once it is empty.
+type cleanStep struct {
+	path string
+	dir  bool
+}
+
+// doClean decides what to keep before it removes anything. Removing as
+// it walks would let one removal change a later keep decision: a nested
+// repository whose gitfile points into an untracked directory would be
+// judged after that directory was removed.
 func (w *Worktree) doClean(status Status, opts *CleanOptions, guard cleanGuard, dir string, files []fs.DirEntry) error {
+	steps, err := w.planClean(nil, status, opts, guard, dir, files)
+	if err != nil {
+		return err
+	}
+	wfs := w.filesystem.walkFilesystem()
+	for _, step := range steps {
+		if err := w.filesystem.validNoLeadingSymlink(step.path); err != nil {
+			return err
+		}
+		if step.dir {
+			_, err = removeDirIfEmpty(wfs, step.path)
+		} else {
+			err = wfs.Remove(step.path)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Worktree) planClean(steps []cleanStep, status Status, opts *CleanOptions, guard cleanGuard, dir string, files []fs.DirEntry) ([]cleanStep, error) {
 	wfs := w.filesystem.walkFilesystem()
 	for _, fi := range files {
 		if guard.skip(dir, fi, files) {
@@ -1583,37 +1885,27 @@ func (w *Worktree) doClean(status Status, opts *CleanOptions, guard cleanGuard, 
 		// relative path under the root
 		path := filepath.Join(dir, fi.Name())
 		if fi.IsDir() {
-			if !opts.Dir {
+			if !opts.Dir || (!guard.tracked(path) && isNestedRepository(wfs, path)) {
 				continue
 			}
 
 			subfiles, err := wfs.ReadDir(path)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			err = w.doClean(status, opts, guard, path, subfiles)
+			steps, err = w.planClean(steps, status, opts, guard, path, subfiles)
 			if err != nil {
-				return err
+				return nil, err
 			}
 		} else if status.IsUntracked(path) {
-			if err := w.filesystem.validNoLeadingSymlink(path); err != nil {
-				return err
-			}
-			if err := wfs.Remove(path); err != nil {
-				return err
-			}
+			steps = append(steps, cleanStep{path: path})
 		}
 	}
 
 	if opts.Dir && dir != "" {
-		if err := w.filesystem.validNoLeadingSymlink(dir); err != nil {
-			return err
-		}
-		_, err := removeDirIfEmpty(wfs, dir)
-		return err
+		steps = append(steps, cleanStep{path: dir, dir: true})
 	}
-
-	return nil
+	return steps, nil
 }
 
 // isGitDirName reports whether a listed name is the repository's own
