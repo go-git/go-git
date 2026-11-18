@@ -391,7 +391,7 @@ func (i *Index) FillCache(root plumbing.Hash) bool {
 	add = func(dir, name string) {
 		s := sums[dir]
 		entries = append(entries, TreeEntry{Path: name, Entries: s.entries, Trees: len(s.subdirs), Hash: s.hash})
-		for _, child := range slices.Sorted(maps.Keys(s.subdirs)) {
+		for _, child := range slices.SortedFunc(maps.Keys(s.subdirs), compareSubtreeNames) {
 			add(s.subdirs[child], child)
 		}
 	}
@@ -399,4 +399,10 @@ func (i *Index) FillCache(root plumbing.Hash) bool {
 
 	i.Cache = &Tree{Entries: entries}
 	return true
+}
+
+// compareSubtreeNames orders the subtrees of a cache-tree directory: shorter
+// names first, then by name. Git writes them in this order.
+func compareSubtreeNames(a, b string) int {
+	return cmp.Or(cmp.Compare(len(a), len(b)), strings.Compare(a, b))
 }

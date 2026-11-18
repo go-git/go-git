@@ -102,6 +102,15 @@ func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error
 		return plumbing.ZeroHash, err
 	}
 
+	// BuildTree has just written every tree of the index, so the cache-tree
+	// can record them, as Git does after a commit. FillCache made it from
+	// these entries, so it is stored without the prune of storeIndex.
+	if idx.FillCache(treeHash) {
+		if err := w.r.Storer.SetIndex(idx); err != nil {
+			return plumbing.ZeroHash, err
+		}
+	}
+
 	return commit, w.updateHEAD(commit)
 }
 
