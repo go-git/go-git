@@ -275,7 +275,12 @@ func (w *Worktree) diffTreeWithStaging(t *object.Tree, reverse bool) (merkletrie
 
 	// A directory the cache-tree records as unchanged is skipped without
 	// reading its tree, as Git does, so Status and a mixed reset work when
-	// such a tree is missing.
+	// such a tree is missing. The cache-tree of an index file is input, so
+	// it is pruned first, on a copy of the index as the stored one may be
+	// shared, to agree with the entries; Commit does not trust it either.
+	pruned := *idx
+	pruned.PruneCache()
+	idx = &pruned
 	to := mindex.NewRootNodeWithOptions(idx, mindex.RootNodeOptions{
 		UpholdExecutableBit: true,
 		CacheTree:           true,
