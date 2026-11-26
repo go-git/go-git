@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/reference"
@@ -775,6 +776,16 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		return true, fmt.Errorf("%w: %q", ErrFilterNotSupported, args.Filter)
 	}
 
+	// A deepen-not argument that names no ref, or more than one, fails the
+	// request before anything is written, whatever else it holds, so that
+	// the client is not first sent acknowledgments for a fetch that cannot
+	// be served. Git's server refuses it while reading the request.
+	notTips, err := resolveDeepenNot(ctx, st, args.DeepenNot)
+	if err != nil {
+		_ = w.Close()
+		return true, err
+	}
+
 	// No want lines: the client found it needs nothing. There is nothing
 	// to answer, so close the stream without writing anything, not even a
 	// flush packet. Git's server sends no response here either.
@@ -846,11 +857,6 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		out.Acknowledgments.Ready = true
 	}
 
-	notTips, err := resolveDeepenNot(st, args.DeepenNot)
-	if err != nil {
-		_ = w.Close()
-		return true, fmt.Errorf("resolving deepen-not: %w", err)
-	}
 	plan, err := planShallow(ctx, st, wants, shallowRequest{
 		clientShallows: args.Shallows,
 		depth:          args.Deepen,
@@ -1151,27 +1157,100 @@ func commitsNoLongerShallow(ctx context.Context, st storage.Storer, wants, clien
 	return unshallows, parents, nil
 }
 
-// resolveDeepenNot resolves each deepen-not argument, a ref name or an object
-// id, to the object it names, peeling annotated tags. The history reachable
-// from these objects is what the shallow fetch leaves out. An argument that
-// is neither a ref nor the id of an object the server has is an error, as on
-// Git's server.
-func resolveDeepenNot(st storage.Storer, refs []string) ([]plumbing.Hash, error) {
-	if len(refs) == 0 {
+// resolveDeepenNot resolves each deepen-not argument to the object it names,
+// peeling annotated tags. The history reachable from these objects is what
+// the shallow fetch leaves out.
+//
+// An argument is a ref name, full or short: it is looked up the way a
+// revision name is, as itself, under refs/, as a tag, as a branch and as a
+// remote-tracking branch. It has to name exactly one ref: a name that names
+// none is refused with ErrDeepenNotNotARef, and so is an object id, and a
+// name that names several with ErrDeepenNotAmbiguous, as on Git's server.
+// With core.warnAmbiguousRefs set to false the first ref found is taken
+// instead, as it is there.
+//
+// A request may repeat an argument millions of times, so the refs are read
+// once for the whole request and a repeated name is looked up once. The
+// listing leaves out root refs such as ORIG_HEAD, so a name spelled like one
+// is also asked of the storage directly, once. It comes first in the order
+// above, and next to a branch or tag of its name it makes the name ambiguous.
+func resolveDeepenNot(ctx context.Context, st storage.Storer, names []string) ([]plumbing.Hash, error) {
+	if len(names) == 0 {
 		return nil, nil
 	}
-	out := make([]plumbing.Hash, 0, len(refs))
-	for _, r := range refs {
+
+	cfg, err := st.Config()
+	if err != nil {
+		return nil, fmt.Errorf("reading config: %w", err)
+	}
+	firstMatchWins := cfg != nil && cfg.Core.WarnAmbiguousRefs == config.OptBoolFalse
+
+	iter, err := st.IterReferences()
+	if err != nil {
+		return nil, fmt.Errorf("reading references: %w", err)
+	}
+	refs := make(map[plumbing.ReferenceName]*plumbing.Reference)
+	err = iter.ForEach(func(ref *plumbing.Reference) error {
+		refs[ref.Name()] = ref
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading references: %w", err)
+	}
+
+	var out []plumbing.Hash
+	seen := map[string]struct{}{}
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+
 		var h plumbing.Hash
-		if ref, err := storer.ResolveReference(st, plumbing.ReferenceName(r)); err == nil {
-			h = ref.Hash()
-		} else if oid, ok := plumbing.FromHex(r); ok {
-			if _, err := st.EncodedObject(plumbing.AnyObject, oid); err != nil {
-				return nil, fmt.Errorf("cannot resolve deepen-not %q", r)
+		found := 0
+		for _, rule := range plumbing.RefRevParseRules {
+			refName := plumbing.ReferenceName(fmt.Sprintf(rule, name))
+			ref := refs[refName]
+			if ref == nil && refName.IsRoot() {
+				root, err := storer.ResolveReference(st, refName)
+				switch {
+				case err == nil && !root.Hash().IsZero():
+					ref = root
+				case err == nil, errors.Is(err, plumbing.ErrReferenceNotFound), errors.Is(err, plumbing.ErrInvalidReferenceName):
+					// No such root ref, or a file that holds no object id.
+				default:
+					return nil, fmt.Errorf("reading reference %q: %w", name, err)
+				}
 			}
-			h = oid
-		} else {
-			return nil, fmt.Errorf("cannot resolve deepen-not %q", r)
+			// A symbolic ref names what its target does, and nothing when
+			// the target is missing.
+			for range storer.MaxResolveRecursion {
+				if ref == nil || ref.Type() != plumbing.SymbolicReference {
+					break
+				}
+				ref = refs[ref.Target()]
+			}
+			// A ref file that holds no object id is no ref, as with the root
+			// refs above.
+			if ref == nil || ref.Type() != plumbing.HashReference || ref.Hash().IsZero() {
+				continue
+			}
+			if found == 0 {
+				h = ref.Hash()
+			}
+			found++
+			if firstMatchWins {
+				break
+			}
+		}
+		switch {
+		case found == 0:
+			return nil, fmt.Errorf("%w: deepen-not %s", ErrDeepenNotNotARef, printable(name))
+		case found > 1:
+			return nil, fmt.Errorf("%w: deepen-not %s", ErrDeepenNotAmbiguous, printable(name))
 		}
 		if peeled, ok := peelToNonTag(st, h); ok {
 			h = peeled
@@ -1179,6 +1258,24 @@ func resolveDeepenNot(st storage.Storer, refs []string) ([]plumbing.Hash, error)
 		out = append(out, h)
 	}
 	return out, nil
+}
+
+// printable returns s with each control character written as \xNN, so that a
+// name taken from a request cannot add lines or terminal escapes to the
+// message that carries it.
+func printable(s string) string {
+	if strings.IndexFunc(s, unicode.IsControl) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			fmt.Fprintf(&b, "\\x%02x", r)
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // reachableCommits returns the set of commits reachable from tips (inclusive),
