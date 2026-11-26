@@ -431,76 +431,82 @@ func (p *pattern) simpleNameMatch(path []string, isDir bool) bool {
 	return false
 }
 
+// globMatch matches a pattern that holds a "/" against path. The pattern has
+// to cover the leading components of path: whatever is left over lies below
+// a matched directory.
+//
+// A "**" splits the pattern into runs of segments. Each run has to match as
+// many consecutive components, the first run at the start of path and every
+// later one wherever it first fits behind the run before it. The first fit
+// is enough: what follows a run is the end of the pattern or another "**",
+// and neither does worse for having more of the path left. A run is tried
+// at most once per component, so the work stays within the number of
+// segments times the number of components.
 func (p *pattern) globMatch(path []string, isDir bool) bool {
-	matched := false
-	canTraverse := false
-	trailingStar := false
 	var brackets bracketCache
-	for i, pattern := range p.pattern {
-		if pattern == "" {
+	// cached is the segment whose bracket expressions brackets holds.
+	cached := -1
+	afterDoubleStar := false
+	for i := 0; i < len(p.pattern); {
+		if p.pattern[i] == "" {
 			if i > 0 {
-				// Only the first empty component anchors a pattern at the root.
+				// Only the first empty segment anchors a pattern at the root.
 				return false
 			}
-			canTraverse = false
+			i++
 			continue
 		}
-		if pattern == zeroToManyDirs {
+		if p.pattern[i] == zeroToManyDirs {
 			if i == len(p.pattern)-1 {
-				// A trailing `**` matches the entries below whatever the
+				// A trailing "**" matches the entries below whatever the
 				// earlier segments consumed, so it needs either a remaining
 				// component or a directory candidate standing in for them.
-				// Assigning matched rather than only raising it stops an
-				// exhausted path from inheriting the previous segment's
-				// result, which would make `a/**/*/**` match `a/f.txt`.
-				matched = len(path) > 0 || isDir
-				trailingStar = matched
-				break
+				// In a directory-only pattern the candidate has to be a
+				// directory as well.
+				return (len(path) > 0 || isDir) && (isDir || !p.dirOnly)
 			}
-			canTraverse = true
+			afterDoubleStar = true
+			i++
 			continue
 		}
-		// Note: If pattern contains ** but isn't exactly **, it's treated as a regular wildcard pattern
-		// (e.g., foo** or **bar) and matchSegment will handle it
-		if len(path) == 0 {
-			return false
+		// A segment that holds "**" next to other bytes, such as "foo**", is
+		// an ordinary glob of its run.
+
+		end := i + 1
+		for end < len(p.pattern) && p.pattern[end] != zeroToManyDirs && p.pattern[end] != "" {
+			end++
 		}
-		// Every segment is a pattern of its own, so the offsets cached for
-		// the previous one no longer mean anything.
-		brackets.reset()
-		if canTraverse {
-			canTraverse = false
-			for len(path) > 0 {
-				e := path[0]
-				path = path[1:]
-				if matchSegment(pattern, e, &brackets) {
-					matched = true
-					break
-				}
-				if len(path) == 0 {
-					// A `**` that never finds the segment following it is a
-					// definitive non-match. Returning here rather than
-					// clearing matched keeps a trailing `**` from reviving
-					// the pattern once the path is exhausted, which would
-					// make `**/bar/**` match directories containing no bar.
-					return false
-				}
-			}
-		} else {
-			if !matchSegment(pattern, path[0], &brackets) {
+		run := p.pattern[i:end]
+
+		start := 0
+		for ; ; start++ {
+			if start+len(run) > len(path) {
 				return false
 			}
-			matched = true
-			path = path[1:]
-			// files matching dir globs, don't match
-			if len(path) == 0 && i < len(p.pattern)-1 {
-				matched = false
+			fits := true
+			for j, glob := range run {
+				if cached != i+j {
+					brackets.reset()
+					cached = i + j
+				}
+				if !matchSegment(glob, path[start+j], &brackets) {
+					fits = false
+					break
+				}
+			}
+			if fits {
+				break
+			}
+			if !afterDoubleStar {
+				return false
 			}
 		}
+		path = path[start+len(run):]
+		afterDoubleStar = false
+		i = end
 	}
-	// Check dirOnly: either we consumed all path (len(path) == 0) or we matched a trailing **
-	if matched && p.dirOnly && !isDir && (len(path) == 0 || trailingStar) {
-		matched = false
-	}
-	return matched
+
+	// A directory-only pattern that used up the whole path has matched its
+	// last component, which then has to be a directory.
+	return len(path) > 0 || isDir || !p.dirOnly
 }

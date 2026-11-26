@@ -315,3 +315,118 @@ func TestMatchSegmentMatchesGit(t *testing.T) {
 		}
 	}
 }
+
+// referenceGlob is the definition of a match between the segments of a
+// pattern and the leading components of a path, written for clarity alone:
+// every "**" tries every number of components.
+func referenceGlob(segments, path []string, isDir, dirOnly bool) bool {
+	if len(segments) == 0 {
+		return len(path) > 0 || isDir || !dirOnly
+	}
+
+	if segments[0] != zeroToManyDirs {
+		var brackets bracketCache
+		return len(path) > 0 && matchSegment(segments[0], path[0], &brackets) &&
+			referenceGlob(segments[1:], path[1:], isDir, dirOnly)
+	}
+	if len(segments) == 1 {
+		return (len(path) > 0 || isDir) && (isDir || !dirOnly)
+	}
+	for skip := 0; skip <= len(path); skip++ {
+		if referenceGlob(segments[1:], path[skip:], isDir, dirOnly) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestGlobMatchAgainstReference tries every pattern of up to five segments
+// against every path of up to five components over a small alphabet, which
+// covers each way "**" can interleave with the segments around it.
+func TestGlobMatchAgainstReference(t *testing.T) {
+	t.Parallel()
+
+	sequences := func(alphabet []string, maxLen int) [][]string {
+		last := [][]string{nil}
+		all := make([][]string, 0, len(alphabet)*maxLen)
+		for range maxLen {
+			next := make([][]string, 0, len(alphabet)*len(last))
+			for _, s := range last {
+				for _, word := range alphabet {
+					next = append(next, append(slices.Clone(s), word))
+				}
+			}
+			all = append(all, next...)
+			last = next
+		}
+		return all
+	}
+
+	paths := sequences([]string{"a", "b"}, 5)
+	for _, segments := range sequences([]string{"a", "b", "*", zeroToManyDirs, ""}, 5) {
+		if len(segments) < 2 {
+			continue
+		}
+		afterAnchor := segments
+		if segments[0] == "" {
+			afterAnchor = segments[1:]
+		}
+		for _, dirOnly := range []bool{false, true} {
+			p := &pattern{pattern: segments, dirOnly: dirOnly, isGlob: true}
+			for _, path := range paths {
+				for _, isDir := range []bool{false, true} {
+					want := referenceGlob(afterAnchor, path, isDir, dirOnly)
+					if got := p.globMatch(path, isDir); got != want {
+						t.Fatalf("pattern %q, dirOnly %v, path %q, isDir %v: got %v, want %v", segments, dirOnly, path, isDir, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestGlobManyDoubleStars matches a pattern with many "**/a" steps against a
+// deep path of matching components that ends in a mismatch. Every "**" can
+// start at many components. Trying each combination of them would not
+// finish, and the test run would time out.
+func TestGlobManyDoubleStars(t *testing.T) {
+	t.Parallel()
+
+	pattern := ParsePattern(strings.Repeat("**/a/", 25)+"b", nil)
+	path := append(slices.Repeat([]string{"a"}, 60), "c")
+	assert.Equal(t, NoMatch, pattern.Match(path, false))
+
+	path[len(path)-1] = "b"
+	assert.Equal(t, Exclude, pattern.Match(path, false))
+}
+
+// BenchmarkGlobManyDoubleStars matches the pattern of
+// TestGlobManyDoubleStars against ever deeper paths. The time per path
+// should grow in step with the depth.
+func BenchmarkGlobManyDoubleStars(b *testing.B) {
+	pattern := ParsePattern(strings.Repeat("**/a/", 25)+"b", nil)
+	for _, depth := range []int{10, 100, 1000} {
+		path := append(slices.Repeat([]string{"a"}, depth), "c")
+		b.Run(strconv.Itoa(depth), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if pattern.Match(path, false) != NoMatch {
+					b.Fatal("matched")
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkGlobDoubleStarNearMiss is the common case in a worktree walk: a
+// path holds the component a "**" pattern looks for, but not what follows.
+func BenchmarkGlobDoubleStarNearMiss(b *testing.B) {
+	pattern := ParsePattern("**/build/out", nil)
+	path := []string{"src", "build", "x", "y.go"}
+	b.ReportAllocs()
+	for b.Loop() {
+		if pattern.Match(path, false) != NoMatch {
+			b.Fatal("matched")
+		}
+	}
+}
