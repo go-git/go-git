@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/go-git/go-git/v6/internal/test/gitenv"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
@@ -95,14 +96,12 @@ func negotiate(t testing.TB, r *canonicalRepo, mode string, wants, shallows []st
 	return ackLines(canonicalUploadPack(t, r, req.Bytes())), ackLines(goGitUploadPack(t, r, req.Bytes()))
 }
 
-// requireReachWalk skips the test unless git decides readiness with
-// can_all_from_reach_with_flag, which ok_to_give_up adopted in git 2.20.
-// Older versions walk from each want separately, in request order, and share
-// no visited commits between those walks, so they can withhold a "ready" or
-// "continue" that later versions send.
-func requireReachWalk(t testing.TB) {
+// requireReadinessAnswers skips the test unless git is at least 2.20. The
+// answers these tests compare were recorded with git 2.54; older versions
+// were not checked and may send "ready" or "continue" in other rounds.
+func requireReadinessAnswers(t testing.TB) {
 	t.Helper()
-	requireGitAtLeast(t, 2, 20, "the can_all_from_reach_with_flag readiness walk")
+	requireGitAtLeast(t, 2, 20, "the readiness answers recorded in these tests")
 }
 
 func TestUploadPackV1NegotiationMatchesCanonical(t *testing.T) {
@@ -115,18 +114,18 @@ func TestUploadPackV1NegotiationMatchesCanonical(t *testing.T) {
 			haves    []string
 			shallows []string
 			depth    int
-			// reachWalk marks cases whose ACKs depend on requireReachWalk.
-			reachWalk bool
+			// readinessAnswers marks cases whose ACKs depend on requireReadinessAnswers.
+			readinessAnswers bool
 		}{
 			{name: "unknown have", wants: []string{"D"}, haves: []string{"u1"}},
 			{name: "ancestor have", wants: []string{"D"}, haves: []string{"C"}},
 			{name: "have on another branch", wants: []string{"Y"}, haves: []string{"C"}},
-			// Upstream counts a commit's parents as had before checking the
-			// commit itself, which decides when plain ACKs stop.
+			// A have that is the parent of an earlier have is acknowledged but
+			// does not end the plain ACKs: the binary keeps acknowledging.
 			{name: "have and its parent", wants: []string{"D"}, haves: []string{"M", "C"}},
 			{name: "parent before child", wants: []string{"D"}, haves: []string{"C", "M"}},
 			{name: "unknown then ancestor", wants: []string{"D"}, haves: []string{"u1", "C"}},
-			// Upstream takes any object it has as common, so the final ACK
+			// Any object the server has counts as common, so the final ACK
 			// after "done" can name a blob.
 			{name: "ancestor then blob", wants: []string{"D"}, haves: []string{"C", "blob:A"}},
 			{name: "blob then unknown", wants: []string{"D"}, haves: []string{"blob:A", "u1"}},
@@ -134,29 +133,26 @@ func TestUploadPackV1NegotiationMatchesCanonical(t *testing.T) {
 			{name: "two wants, one unrelated", wants: []string{"D", "Z"}, haves: []string{"C"}},
 			{name: "two wants through a shared ancestor", wants: []string{"D", "Y"}, haves: []string{"A"}},
 			{name: "descendant of the want", wants: []string{"M"}, haves: []string{"D"}},
-			// W2 is older than the common C2, so the walk from W1 stops at it,
-			// yet upstream still finds W2's parent D among the had commits
-			// when it walks from W2 itself.
-			{name: "want and its parent older than the common commit", wants: []string{"W1", "W2"}, haves: []string{"C2"}, reachWalk: true},
-			{name: "want and its parent older than the common commit, parent first", wants: []string{"W2", "W1"}, haves: []string{"C2"}, reachWalk: true},
-			// Upstream walks the wants oldest first, so W2 is known to reach
-			// D by the time the walk from W3 stops at it.
-			{name: "want whose only parent is an older want", wants: []string{"W3", "W2"}, haves: []string{"C2"}, reachWalk: true},
-			// Upstream send_unshallow adds the parents of the unshallowed M to
-			// the wants before negotiation, so C and Y must reach a common
-			// commit too.
+			// W2 is older than the common C2, and the binary still counts W2
+			// as reaching its parent D, which the client has.
+			{name: "want and its parent older than the common commit", wants: []string{"W1", "W2"}, haves: []string{"C2"}, readinessAnswers: true},
+			{name: "want and its parent older than the common commit, parent first", wants: []string{"W2", "W1"}, haves: []string{"C2"}, readinessAnswers: true},
+			// W3's only parent W2 is an older want that reaches D, and the
+			// binary counts W3 as reaching D too.
+			{name: "want whose only parent is an older want", wants: []string{"W3", "W2"}, haves: []string{"C2"}, readinessAnswers: true},
+			// Deepening unshallows M, and the binary also requires M's parents
+			// C and Y to reach a common commit before answering "ready".
 			{name: "deepen a shallow clone", wants: []string{"D"}, haves: []string{"D"}, shallows: []string{"M"}, depth: 3},
-			// Upstream grafts the client's shallow commits before negotiating,
-			// so the shallow D does not make its parent M, which F forks from,
-			// count as had.
+			// The client's shallow D does not make its parent M, which F forks
+			// from, count as had.
 			{name: "fork below a shallow tip", wants: []string{"F"}, haves: []string{"D"}, shallows: []string{"D"}},
 			{name: "fork below a shallow tip, then unknown", wants: []string{"F"}, haves: []string{"D", "u1"}, shallows: []string{"D"}},
 			// The root K is already had as N's parent, so it adds no common
-			// commit, but it lowers the cutoff below L, and the walk from V
-			// now reaches K: upstream answers the second u1 with "ready".
+			// commit, but sending it lowers the cutoff below L, and V then
+			// reaches K: the binary answers the second u1 with "ready".
 			{name: "had root that lowers the cutoff", wants: []string{"V"}, haves: []string{"N", "u1", "K", "u1"}},
 			// R moves no cutoff and has no parents, but is a new common
-			// commit that W reaches: upstream answers the second u1 with
+			// commit that W reaches: the binary answers the second u1 with
 			// "ready".
 			{name: "newer common root", wants: []string{"W"}, haves: []string{"O", "u1", "R", "u1"}},
 		} {
@@ -167,11 +163,11 @@ func TestUploadPackV1NegotiationMatchesCanonical(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					t.Parallel()
-					// The gated cases send only known haves, for which
-					// upstream reports readiness solely in the "ACK ready"
-					// that multi_ack_detailed sends at a flush.
-					if tc.reachWalk && mode == "multi_ack_detailed" && !done {
-						requireReachWalk(t)
+					// The gated cases send only known haves, for which the
+					// binary reports readiness solely in the "ACK ready" that
+					// multi_ack_detailed sends at a flush.
+					if tc.readinessAnswers && mode == "multi_ack_detailed" && !done {
+						requireReadinessAnswers(t)
 					}
 					r := mergeHistory(t)
 					r.branch("side", "Y")
@@ -208,9 +204,9 @@ func TestUploadPackV1NegotiationMatchesCanonical(t *testing.T) {
 }
 
 // TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical covers commits
-// dated before their parents, or at the same second as the cutoff. Upstream's
-// readiness walk then depends on what earlier walks in the same request
-// marked, so it can say "ready" for one have and not for a later one.
+// dated before their parents, or at the same second as the cutoff. The binary
+// then says "ready" for one have and not for a later one, and the order of the
+// wants can change the answer.
 func TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical(t *testing.T) {
 	t.Parallel()
 
@@ -219,13 +215,13 @@ func TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical(t *testing.T) {
 		build func(at func(minutes int, name string, parents ...string))
 		wants []string
 		haves []string
-		// reachWalk marks cases whose ACKs depend on requireReachWalk.
-		reachWalk bool
+		// readinessAnswers marks cases whose ACKs depend on requireReadinessAnswers.
+		readinessAnswers bool
 	}{
 		{
-			// S is dated before its ancestor W2. Each unknown have walks
-			// again from scratch, so X reaching Cm through S in the first
-			// walk does not carry over to the walk from T.
+			// S is dated before its ancestor W2. After each unknown have the
+			// binary decides afresh, so X leading to Cm through S for the
+			// first one says nothing about T for the next.
 			name: "commit that reached a common one in an earlier walk",
 			build: func(at func(int, string, ...string)) {
 				at(1, "A")
@@ -240,8 +236,8 @@ func TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical(t *testing.T) {
 			haves: []string{"Cm", "u1", "U", "u2"},
 		},
 		{
-			// Cm2 lowers the cutoff below W, so the walk from S1 now visits X
-			// before the walk from W can mark it.
+			// Cm2 lowers the cutoff below W, and the binary withdraws the
+			// "ready" it gave for the haves before it.
 			name: "ready withdrawn after the cutoff moves earlier",
 			build: func(at func(int, string, ...string)) {
 				at(1, "A")
@@ -253,14 +249,14 @@ func TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical(t *testing.T) {
 				at(-60, "S1", "Y", "Cm")
 				at(10, "T", "X")
 			},
-			wants:     []string{"S1", "W", "T"},
-			haves:     []string{"Cm", "u1", "Cm2", "u2"},
-			reachWalk: true,
+			wants:            []string{"S1", "W", "T"},
+			haves:            []string{"Cm", "u1", "Cm2", "u2"},
+			readinessAnswers: true,
 		},
 		{
-			// Returning to P after C1 reached Cm, upstream still walks P's
-			// other parent C2 and leaves X visited but unmarked, so the
-			// walk from T cannot reach Cm through it.
+			// P has the parents C1, which leads to the common Cm, and C2,
+			// which leads through X to the older want W. The binary does
+			// not count T, whose parent is X, as reaching Cm.
 			name: "parent walked after a sibling reached a common commit",
 			build: func(at func(int, string, ...string)) {
 				at(1, "A")
@@ -277,9 +273,42 @@ func TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical(t *testing.T) {
 			haves: []string{"Cm", "u1"},
 		},
 		{
-			// P is dated the same second as the common Cm. Upstream skips
-			// only parents dated before the cutoff, so the walk from W goes
-			// through P and reaches A.
+			// As above, but the parent the client has comes first in P's
+			// parent list. The binary still does not count T as reaching Cm.
+			name: "parent walked after a sibling that the client has",
+			build: func(at func(int, string, ...string)) {
+				at(10, "A")
+				at(20, "W", "A")
+				at(30, "Cm", "A")
+				at(60, "X", "W")
+				at(70, "C2", "X")
+				at(80, "P", "A", "C2")
+				at(5, "S", "P")
+				at(100, "T", "X")
+			},
+			wants: []string{"S", "W", "T"},
+			haves: []string{"Cm", "u1"},
+		},
+		{
+			// S, the oldest want, leads to V through its second parent and V
+			// to the older want W1. V is asked for as well, and once W1 is
+			// known to reach A the binary counts V as reaching it too.
+			name: "want that an older want passed through",
+			build: func(at func(int, string, ...string)) {
+				at(10, "A")
+				at(20, "W1", "A")
+				at(30, "Cm", "A")
+				at(40, "V", "W1")
+				at(5, "S", "Cm", "V")
+			},
+			wants:            []string{"S", "W1", "V"},
+			haves:            []string{"Cm", "u1"},
+			readinessAnswers: true,
+		},
+		{
+			// P is dated the same second as the common Cm. Only parents
+			// dated before the cutoff are left out, so W reaches A
+			// through P.
 			name: "parent dated the same second as the cutoff",
 			build: func(at func(int, string, ...string)) {
 				at(1, "A")
@@ -290,14 +319,41 @@ func TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical(t *testing.T) {
 			wants: []string{"W"},
 			haves: []string{"Cm", "u1"},
 		},
+		{
+			// W1 and W2 are dated the same second, before the common Cm.
+			// With W1 asked for first the binary says ready.
+			name: "wants dated the same second, parent first",
+			build: func(at func(int, string, ...string)) {
+				at(1, "A")
+				at(5, "Cm", "A")
+				at(2, "W1", "A")
+				at(2, "W2", "W1")
+			},
+			wants:            []string{"W1", "W2"},
+			haves:            []string{"Cm", "u1"},
+			readinessAnswers: true,
+		},
+		{
+			// With W2 asked for first the binary withholds readiness.
+			name: "wants dated the same second, child first",
+			build: func(at func(int, string, ...string)) {
+				at(1, "A")
+				at(5, "Cm", "A")
+				at(2, "W1", "A")
+				at(2, "W2", "W1")
+			},
+			wants:            []string{"W2", "W1"},
+			haves:            []string{"Cm", "u1"},
+			readinessAnswers: true,
+		},
 	} {
 		for _, mode := range []string{"", "multi_ack", "multi_ack_detailed"} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
 				// Only multi_ack and multi_ack_detailed answer an unknown
 				// have with readiness.
-				if tc.reachWalk && mode != "" {
-					requireReachWalk(t)
+				if tc.readinessAnswers && mode != "" {
+					requireReadinessAnswers(t)
 				}
 				r := newCanonicalRepo(t)
 				base := r.when
@@ -318,6 +374,106 @@ func TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical(t *testing.T) {
 	}
 }
 
+// TestUploadPackV1NegotiationWithTagWantsMatchesCanonical checks how wants
+// that are annotated tags count towards readiness. A tag counts as the
+// commit it peels to, ordered by that commit's date: W2 reaches the common
+// history only when the older W1 is wanted too, even through a tag. A tag
+// of a blob asks for no history, and a tag of the unrelated Z holds
+// readiness back as Z itself would.
+func TestUploadPackV1NegotiationWithTagWantsMatchesCanonical(t *testing.T) {
+	t.Parallel()
+	requireReadinessAnswers(t)
+
+	for _, tc := range []struct {
+		name  string
+		wants []string
+		ready bool
+	}{
+		{name: "child alone", wants: []string{"W2"}},
+		{name: "child, then tag of its parent", wants: []string{"W2", "tag:W1"}, ready: true},
+		{name: "child, then tag of a tag of its parent", wants: []string{"W2", "tag:tag:W1"}, ready: true},
+		{name: "commit and tag of a blob", wants: []string{"W1", "tag:blob"}, ready: true},
+		{name: "commit and tag of an unrelated commit", wants: []string{"W1", "tag:Z"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newCanonicalRepo(t)
+			r.commit("A")
+			r.commit("W1", "A")
+			r.commit("W2", "W1")
+			r.commit("Z")
+			r.commit("Cm", "A")
+			tag := func(name, target string, typ plumbing.ObjectType) {
+				tag := &object.Tag{Name: "t", Tagger: object.Signature{Name: "t", Email: "t@t"}, Target: r.commits[target], TargetType: typ}
+				o := r.st.NewEncodedObject()
+				require.NoError(t, tag.Encode(o))
+				h, err := r.st.SetEncodedObject(o)
+				require.NoError(t, err)
+				r.commits[name] = h
+			}
+			r.commits["blob"] = r.files[r.commits["A"]]["A"]
+			tag("tag:W1", "W1", plumbing.CommitObject)
+			tag("tag:tag:W1", "tag:W1", plumbing.TagObject)
+			tag("tag:Z", "Z", plumbing.CommitObject)
+			tag("tag:blob", "blob", plumbing.BlobObject)
+			for i, n := range tc.wants {
+				r.branch(fmt.Sprintf("want-%d", i), n)
+			}
+
+			canonical, got := negotiate(t, r, "multi_ack_detailed", tc.wants, nil, 0, []string{"Cm", "u1"}, false)
+			require.Equal(t, canonical, got)
+			want := []string{"ACK " + r.commits["Cm"].String() + " common"}
+			if tc.ready {
+				want = append(want, "ACK 0123456789abcdef0123456789abcdef01234567 ready")
+			}
+			require.Equal(t, append(want, "NAK"), got)
+		})
+	}
+}
+
+// TestUploadPackV1NegotiationIgnoresCommitGraph records a known difference
+// from git. The readiness check orders and bounds its walk by committer
+// date. git does the same in a repository without a commit-graph file, but
+// with one it can answer differently on a history whose dates run against
+// its parent links: here the tip C2 is the oldest commit, and git 2.54
+// answers "ready" once the file exists while it does not without it. go-git
+// does not consult the commit-graph when negotiating, so its answer is the
+// same in both cases. The difference is in which answers say "ready" or
+// "continue"; whether it changes the pack the client receives was not
+// measured.
+func TestUploadPackV1NegotiationIgnoresCommitGraph(t *testing.T) {
+	t.Parallel()
+	requireReadinessAnswers(t)
+
+	r := newCanonicalRepo(t)
+	base := r.when
+	at := func(minutes int, name string, parents ...string) {
+		r.when = base.Add(time.Duration(minutes) * time.Minute)
+		r.commit(name, parents...)
+		r.branch(strings.ToLower(name), name)
+	}
+	at(6, "C0")
+	at(4, "C1", "C0")
+	at(2, "C2", "C1")
+	wants, haves := []string{"C0", "C1", "C2"}, []string{"C0"}
+
+	canonical, withoutGraph := negotiate(t, r, "multi_ack_detailed", wants, nil, 0, haves, false)
+	require.Equal(t, canonical, withoutGraph)
+	require.NotContains(t, strings.Join(withoutGraph, "\n"), " ready")
+
+	out, err := gitenv.Command("git", "-C", r.dir, "commit-graph", "write", "--reachable").CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	canonical, withGraph := negotiate(t, r, "multi_ack_detailed", wants, nil, 0, haves, false)
+	require.Equal(t, withoutGraph, withGraph, "go-git must not depend on the commit-graph file")
+
+	// Only checked against the git version this was observed with; older
+	// ones are free to agree with go-git.
+	requireGitAtLeast(t, 2, 54, "the commit-graph answer this test records")
+	require.Contains(t, strings.Join(canonical, "\n"), " ready",
+		"git no longer answers ready here with a commit-graph; update this test and the comment on sharedHaves")
+}
+
 // shallowServerHistory builds a repository that is itself shallow:
 //
 //	P - X - W   (main)
@@ -327,7 +483,7 @@ func TestUploadPackV1NegotiationOnSkewedHistoryMatchesCanonical(t *testing.T) {
 //	Q
 //
 // with P deleted and X and M listed in its shallow file, so neither has
-// parents for upstream.
+// parents for the binary.
 func shallowServerHistory(t testing.TB) *canonicalRepo {
 	t.Helper()
 	r := newCanonicalRepo(t)
@@ -350,7 +506,7 @@ func shallowServerHistory(t testing.TB) *canonicalRepo {
 // TestUploadPackV1NegotiationOnShallowServerMatchesCanonical checks that the
 // server's own shallow commits count as parentless: M's real parent P is not
 // had, so the walk from W stops at X without reaching a common commit, and
-// upstream answers neither M nor the unknown have that follows it with
+// the binary answers neither M nor the unknown have that follows it with
 // readiness.
 func TestUploadPackV1NegotiationOnShallowServerMatchesCanonical(t *testing.T) {
 	t.Parallel()
@@ -389,11 +545,11 @@ func TestUploadPackV2NegotiationOnShallowServerMatchesCanonical(t *testing.T) {
 	require.NotContains(t, got, "ready")
 }
 
-// mustCommonHaves returns newCommonHaves(st, wants, grafts), failing tb on an
+// mustSharedHaves returns newSharedHaves(st, wants, grafts), failing tb on an
 // error.
-func mustCommonHaves(tb testing.TB, st storage.Storer, wants, grafts []plumbing.Hash) *commonHaves {
+func mustSharedHaves(tb testing.TB, st storage.Storer, wants, grafts []plumbing.Hash) *sharedHaves {
 	tb.Helper()
-	c, err := newCommonHaves(st, wants, grafts)
+	c, err := newSharedHaves(st, wants, grafts)
 	require.NoError(tb, err)
 	return c
 }
@@ -409,54 +565,54 @@ func (s *countingStorer) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (
 	return s.Storer.EncodedObject(t, h)
 }
 
-func TestCommonHavesKeepsReadinessForHavesThatCannotChangeIt(t *testing.T) {
+func TestSharedHavesKeepsReadinessForHavesThatCannotChangeIt(t *testing.T) {
 	t.Parallel()
 	r := mergeHistory(t)
 	st := &countingStorer{Storer: r.st}
-	common := mustCommonHaves(t, st, r.hashes([]string{"C"}), nil)
+	common := mustSharedHaves(t, st, r.hashes([]string{"C"}), nil)
 
-	_, err := common.add(r.commits["Y"])
+	_, err := common.receive(r.commits["Y"])
 	require.NoError(t, err)
-	ready, err := common.okToGiveUp(t.Context())
+	ready, err := common.knowsEnough(t.Context())
 	require.NoError(t, err)
 	require.False(t, ready)
 
-	_, err = common.add(r.commits["Y"])
+	_, err = common.receive(r.commits["Y"])
 	require.NoError(t, err)
-	_, err = common.add(r.files[r.commits["A"]]["A"])
+	_, err = common.receive(r.files[r.commits["A"]]["A"])
 	require.NoError(t, err)
 	reads := st.reads
-	ready, err = common.okToGiveUp(t.Context())
+	ready, err = common.knowsEnough(t.Context())
 	require.NoError(t, err)
 	require.False(t, ready)
 	require.Equal(t, reads, st.reads, "a repeated have or a blob must not trigger another walk")
 
-	_, err = common.add(r.commits["B"])
+	_, err = common.receive(r.commits["B"])
 	require.NoError(t, err)
-	ready, err = common.okToGiveUp(t.Context())
+	ready, err = common.knowsEnough(t.Context())
 	require.NoError(t, err)
 	require.True(t, ready)
 
-	_, err = common.add(r.commits["B"])
+	_, err = common.receive(r.commits["B"])
 	require.NoError(t, err)
 	reads = st.reads
-	ready, err = common.okToGiveUp(t.Context())
+	ready, err = common.knowsEnough(t.Context())
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, reads, st.reads, "a repeated have must not trigger another walk")
 }
 
-func TestCommonHavesWalksAgainWithoutReadingCommitsAgain(t *testing.T) {
+func TestSharedHavesWalksAgainWithoutReadingCommitsAgain(t *testing.T) {
 	t.Parallel()
 	r := mergeHistory(t)
 	st := &countingStorer{Storer: r.st}
-	common := mustCommonHaves(t, st, r.hashes([]string{"D"}), nil)
+	common := mustSharedHaves(t, st, r.hashes([]string{"D"}), nil)
 
 	// A blob sets no cutoff, so the first walk reads all of D's history
 	// without reaching a common commit.
-	_, err := common.add(r.files[r.commits["A"]]["A"])
+	_, err := common.receive(r.files[r.commits["A"]]["A"])
 	require.NoError(t, err)
-	ready, err := common.okToGiveUp(t.Context())
+	ready, err := common.knowsEnough(t.Context())
 	require.NoError(t, err)
 	require.False(t, ready)
 
@@ -464,75 +620,75 @@ func TestCommonHavesWalksAgainWithoutReadingCommitsAgain(t *testing.T) {
 	// the walk reads a commit the first walk already read.
 	for _, n := range []string{"Y", "X", "C"} {
 		reads := st.reads
-		_, err = common.add(r.commits[n])
+		_, err = common.receive(r.commits[n])
 		require.NoError(t, err)
-		_, err = common.okToGiveUp(t.Context())
+		_, err = common.knowsEnough(t.Context())
 		require.NoError(t, err)
 		require.Equal(t, reads, st.reads, "walk after %s read commits again", n)
 	}
-	require.True(t, common.ready)
+	require.True(t, common.enough)
 }
 
-func TestCommonHavesStopsWalkingWhenContextIsDone(t *testing.T) {
+func TestSharedHavesStopsWalkingWhenContextIsDone(t *testing.T) {
 	t.Parallel()
 	r := mergeHistory(t)
-	common := mustCommonHaves(t, r.st, r.hashes([]string{"D"}), nil)
-	_, err := common.add(r.files[r.commits["A"]]["A"])
+	common := mustSharedHaves(t, r.st, r.hashes([]string{"D"}), nil)
+	_, err := common.receive(r.files[r.commits["A"]]["A"])
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = common.okToGiveUp(ctx)
+	_, err = common.knowsEnough(ctx)
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-// TestCommonHavesReadsEachHaveOnce checks that a repeated have, common or not,
-// is answered without reading it again, as upstream keeps parsed objects.
-func TestCommonHavesReadsEachHaveOnce(t *testing.T) {
+// TestSharedHavesReadsEachHaveOnce checks that a repeated have, common or not,
+// is answered without reading it again.
+func TestSharedHavesReadsEachHaveOnce(t *testing.T) {
 	t.Parallel()
 	r := mergeHistory(t)
 	st := &countingStorer{Storer: r.st}
-	common := mustCommonHaves(t, st, r.hashes([]string{"D"}), nil)
+	common := mustSharedHaves(t, st, r.hashes([]string{"D"}), nil)
 
 	blob := r.files[r.commits["A"]]["A"]
 	unknown := plumbing.NewHash(strings.Repeat("1", 40))
 	for range 80 {
-		had, err := common.add(blob)
+		had, err := common.receive(blob)
 		require.NoError(t, err)
 		require.True(t, had)
-		had, err = common.add(unknown)
+		had, err = common.receive(unknown)
 		require.NoError(t, err)
 		require.False(t, had)
 	}
 	require.Equal(t, 2, st.reads)
-	require.Equal(t, blob, common.last)
+	require.Equal(t, blob, common.latest)
 }
 
-// TestCommonHavesPeelsWantsOnce checks that wants that peel to no commit are
+// TestSharedHavesPeelsWantsOnce checks that wants that peel to no commit are
 // not peeled again on every walk.
-func TestCommonHavesPeelsWantsOnce(t *testing.T) {
+func TestSharedHavesPeelsWantsOnce(t *testing.T) {
 	t.Parallel()
 	r := mergeHistory(t)
 	st := &countingStorer{Storer: r.st}
-	common := mustCommonHaves(t, st, []plumbing.Hash{r.files[r.commits["A"]]["A"]}, nil)
+	common := mustSharedHaves(t, st, []plumbing.Hash{r.files[r.commits["A"]]["A"]}, nil)
 
-	_, err := common.add(r.commits["C"])
+	_, err := common.receive(r.commits["C"])
 	require.NoError(t, err)
-	_, err = common.okToGiveUp(t.Context())
+	_, err = common.knowsEnough(t.Context())
 	require.NoError(t, err)
 
-	_, err = common.add(r.commits["X"])
+	_, err = common.receive(r.commits["X"])
 	require.NoError(t, err)
 	reads := st.reads
-	_, err = common.okToGiveUp(t.Context())
+	_, err = common.knowsEnough(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, reads, st.reads, "the wants were peeled again")
 }
 
-// TestCommonHavesIgnoresCommitDatedZero checks that a common commit dated at
-// the epoch does not pin the cutoff, as upstream reads an oldest_have of zero
-// as unset.
-func TestCommonHavesIgnoresCommitDatedZero(t *testing.T) {
+// TestSharedHavesIgnoresCommitDatedZero checks that a common commit dated at
+// the epoch leaves the cutoff unset, as the binary does: after a have dated at
+// the epoch, a later have sets the cutoff again.
+func TestSharedHavesIgnoresCommitDatedZero(t *testing.T) {
 	t.Parallel()
 	r := newCanonicalRepo(t)
 	r.when = time.Unix(0, 0).Add(-time.Minute)
@@ -540,14 +696,16 @@ func TestCommonHavesIgnoresCommitDatedZero(t *testing.T) {
 	r.when = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	r.commit("B", "A")
 	r.commit("C", "B")
-	common := mustCommonHaves(t, r.st, r.hashes([]string{"C"}), nil)
+	common := mustSharedHaves(t, r.st, r.hashes([]string{"C"}), nil)
 
-	_, err := common.add(r.commits["A"])
+	_, err := common.receive(r.commits["A"])
 	require.NoError(t, err)
-	require.Zero(t, common.oldest)
-	_, err = common.add(r.commits["B"])
+	require.Zero(t, common.cutoff)
+	require.False(t, common.cutoffSet)
+	_, err = common.receive(r.commits["B"])
 	require.NoError(t, err)
-	require.Equal(t, r.when.Add(-time.Minute).Unix(), common.oldest)
+	require.Equal(t, r.when.Add(-time.Minute).Unix(), common.cutoff)
+	require.True(t, common.cutoffSet)
 }
 
 // cancelingStorer cancels a context on its first object read.
@@ -595,7 +753,7 @@ func (s blobRefusingStorer) EncodedObject(t plumbing.ObjectType, h plumbing.Hash
 	return obj, err
 }
 
-func TestCommonHavesLooksUpTheTypeOfABlobHave(t *testing.T) {
+func TestSharedHavesLooksUpTheTypeOfABlobHave(t *testing.T) {
 	t.Parallel()
 	st := memory.NewStorage()
 	blob := st.NewEncodedObject()
@@ -608,16 +766,16 @@ func TestCommonHavesLooksUpTheTypeOfABlobHave(t *testing.T) {
 	h, err := st.SetEncodedObject(blob)
 	require.NoError(t, err)
 
-	common := mustCommonHaves(t, blobRefusingStorer{st}, nil, nil)
-	had, err := common.add(h)
+	common := mustSharedHaves(t, blobRefusingStorer{st}, nil, nil)
+	had, err := common.receive(h)
 	require.NoError(t, err)
 	assert.True(t, had)
 }
 
-// A have that is already in theyHave, as an earlier have's parent, can
-// still bring new parents, and so change readiness without moving the
-// cutoff. The answer okToGiveUp gave before must not be reused.
-func TestCommonHavesWalksAgainForNewParentsOfAKnownHave(t *testing.T) {
+// A have that is already implied, as an earlier have's parent, can still
+// bring new parents, and so change readiness without moving the cutoff. The
+// answer given before must not be reused.
+func TestSharedHavesWalksAgainForNewParentsOfAKnownHave(t *testing.T) {
 	t.Parallel()
 	st := memory.NewStorage()
 	root := benchCommit(t, st, 1)
@@ -627,36 +785,36 @@ func TestCommonHavesWalksAgainForNewParentsOfAKnownHave(t *testing.T) {
 	x := benchCommit(t, st, 20, a)
 	c := benchCommit(t, st, 10, x)
 
-	common := mustCommonHaves(t, st, []plumbing.Hash{want}, nil)
-	had, err := common.add(c)
+	common := mustSharedHaves(t, st, []plumbing.Hash{want}, nil)
+	had, err := common.receive(c)
 	require.NoError(t, err)
 	require.True(t, had)
-	ready, err := common.okToGiveUp(context.Background())
+	ready, err := common.knowsEnough(context.Background())
 	require.NoError(t, err)
 	require.False(t, ready, "want does not reach c or x")
 
-	had, err = common.add(x)
+	had, err = common.receive(x)
 	require.NoError(t, err)
 	require.True(t, had)
-	ready, err = common.okToGiveUp(context.Background())
+	ready, err = common.knowsEnough(context.Background())
 	require.NoError(t, err)
 	assert.True(t, ready, "x's parent a is the want's parent")
 }
 
 // A parent the server lacks still counts as had when the client has it, as
-// the parent of a common commit, as upstream's THEY_HAVE flag marks it.
-func TestCommonHavesCountsAMissingParentTheClientHas(t *testing.T) {
+// the parent of a common commit.
+func TestSharedHavesCountsAMissingParentTheClientHas(t *testing.T) {
 	t.Parallel()
 	st := memory.NewStorage()
 	missing := plumbing.NewHash("1111111111111111111111111111111111111111")
 	want := benchCommit(t, st, 3, missing)
 	c := benchCommit(t, st, 2, missing)
 
-	common := mustCommonHaves(t, st, []plumbing.Hash{want}, nil)
-	had, err := common.add(c)
+	common := mustSharedHaves(t, st, []plumbing.Hash{want}, nil)
+	had, err := common.receive(c)
 	require.NoError(t, err)
 	require.True(t, had)
-	ready, err := common.okToGiveUp(context.Background())
+	ready, err := common.knowsEnough(context.Background())
 	require.NoError(t, err)
 	assert.True(t, ready)
 }
@@ -689,12 +847,11 @@ func tagObject(t *testing.T, st *memory.Storage, target plumbing.Hash, typ plumb
 	return h
 }
 
-// TestCommonHavesWantsThatDoNotPeelToACommit checks which wants okToGiveUp
-// skips, as upstream can_all_from_reach_with_flag does: one that peels to an
-// object that is not a commit, or to a tag whose target is missing. A want
-// that cannot be read is an error rather than skipped, where upstream dies
-// on a want it cannot parse.
-func TestCommonHavesWantsThatDoNotPeelToACommit(t *testing.T) {
+// TestSharedHavesWantsThatDoNotPeelToACommit checks which wants knowsEnough
+// leaves out, as the binary does: one that peels to an object that is not a
+// commit, or to a tag whose target is missing. A want that cannot be read is
+// an error rather than left out.
+func TestSharedHavesWantsThatDoNotPeelToACommit(t *testing.T) {
 	t.Parallel()
 	st := memory.NewStorage()
 	root := benchCommit(t, st, 1)
@@ -726,11 +883,11 @@ func TestCommonHavesWantsThatDoNotPeelToACommit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			common := mustCommonHaves(t, unreadableStorer{Storage: st, bad: tc.bad}, tc.wants, nil)
-			had, err := common.add(root)
+			common := mustSharedHaves(t, unreadableStorer{Storage: st, bad: tc.bad}, tc.wants, nil)
+			had, err := common.receive(root)
 			require.NoError(t, err)
 			require.True(t, had)
-			ready, err := common.okToGiveUp(t.Context())
+			ready, err := common.knowsEnough(t.Context())
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err)
 				require.False(t, ready)
@@ -759,4 +916,66 @@ func TestUploadPackV2StopsReadingHavesWhenContextIsDone(t *testing.T) {
 		&UploadPackRequest{GitProtocol: "version=2", StatelessRPC: true})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, st.reads, "haves were looked up after the context was done")
+}
+
+// TestUploadPackV1NegotiationAfterAHaveDatedAtTheEpochMatchesCanonical checks
+// that a have dated at the epoch leaves the cutoff unset, so that the "ready"
+// the binary sends depends on the order of the haves: it is withheld when
+// the epoch-dated c0 comes first, since c9 then sets the cutoff again, and
+// when c9 is repeated after it.
+func TestUploadPackV1NegotiationAfterAHaveDatedAtTheEpochMatchesCanonical(t *testing.T) {
+	t.Parallel()
+	requireReadinessAnswers(t)
+
+	for _, haves := range [][]string{
+		{"c9", "c0", "u1"},
+		{"c9", "c0", "c9", "u1"},
+		{"c0", "c9", "u1"},
+		{"c0", "u1"},
+	} {
+		t.Run(strings.Join(haves, ","), func(t *testing.T) {
+			t.Parallel()
+			r := newCanonicalRepo(t)
+			at := func(seconds int64, name string, parents ...string) {
+				r.when = time.Unix(seconds, 0).UTC().Add(-time.Minute)
+				r.commit(name, parents...)
+			}
+			at(0, "c0")
+			at(7, "c1", "c0")
+			at(15, "c2", "c1")
+			at(23, "c3", "c2")
+			at(30, "c4", "c2")
+			at(46, "c6", "c3")
+			at(53, "c7", "c4")
+			at(61, "c8", "c7", "c0")
+			at(69, "c9", "c8")
+			r.branch("c6", "c6")
+
+			canonical, got := negotiate(t, r, "multi_ack_detailed", []string{"c6"}, nil, 0, haves, false)
+			require.Equal(t, canonical, got)
+		})
+	}
+}
+
+// TestSharedHavesNeedsSomethingSharedEvenForWantsThatAskForNoHistory checks
+// that a want which is not a commit, with no have the server shares, does not
+// make the server ready.
+func TestSharedHavesNeedsSomethingSharedEvenForWantsThatAskForNoHistory(t *testing.T) {
+	t.Parallel()
+	r := mergeHistory(t)
+	blob := r.files[r.commits["A"]]["A"]
+	unknown := plumbing.NewHash(strings.Repeat("1", 40))
+	common := mustSharedHaves(t, r.st, []plumbing.Hash{blob}, nil)
+
+	_, err := common.receive(unknown)
+	require.NoError(t, err)
+	ready, err := common.knowsEnough(t.Context())
+	require.NoError(t, err)
+	require.False(t, ready)
+
+	_, err = common.receive(r.commits["C"])
+	require.NoError(t, err)
+	ready, err = common.knowsEnough(t.Context())
+	require.NoError(t, err)
+	require.True(t, ready)
 }
