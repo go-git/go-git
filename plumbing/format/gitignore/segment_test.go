@@ -330,8 +330,9 @@ func referenceGlob(segments, path []string, isDir, dirOnly bool) bool {
 			referenceGlob(segments[1:], path[1:], isDir, dirOnly)
 	}
 	if len(segments) == 1 {
-		return (len(path) > 0 || isDir) && (isDir || !dirOnly)
+		return len(path) > 0 && (isDir || !dirOnly || len(path) > 1)
 	}
+
 	for skip := 0; skip <= len(path); skip++ {
 		if referenceGlob(segments[1:], path[skip:], isDir, dirOnly) {
 			return true
@@ -376,7 +377,7 @@ func TestGlobMatchAgainstReference(t *testing.T) {
 			for _, path := range paths {
 				for _, isDir := range []bool{false, true} {
 					want := referenceGlob(afterAnchor, path, isDir, dirOnly)
-					if got := p.globMatch(path, isDir); got != want {
+					if got := p.globMatch(path, isDir) != matchNone; got != want {
 						t.Fatalf("pattern %q, dirOnly %v, path %q, isDir %v: got %v, want %v", segments, dirOnly, path, isDir, got, want)
 					}
 				}

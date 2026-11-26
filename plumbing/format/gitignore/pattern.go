@@ -88,26 +88,48 @@ func ParsePattern(p string, domain []string) Pattern {
 }
 
 func (p *pattern) Match(path []string, isDir bool) MatchResult {
+	res, _ := p.match(path, isDir)
+	return res
+}
+
+// matchKind tells how a pattern relates to a path it matches.
+type matchKind int
+
+const (
+	matchNone matchKind = iota
+	// matchBelow means the pattern matches a directory above the path, and
+	// the path lies inside it.
+	matchBelow
+	// matchExact means the pattern matches the path itself.
+	matchExact
+)
+
+// match is Match, and also reports whether the pattern matches the path
+// itself or only a directory above it.
+func (p *pattern) match(path []string, isDir bool) (MatchResult, matchKind) {
 	if len(path) <= len(p.domain) {
-		return NoMatch
+		return NoMatch, matchNone
 	}
 	for i, e := range p.domain {
 		if path[i] != e {
-			return NoMatch
+			return NoMatch, matchNone
 		}
 	}
 
 	path = path[len(p.domain):]
-	if p.isGlob && !p.globMatch(path, isDir) {
-		return NoMatch
-	} else if !p.isGlob && !p.simpleNameMatch(path, isDir) {
-		return NoMatch
+	var kind matchKind
+	if p.isGlob {
+		kind = p.globMatch(path, isDir)
+	} else {
+		kind = p.simpleNameMatch(path, isDir)
 	}
-
-	if p.inclusion {
-		return Include
+	switch {
+	case kind == matchNone:
+		return NoMatch, matchNone
+	case p.inclusion:
+		return Include, kind
 	}
-	return Exclude
+	return Exclude, kind
 }
 
 // matchSegment reports whether name, one path component, matches glob, one
@@ -415,18 +437,18 @@ func isASCIIPunct(ch byte) bool {
 		(ch >= '{' && ch <= '~')
 }
 
-func (p *pattern) simpleNameMatch(path []string, isDir bool) bool {
+func (p *pattern) simpleNameMatch(path []string, isDir bool) matchKind {
 	var brackets bracketCache
-	for i, name := range path {
-		if !matchSegment(p.pattern[0], name, &brackets) {
-			continue
-		}
-		if p.dirOnly && !isDir && i == len(path)-1 {
-			return false
-		}
-		return true
+	last := len(path) - 1
+	if matchSegment(p.pattern[0], path[last], &brackets) && (isDir || !p.dirOnly) {
+		return matchExact
 	}
-	return false
+	for _, name := range path[:last] {
+		if matchSegment(p.pattern[0], name, &brackets) {
+			return matchBelow
+		}
+	}
+	return matchNone
 }
 
 // globMatch matches a pattern that holds a "/" against path. The pattern has
@@ -440,7 +462,7 @@ func (p *pattern) simpleNameMatch(path []string, isDir bool) bool {
 // and neither does worse for having more of the path left. A run is tried
 // at most once per component, so the work stays within the number of
 // segments times the number of components.
-func (p *pattern) globMatch(path []string, isDir bool) bool {
+func (p *pattern) globMatch(path []string, isDir bool) matchKind {
 	var brackets bracketCache
 	// cached is the segment whose bracket expressions brackets holds.
 	cached := -1
@@ -449,7 +471,7 @@ func (p *pattern) globMatch(path []string, isDir bool) bool {
 		if p.pattern[i] == "" {
 			if i > 0 {
 				// Only the first empty segment anchors a pattern at the root.
-				return false
+				return matchNone
 			}
 			i++
 			continue
@@ -457,11 +479,22 @@ func (p *pattern) globMatch(path []string, isDir bool) bool {
 		if p.pattern[i] == zeroToManyDirs {
 			if i == len(p.pattern)-1 {
 				// A trailing "**" matches the entries below whatever the
-				// earlier segments consumed, so it needs either a remaining
-				// component or a directory candidate standing in for them.
-				// In a directory-only pattern the candidate has to be a
-				// directory as well.
-				return (len(path) > 0 || isDir) && (isDir || !p.dirOnly)
+				// earlier segments consumed, and not the directory they
+				// consumed: one of its entries may be re-included by a later
+				// pattern, which could not happen once the directory itself
+				// is excluded. In a directory-only pattern the entry itself
+				// has to be a directory; a file two or more components down
+				// is only inside one that matches.
+
+				switch {
+				case len(path) == 0:
+					return matchNone
+				case isDir || !p.dirOnly:
+					return matchExact
+				case len(path) > 1:
+					return matchBelow
+				}
+				return matchNone
 			}
 			afterDoubleStar = true
 			i++
@@ -479,7 +512,7 @@ func (p *pattern) globMatch(path []string, isDir bool) bool {
 		start := 0
 		for ; ; start++ {
 			if start+len(run) > len(path) {
-				return false
+				return matchNone
 			}
 			fits := true
 			for j, glob := range run {
@@ -496,7 +529,7 @@ func (p *pattern) globMatch(path []string, isDir bool) bool {
 				break
 			}
 			if !afterDoubleStar {
-				return false
+				return matchNone
 			}
 		}
 		path = path[start+len(run):]
@@ -504,9 +537,16 @@ func (p *pattern) globMatch(path []string, isDir bool) bool {
 		i = end
 	}
 
-	// A directory-only pattern that used up the whole path has matched its
-	// last component, which then has to be a directory.
-	return len(path) > 0 || isDir || !p.dirOnly
+	// What is left of path lies inside the directory the pattern matched. A
+	// directory-only pattern that used up the whole path has matched its last
+	// component, which then has to be a directory.
+	switch {
+	case len(path) > 0:
+		return matchBelow
+	case isDir || !p.dirOnly:
+		return matchExact
+	}
+	return matchNone
 }
 
 // trimTrailingSpaces drops the spaces that end a pattern line. A backslash

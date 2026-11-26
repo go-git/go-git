@@ -122,14 +122,14 @@ func (s *ConformanceSuite) gitOracle(patterns []string, path string, isDir bool)
 	if err := materialize(root, path, isDir); err != nil {
 		return false, false
 	}
-	arg := path
-	if isDir && !strings.HasSuffix(arg, "/") {
-		arg += "/"
-	}
+	arg := strings.TrimSuffix(path, "/")
 	// `check-ignore` (without --no-index) stats the path so it can distinguish
 	// dirs from files, which is the only way it produces the same answer as
-	// `git status` for re-include patterns over directories. The platform's
-	// default core.ignorecase applies — that's what real-world callers see.
+	// `git status` for re-include patterns over directories. A directory is
+	// named without a trailing slash, as `git status` sees it: with one,
+	// `foo/**` would match `foo/` itself. The platform's default
+	// core.ignorecase applies — that's what real-world callers see.
+
 	matched, ok := s.runCheckIgnore(root, arg, "")
 	if !ok {
 		return false, false
@@ -313,15 +313,21 @@ func (s *ConformanceSuite) TestWildmatchSlashSemantics() {
 		{"**/bar/*", "deep/foo/bar/baz/", true, "double star continuation with trailing slash"},
 		{"**/bar/**", "deep/foo/bar/baz/", true, "double star with double star continuation"},
 		{"**/bar/*", "deep/foo/bar", false, "double star continuation needs path"},
-		{"**/bar/**", "deep/foo/bar/", true, "double star double star with directory"},
+		{"**/bar/**", "deep/foo/bar/", false, "double star suffix does not match the directory it follows"},
 		{"**/bar/**", "deep/", false, "double star suffix needs the named segment"},
 		{"**/bar/**", "deep/foo/", false, "double star suffix needs the named segment when nested"},
 		{"**/bar/**", "deep/foo/baz/", false, "double star suffix rejects a sibling directory"},
 		{"**/bar/**", "deep/foo/file.txt", false, "double star suffix rejects a file outside the named segment"},
 		{"a/**/*/**", "a/f.txt", false, "double star suffix needs something below the consumed path"},
 		{"a/**/*/**", "a/b/c/f.txt", true, "double star suffix with a path left to cover"},
-		{"a/**/*/**", "a/b/", true, "double star suffix with a directory left to cover"},
+		{"a/**/*/**", "a/b/", false, "double star suffix needs something below a directory too"},
+		{"a/**/*/**", "a/b/c/", true, "double star suffix with a directory to cover"},
 		{"**/*.txt/**", "a/f.txt", false, "double star suffix does not match the segment it follows"},
+		{"a/**/", "a/b/c", true, "directory-only double star suffix takes a file below a directory"},
+		{"a/**/", "a/b/", true, "directory-only double star suffix takes a directory below"},
+		{"a/**/", "a/f", false, "directory-only double star suffix rejects a file right below"},
+		{"/**/", "x/y/z", true, "anchored directory-only double star takes a file below a directory"},
+		{"/**/", "top", false, "anchored directory-only double star rejects a file at the root"},
 		{"**/bar**", "foo/bar/baz", true, "double star with adjacent stars"},
 		{"*/bar/**", "foo/bar/baz/x", true, "mixed single double star"},
 		{"*/bar/**", "deep/foo/bar/baz/x", false, "mixed stars wrong depth"},
@@ -909,9 +915,10 @@ func (s *ConformanceSuite) TestIgnoreRepeatedSlash() {
 }
 
 // TestIgnoreDoubleStarSuffixRequiresSegment verifies that `**/<segment>/**`
-// excludes only paths that actually contain <segment>. Callers such as
-// Worktree.Status stop descending into a directory the matcher excludes, so a
-// directory wrongly reported as ignored hides every untracked file beneath it.
+// excludes only what lies below <segment>, and not the directory of that
+// name. Callers such as Worktree.Status stop descending into a directory the
+// matcher excludes, so a directory wrongly reported as ignored hides every
+// untracked file beneath it, including one a later pattern re-includes.
 func (s *ConformanceSuite) TestIgnoreDoubleStarSuffixRequiresSegment() {
 	patterns := []string{"**/node_modules/**"}
 	m := s.createMatcher(patterns)
@@ -925,10 +932,10 @@ func (s *ConformanceSuite) TestIgnoreDoubleStarSuffixRequiresSegment() {
 		{"src", true, false, "sibling directory"},
 		{"src/pkg", true, false, "nested sibling directory"},
 		{"src/pkg/app.go", false, false, "file below a sibling directory"},
-		{"node_modules", true, true, "the named directory"},
+		{"node_modules", true, false, "the named directory itself"},
 		{"node_modules/react", true, true, "directory below the named directory"},
 		{"node_modules/react/index.js", false, true, "file below the named directory"},
-		{"src/node_modules", true, true, "the named directory nested"},
+		{"src/node_modules", true, false, "the named directory itself when nested"},
 		{"src/node_modules/react/index.js", false, true, "file below a nested match"},
 	}
 	for _, tt := range tests {
@@ -1142,5 +1149,41 @@ func (s *ConformanceSuite) TestTrailingSpaces() {
 	}
 	for _, tt := range tests {
 		s.testMatch(tt.pattern, tt.text, tt.expected, tt.desc)
+	}
+}
+
+// TestIgnoreDirectoryOnlyDoubleStarWithNegation pairs "a/**/" with rules that
+// re-include directories, and asks about files at two depths: a file is
+// excluded because a directory above it is, or because a pattern matches the
+// file itself, and a re-included directory leaves its files to their own
+// patterns while its subdirectories stay with "a/**/".
+func (s *ConformanceSuite) TestIgnoreDirectoryOnlyDoubleStarWithNegation() {
+	paths := []struct {
+		path  string
+		isDir bool
+	}{
+		{"a/f", false},
+		{"a/b", true},
+		{"a/b/file", false},
+		{"a/b/sub", true},
+		{"a/b/sub/file", false},
+	}
+	tests := []struct {
+		patterns []string
+		ignored  []bool
+		desc     string
+	}{
+		{[]string{"a/**/"}, []bool{false, true, true, true, true}, "alone"},
+		{[]string{"a/**/", "!a/**/"}, []bool{false, false, false, false, false}, "negated by the same pattern"},
+		{[]string{"a/**/", "!a/b/"}, []bool{false, false, false, true, true}, "one directory re-included"},
+		{[]string{"!a/b/", "a/**/"}, []bool{false, true, true, true, true}, "re-included before"},
+		{[]string{"a/**/", "!a/b/", "a/b/file"}, []bool{false, false, true, true, true}, "file of a re-included directory excluded again"},
+		{[]string{"a/**/", "!a/b/", "!a/b/sub/"}, []bool{false, false, false, false, false}, "both directories re-included"},
+	}
+	for _, tt := range tests {
+		m := s.createMatcher(tt.patterns)
+		for i, p := range paths {
+			s.assertIgnore(m, tt.patterns, p.path, p.isDir, tt.ignored[i], tt.desc)
+		}
 	}
 }
