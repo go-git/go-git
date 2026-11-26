@@ -59,9 +59,7 @@ func ParsePattern(p string, domain []string) Pattern {
 		p = p[1:]
 	}
 
-	if !strings.HasSuffix(p, "\\ ") {
-		p = strings.TrimRight(p, " ")
-	}
+	p = trimTrailingSpaces(p)
 
 	if strings.HasSuffix(p, patternDirSep) {
 		res.dirOnly = true
@@ -509,4 +507,28 @@ func (p *pattern) globMatch(path []string, isDir bool) bool {
 	// A directory-only pattern that used up the whole path has matched its
 	// last component, which then has to be a directory.
 	return len(path) > 0 || isDir || !p.dirOnly
+}
+
+// trimTrailingSpaces drops the spaces that end a pattern line. A backslash
+// in front of them keeps the first one, as in "a\ ", unless that backslash
+// is itself escaped: in "a\\ " the two backslashes pair up and the space
+// goes. So the first trailing space stays exactly when an odd number of
+// backslashes stands before it.
+func trimTrailingSpaces(p string) string {
+	end := len(p)
+	for end > 0 && p[end-1] == ' ' {
+		end--
+	}
+	if end == len(p) {
+		return p
+	}
+
+	backslashes := 0
+	for backslashes < end && p[end-1-backslashes] == '\\' {
+		backslashes++
+	}
+	if backslashes%2 == 1 {
+		end++
+	}
+	return p[:end]
 }
