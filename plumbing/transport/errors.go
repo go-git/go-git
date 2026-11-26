@@ -48,6 +48,11 @@ var (
 	ErrShallowNotSupported = errors.New("server does not support shallow clients")
 )
 
+// ErrNoCommitsSelected is returned for a fetch whose deepen-since or
+// deepen-not arguments leave no commit to send. The text is the one
+// git upload-pack reports for the same request.
+var ErrNoCommitsSelected = errors.New("no commits selected for shallow requests")
+
 // Errors that refuse a deepen-not argument of a fetch. The texts are those
 // git upload-pack reports for the same requests.
 var (
