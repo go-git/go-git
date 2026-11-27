@@ -36,6 +36,10 @@ var (
 	ErrExactSHA1NotSupported = errors.New("server does not support exact SHA1 refspec")
 	ErrEmptyUrls             = errors.New("URLs cannot be empty")
 	ErrRemoteRefNotFound     = errors.New("couldn't find remote ref")
+	// ErrIncompleteFetch is returned by a fetch whose remote did not send
+	// every object that the fetched references need. No reference is
+	// updated by such a fetch.
+	ErrIncompleteFetch = errors.New("remote did not send all necessary objects")
 )
 
 const (
@@ -588,10 +592,22 @@ func (r *Remote) fetch(ctx context.Context, o *FetchOptions) (sto storer.Referen
 			Filter:      o.Filter,
 		}
 
-		if err := sess.Fetch(ctx, r.s, req); err != nil && !errors.Is(err, transport.ErrNoChange) {
+		err := sess.Fetch(ctx, r.s, req)
+		switch {
+		case errors.Is(err, transport.ErrNoChange):
 			// Note: We receive ErrNoChange when remote is the same as local. At
 			// this point, we have everything we're asking for.
+		case err != nil:
 			return nil, err
+		default:
+			if err := r.checkFetched(wants, localRefs, o); err != nil {
+				// The shallow commits the remote announced belong to the
+				// history it failed to send.
+				if o.Depth != 0 {
+					_ = r.s.SetShallow(shallows)
+				}
+				return nil, err
+			}
 		}
 
 		if o.Filter != "" {
@@ -637,6 +653,69 @@ func (r *Remote) fetch(ctx context.Context, o *FetchOptions) (sto storer.Referen
 	}
 
 	return remoteRefs, nil
+}
+
+// checkFetched reports ErrIncompleteFetch unless the objects that wants need
+// are in storage, so that no reference is set to history the remote did not
+// send. It looks for every commit, tree and blob that the wanted objects
+// reach and that the local references did not reach before the fetch, down
+// to the shallow commits. A fetch that leaves one out is refused by git too,
+// with "did not send all necessary objects".
+//
+// Two kinds of fetch leave objects out on purpose. A fetch with a depth
+// moves the shallow commits, also below references that stay where they
+// are, so there the walk does not stop at the local references. A
+// repository with a promisor remote holds commits and trees whose blobs, or
+// trees, are fetched when they are needed; the absence of an object below a
+// wanted one says nothing there, so only the wanted objects themselves are
+// looked for.
+func (r *Remote) checkFetched(wants []plumbing.Hash, localRefs []*plumbing.Reference, o *FetchOptions) error {
+	cfg, err := r.s.Config()
+	if err != nil {
+		return err
+	}
+	partial := o.Filter != ""
+	for _, remote := range cfg.Remotes {
+		partial = partial || remote.Promisor
+	}
+
+	// What a wanted object reaches may be fetched later from a promisor
+	// remote, so only the wanted objects themselves are looked for.
+	if partial {
+		for _, want := range wants {
+			if err := r.s.HasEncodedObject(want); err != nil {
+				return missingObject("wanted object", want, err)
+			}
+		}
+		return nil
+	}
+
+	shallows, err := r.s.Shallow()
+	if err != nil {
+		return err
+	}
+	check := &fetchCheck{
+		s:        r.s,
+		shallow:  make(map[plumbing.Hash]struct{}, len(shallows)),
+		known:    make(map[plumbing.Hash]struct{}, len(localRefs)),
+		marks:    map[plumbing.Hash]uint8{},
+		queued:   map[plumbing.Hash]int{},
+		complete: map[plumbing.Hash]struct{}{},
+	}
+	for _, hash := range shallows {
+		check.shallow[hash] = struct{}{}
+	}
+	// A fetch with a depth moves the shallow commits, also below
+	// references that stay where they are, so there the references do not
+	// end the walk.
+	if o.Depth == 0 {
+		for _, ref := range localRefs {
+			if ref.Type() == plumbing.HashReference {
+				check.known[ref.Hash()] = struct{}{}
+			}
+		}
+	}
+	return check.run(wants)
 }
 
 func referenceStorageFromRefs(refs []*plumbing.Reference, filterPeeled bool) memory.ReferenceStorage {
