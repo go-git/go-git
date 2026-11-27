@@ -57,6 +57,9 @@ type haveNegotiator struct {
 	pending []plumbing.Hash
 	// batch is the number of new haves the next round offers.
 	batch int
+	// sent holds the haves offered so far. The server can only know of
+	// those, so an acknowledgement of any other object is not taken in.
+	sent map[plumbing.Hash]struct{}
 
 	// common holds the haves the server reported as common.
 	common map[plumbing.Hash]struct{}
@@ -77,6 +80,7 @@ func newHaveNegotiator(haves []plumbing.Hash) *haveNegotiator {
 	return &haveNegotiator{
 		pending: slices.Clone(haves),
 		batch:   firstHaveBatch,
+		sent:    make(map[plumbing.Hash]struct{}),
 		common:  make(map[plumbing.Hash]struct{}),
 	}
 }
@@ -89,8 +93,10 @@ func (n *haveNegotiator) nextRound() (haves []plumbing.Hash, done bool) {
 	fresh := min(n.batch, len(n.pending))
 	haves = slices.Clone(n.repeat)
 	for range fresh {
-		haves = append(haves, n.pending[len(n.pending)-1])
+		have := n.pending[len(n.pending)-1]
 		n.pending = n.pending[:len(n.pending)-1]
+		haves = append(haves, have)
+		n.sent[have] = struct{}{}
 	}
 	n.unacknowledged += fresh
 	n.batch = nextHaveBatch(n.batch)
@@ -101,8 +107,16 @@ func (n *haveNegotiator) nextRound() (haves []plumbing.Hash, done bool) {
 
 // acknowledge takes in the haves the server reported as common in its
 // answer to a round.
+//
+// An acknowledgement of an object that was not offered as a have is passed
+// over. Taking it in would put an object of the server's choosing among the
+// haves every later round repeats, and so have the client vouch for an
+// object it may not hold.
 func (n *haveNegotiator) acknowledge(acks []plumbing.Hash) {
 	for _, ack := range acks {
+		if _, offered := n.sent[ack]; !offered {
+			continue
+		}
 		if _, ok := n.common[ack]; !ok {
 			n.common[ack] = struct{}{}
 			n.repeat = append(n.repeat, ack)

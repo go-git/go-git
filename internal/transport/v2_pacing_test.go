@@ -142,3 +142,42 @@ func TestFetchV2HaveRoundsFollowGit(t *testing.T) {
 		})
 	}
 }
+
+// A server acknowledges an object the client never offered as a have: the
+// commit the client wants, or one it has never heard of. The client sends
+// what it sends to a server that acknowledges nothing: it does not repeat
+// the object as a have, and does not start counting towards giving up as it
+// does after a have of its own was acknowledged.
+func TestFetchV2PassesOverAcknowledgementOfHaveNotOffered(t *testing.T) {
+	t.Parallel()
+
+	wanted := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
+	unknown := plumbing.NewHash("e8d3ffab552895c19b9fcf7aa264d277cde33881")
+
+	requests := func(t *testing.T, acknowledged ...plumbing.Hash) [][]plumbing.Hash {
+		t.Helper()
+
+		haves := make([]plumbing.Hash, 1000)
+		for i := range haves {
+			haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
+		}
+		var sent [][]plumbing.Hash
+		round := func(args *packp.FetchArgs) (*packp.FetchOutput, io.Reader, error) {
+			sent = append(sent, args.Haves)
+			if args.Done {
+				return nil, nil, errStopAfterDone
+			}
+			return &packp.FetchOutput{Acknowledgments: &packp.Acknowledgments{ACKs: acknowledged}}, nil, nil
+		}
+
+		req := &FetchRequest{Wants: []plumbing.Hash{wanted}, Haves: haves}
+		err := FetchV2(context.Background(), memory.NewStorage(), req, round)
+		require.ErrorIs(t, err, errStopAfterDone)
+		return sent
+	}
+
+	unacknowledged := requests(t)
+	for _, acknowledged := range []plumbing.Hash{wanted, unknown} {
+		assert.Equal(t, unacknowledged, requests(t, acknowledged))
+	}
+}
