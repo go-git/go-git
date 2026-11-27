@@ -69,6 +69,9 @@ type haveNegotiator struct {
 	// target is how many haves are to be offered by the end of the next
 	// round, and offered how many have been so far.
 	target, offered int
+	// sent holds the haves offered so far. The server can only know of
+	// those, so an acknowledgement of any other object is not taken in.
+	sent map[plumbing.Hash]struct{}
 
 	// common holds the haves the server reported as common.
 	common map[plumbing.Hash]struct{}
@@ -110,6 +113,7 @@ func newHaveNegotiator(statelessRPC bool, haves []plumbing.Hash) *haveNegotiator
 		statelessRPC: statelessRPC,
 		pending:      slices.Clone(haves),
 		target:       firstHaveBatch,
+		sent:         map[plumbing.Hash]struct{}{},
 		common:       map[plumbing.Hash]struct{}{},
 	}
 }
@@ -138,8 +142,10 @@ func (n *haveNegotiator) nextRound() (haves []plumbing.Hash, done bool) {
 	}
 	fresh := min(batch, len(n.pending))
 	for range fresh {
-		haves = append(haves, n.pending[len(n.pending)-1])
+		have := n.pending[len(n.pending)-1]
 		n.pending = n.pending[:len(n.pending)-1]
+		haves = append(haves, have)
+		n.sent[have] = struct{}{}
 	}
 	n.offered += fresh
 	n.unacknowledged += fresh
@@ -185,8 +191,17 @@ func (n *haveNegotiator) record(acks []packp.ACK) {
 }
 
 // acknowledge takes in acknowledgements, whichever answer they belong to.
+//
+// An acknowledgement of an object that was not offered as a have is passed
+// over, whatever its status. Taking it in would let the server put an object
+// of its choosing among the haves a stateless client repeats, and so have
+// the client vouch for an object it may not hold.
 func (n *haveNegotiator) acknowledge(acks []packp.ACK) {
 	for _, ack := range acks {
+		if _, offered := n.sent[ack.Hash]; !offered {
+			continue
+		}
+
 		if ack.Status > 0 {
 			n.anyAcknowledged = true
 		}
@@ -343,6 +358,9 @@ func NegotiatePack(
 		}
 	}
 
+	// With every want among the caller's haves there is nothing to fetch.
+	// Only those haves can show that: nothing the server says during the
+	// negotiation is evidence of what the client holds.
 	if isSubset(req.Wants, req.Haves) && len(upreq.Shallows) == 0 {
 		if err := pktline.WriteFlush(writer); err != nil {
 			return nil, err
@@ -357,16 +375,6 @@ func NegotiatePack(
 	for firstRound := true; ; firstRound = false {
 		haves, done := negotiator.nextRound()
 		uphav := packp.UploadHaves{Haves: haves, Done: done}
-
-		if isSubset(req.Wants, uphav.Haves) && len(upreq.Shallows) == 0 {
-			if err := pktline.WriteFlush(writer); err != nil {
-				return nil, err
-			}
-			if err := writer.Close(); err != nil && !errors.Is(err, io.EOF) {
-				return nil, fmt.Errorf("closing writer: %w", err)
-			}
-			return nil, ErrNoChange
-		}
 
 		if firstRound || statelessRPC {
 			if err := upreq.Encode(writer); err != nil {

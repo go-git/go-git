@@ -248,6 +248,7 @@ func TestApplyServerACKs(t *testing.T) {
 
 			answers := haveNegotiator{
 				statelessRPC:    tt.statelessRPC,
+				sent:            map[plumbing.Hash]struct{}{plumbing.ZeroHash: {}, commonHash: {}},
 				common:          mapsClone(tt.initialCommon),
 				repeat:          append([]plumbing.Hash(nil), tt.initialStatelessCommon...),
 				anyAcknowledged: tt.initialGotContinue,
@@ -271,7 +272,9 @@ func TestApplyServerACKs(t *testing.T) {
 func TestNegotiatePackStopsImmediatelyOnACKReady(t *testing.T) {
 	t.Parallel()
 
-	readyHash := plumbing.NewHash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	haves := makeSyntheticHaves(40)
+	// Haves are offered from the end of the list.
+	readyHash := haves[len(haves)-1]
 	reader := bytes.NewBuffer(nil)
 	_, err := pktline.WriteString(reader, "ACK "+readyHash.String()+" ready\n")
 	require.NoError(t, err)
@@ -279,7 +282,7 @@ func TestNegotiatePackStopsImmediatelyOnACKReady(t *testing.T) {
 	writer := newMockWriteCloser(nil)
 	req := &FetchRequest{
 		Wants: []plumbing.Hash{plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")},
-		Haves: makeSyntheticHaves(40),
+		Haves: haves,
 	}
 
 	_, err = NegotiatePack(context.TODO(), memory.NewStorage(), capability.List{}, true, reader, writer, req)
@@ -326,6 +329,66 @@ func TestNegotiatePackRepeatsCommonHavesAfterReady(t *testing.T) {
 	requests := strings.SplitAfter(writer.writeBuf.String(), "0000")
 	require.Len(t, requests, 4, "two requests, each a want section and a have section")
 	assert.Equal(t, "0032have "+common.String()+"\n0009done\n", requests[3])
+}
+
+// A server acknowledges an object the client never offered as a have: the
+// commit the client wants, or one it has never heard of. Whatever the status
+// of the acknowledgement, the client sends what it sends to a server that
+// acknowledges nothing. In particular it does not offer the object as a have,
+// which over a stateless connection would tell the server that the client
+// holds it, and it does not take a wanted commit for one it already has.
+func TestNegotiatePackPassesOverAcknowledgementOfHaveNotOffered(t *testing.T) {
+	t.Parallel()
+
+	wanted := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
+	unknown := plumbing.NewHash("e8d3ffab552895c19b9fcf7aa264d277cde33881")
+
+	// 40 haves go out in three rounds, the last with "done", and every
+	// round is answered.
+	negotiate := func(t *testing.T, statelessRPC bool, answers ...string) string {
+		t.Helper()
+
+		reader := &answerScript{}
+		for _, answer := range answers {
+			for line := range strings.SplitAfterSeq(answer, "\n") {
+				if line != "" {
+					_, err := pktline.WriteString(reader, line)
+					require.NoError(t, err)
+				}
+			}
+		}
+		writer := newMockWriteCloser(nil)
+		req := &FetchRequest{Wants: []plumbing.Hash{wanted}, Haves: makeSyntheticHaves(40)}
+
+		_, err := NegotiatePack(context.Background(), memory.NewStorage(), capability.List{}, statelessRPC, reader, writer, req)
+		require.NoError(t, err)
+		requireAllAnswersRead(t, reader)
+		return writer.writeBuf.String()
+	}
+
+	for _, statelessRPC := range []bool{true, false} {
+		for _, acknowledged := range []plumbing.Hash{wanted, unknown} {
+			// An acknowledgement with a status is followed by NAK in the
+			// same answer; one without a status is all of its answer.
+			for _, answer := range []string{
+				"ACK " + acknowledged.String() + " common\nNAK\n",
+				"ACK " + acknowledged.String() + " continue\nNAK\n",
+				"ACK " + acknowledged.String() + " ready\nNAK\n",
+				"ACK " + acknowledged.String() + "\n",
+			} {
+				name := fmt.Sprintf("stateless %t, %q", statelessRPC, answer)
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+
+					unacknowledged := negotiate(t, statelessRPC, "NAK\n", "NAK\n", "NAK\n")
+					written := negotiate(t, statelessRPC, answer, answer, "NAK\n")
+
+					assert.Equal(t, unacknowledged, written)
+					assert.NotContains(t, written, "have "+acknowledged.String())
+				})
+			}
+		}
+	}
 }
 
 func negotiatePackMultiRound(t *testing.T, statelessRPC bool) *mockWriteCloser {
