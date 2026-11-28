@@ -1,4 +1,4 @@
-package diff
+package object
 
 import (
 	"bytes"
@@ -9,7 +9,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/internal/test/gitenv"
+	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/diff"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	"github.com/go-git/go-git/v6/plumbing/format/config"
+	fdiff "github.com/go-git/go-git/v6/plumbing/format/diff"
 )
 
 func FuzzUnifiedEncoder(f *testing.F) {
@@ -23,15 +27,24 @@ func FuzzUnifiedEncoder(f *testing.F) {
 			t.Skip()
 		}
 		contextLines %= 8
-		patch := testFilePatch{
-			from: &testFile{path: "file", mode: filemode.Regular, seed: string(oldContent)},
-			to:   &testFile{path: "file", mode: filemode.Regular, seed: string(newContent)},
+		result, err := diff.NewDefault().Diff(t.Context(), oldContent, newContent, diff.Options{})
+		require.NoError(t, err)
+		entry := func(content []byte) ChangeEntry {
+			hasher := plumbing.FromObjectFormat(config.SHA1)
+			hash, err := hasher.Compute(plumbing.BlobObject, content)
+			require.NoError(t, err)
+			return ChangeEntry{
+				Name: "file",
+				TreeEntry: TreeEntry{
+					Name: "file", Mode: filemode.Regular, Hash: hash,
+				},
+			}
 		}
-		result := patch.Diff()
-		patch.result = result
+		patch := &Patch{filePatches: []fdiff.FilePatch{&textFilePatch{
+			result: result, from: entry(oldContent), to: entry(newContent),
+		}}}
 		var actual bytes.Buffer
-		require.NoError(t, NewUnifiedEncoder(&actual, int(contextLines)).
-			Encode(testPatch{filePatches: []testFilePatch{patch}}))
+		require.NoError(t, fdiff.NewUnifiedEncoder(&actual, int(contextLines)).Encode(patch))
 		if actual.Len() == 0 {
 			require.Equal(t, oldContent, newContent)
 			return

@@ -49,6 +49,11 @@ func TestTargetsAreDiscoverable(t *testing.T) {
 		t.Run(tg.name, func(t *testing.T) {
 			t.Parallel()
 
+			parsed, err := parser.ParseFile(token.NewFileSet(), filepath.Join(root, tg.file), nil, parser.PackageClauseOnly)
+			require.NoError(t, err)
+			require.False(t, strings.HasSuffix(parsed.Name.Name, "_test"),
+				"OSS-Fuzz compiles the target as a regular source file, so it must use the implementation package")
+
 			// compile_native_go_fuzzer resolves a target to a file with
 			//
 			//	grep -r -l --include='*.go' -s "<name>" <package dir>
