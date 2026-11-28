@@ -40,7 +40,7 @@ func BenchmarkCompute(b *testing.B) {
 		backend := xdiff.New(nil)
 		b.ReportAllocs()
 		for b.Loop() {
-			r, err := backend.Diff(ctx, old, updated)
+			r, err := backend.Diff(ctx, old, updated, diff.Options{})
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -56,7 +56,7 @@ func BenchmarkTraversal(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	adapted, err := xdiff.New(nil).Diff(ctx, old, updated)
+	adapted, err := xdiff.New(nil).Diff(ctx, old, updated, diff.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func BenchmarkHunks(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	adapted, err := xdiff.New(nil).Diff(ctx, old, updated)
+	adapted, err := xdiff.New(nil).Diff(ctx, old, updated, diff.Options{})
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -12,19 +12,56 @@ import (
 	"testing"
 	"time"
 
-	native "github.com/go-git/go-xdiff"
-
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/diff"
 	fdiff "github.com/go-git/go-git/v6/plumbing/format/diff"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/x/plugin"
 
 	"github.com/go-git/go-git/v6/x/diff/xdiff"
 )
 
+func isolatedBackend(t *testing.T, scenarios ...string) string {
+	t.Helper()
+	const key = "GO_GIT_XDIFF_TEST"
+	if test, scenario, ok := strings.Cut(os.Getenv(key), ":"); ok && test == t.Name() {
+		return scenario
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := t.Name()
+	for _, scenario := range scenarios {
+		t.Run(scenario, func(t *testing.T) {
+			cmd := exec.Command(executable, "-test.run=^"+regexp.QuoteMeta(name)+"$", "-test.v")
+			cmd.Env = append(os.Environ(), key+"="+name+":"+scenario)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("isolated backend: %v\n%s", err, output)
+			}
+		})
+	}
+	return ""
+}
+
 func TestPatchAndBlameIntegration(t *testing.T) {
 	t.Parallel()
+	scenario := isolatedBackend(t, "default", "filtered", "blank-filtered")
+	if scenario == "" {
+		return
+	}
+	opts := xdiff.Options{FunctionContext: true}
+	switch scenario {
+	case "filtered":
+		opts.IgnoreBlankLines = true
+		opts.IgnoreRegex = []*regexp.Regexp{regexp.MustCompile("(?s).*")}
+	case "blank-filtered":
+		opts.IgnoreBlankLines = true
+	}
+	if err := plugin.Register(plugin.Differ(), func() diff.Differ { return xdiff.New(&opts) }); err != nil {
+		t.Fatal(err)
+	}
 	dir, err := os.MkdirTemp(".", ".git-reference-")
 	if err != nil {
 		t.Fatal(err)
@@ -76,8 +113,9 @@ func TestPatchAndBlameIntegration(t *testing.T) {
 
 	ctx := context.Background()
 	{
-		patch, err := revisions[0].PatchWithOptions(ctx, revisions[1],
-			&object.PatchOptions{Differ: xdiff.New(&xdiff.Options{FunctionContext: true})})
+		patch, err := revisions[0].PatchContext(ctx, revisions[1], &object.PatchOptions{
+			Diff: diff.Options{Algorithm: diff.Histogram},
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,40 +140,22 @@ func TestPatchAndBlameIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(output.String(), "+g() {\n+ two\n+}\n") ||
-			strings.Count(output.String(), "\\ No newline at end of file\n") != 2 {
-			t.Fatalf("unexpected unified output: %s", output.String())
-		}
-		filtered, err := revisions[0].PatchWithOptions(ctx, revisions[1],
-			&object.PatchOptions{Differ: xdiff.New(&xdiff.Options{Diff: native.Options{
-				IgnoreBlankLines: true, IgnoreRegex: []*regexp.Regexp{regexp.MustCompile("(?s).*")},
-			}})})
-		if err != nil {
-			t.Fatal(err)
-		}
-		filteredStats := filtered.Stats()
-		if !reflect.DeepEqual(filteredStats, want) {
-			t.Fatalf("output filters changed raw stats: %+v", filteredStats)
-		}
-		output.Reset()
-		if err := fdiff.NewUnifiedEncoder(&output, 0).EncodeContext(ctx, filtered); err != nil {
-			t.Fatal(err)
-		}
-		if output.Len() != 0 {
-			t.Fatalf("output filters leaked content or headers: %q", output.String())
-		}
-		blankFiltered, err := revisions[0].PatchWithOptions(ctx, revisions[1],
-			&object.PatchOptions{Differ: xdiff.New(&xdiff.Options{Diff: native.Options{IgnoreBlankLines: true}})})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := fdiff.NewUnifiedEncoder(&output, 0).EncodeContext(ctx, blankFiltered); err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(output.String(), "blank.txt") ||
-			!strings.Contains(output.String(), "functions.c") ||
-			!strings.Contains(output.String(), "note.txt") {
-			t.Fatalf("blank-line filter leaked headers or hid other files: %q", output.String())
+		switch scenario {
+		case "default":
+			if !strings.Contains(output.String(), "+g() {\n+ two\n+}\n") ||
+				strings.Count(output.String(), "\\ No newline at end of file\n") != 2 {
+				t.Fatalf("unexpected unified output: %s", output.String())
+			}
+		case "filtered":
+			if output.Len() != 0 {
+				t.Fatalf("output filters leaked content or headers: %q", output.String())
+			}
+		case "blank-filtered":
+			if strings.Contains(output.String(), "blank.txt") ||
+				!strings.Contains(output.String(), "functions.c") ||
+				!strings.Contains(output.String(), "note.txt") {
+				t.Fatalf("blank-line filter leaked headers or hid other files: %q", output.String())
+			}
 		}
 	}
 
@@ -161,12 +181,9 @@ func TestPatchAndBlameIntegration(t *testing.T) {
 		if len(want) != 7 || want[2] != revisions[0].Hash || want[6] != revisions[1].Hash {
 			t.Fatalf("unexpected Git attribution: %v", want)
 		}
-		for _, backend := range []diff.Differ{
-			xdiff.New(nil),
-			xdiff.New(&xdiff.Options{Diff: native.Options{IgnoreRegex: []*regexp.Regexp{regexp.MustCompile("(?s).*")}}}),
-		} {
-			result, err := git.BlameWithOptions(ctx, revisions[1], "functions.c",
-				&git.BlameOptions{Differ: backend})
+		for _, algorithm := range []diff.Algorithm{diff.Default, diff.Histogram} {
+			result, err := git.BlameContext(ctx, revisions[1], "functions.c",
+				&git.BlameOptions{Diff: diff.Options{Algorithm: algorithm}})
 			if err != nil {
 				t.Fatal(err)
 			}

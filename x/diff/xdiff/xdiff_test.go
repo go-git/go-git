@@ -3,6 +3,8 @@ package xdiff_test
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"iter"
 	"reflect"
 	"regexp"
@@ -17,9 +19,13 @@ import (
 	"github.com/go-git/go-git/v6/x/diff/xdiff"
 )
 
-func compare(t *testing.T, d diff.Differ, old, updated []byte) diff.Result {
+func compare(t *testing.T, d diff.Differ, old, updated []byte, options ...diff.Options) diff.Result {
 	t.Helper()
-	r, err := d.Diff(context.Background(), old, updated)
+	opts := diff.Options{}
+	if len(options) != 0 {
+		opts = options[0]
+	}
+	r, err := d.Diff(context.Background(), old, updated, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,23 +50,23 @@ func collectHunks(t *testing.T, sequence iter.Seq2[diff.Hunk, error]) []diff.Hun
 
 func TestOptionsSnapshot(t *testing.T) {
 	t.Parallel()
-	options := xdiff.Options{Diff: native.Options{
-		Algorithm: native.Patience, Anchors: []string{"north"},
+	options := xdiff.Options{
+		Anchors:     []string{"north"},
 		IgnoreRegex: []*regexp.Regexp{regexp.MustCompile("^stamp:")},
-	}}
+	}
 	before := options
-	before.Diff.Anchors = slices.Clone(options.Diff.Anchors)
-	before.Diff.IgnoreRegex = slices.Clone(options.Diff.IgnoreRegex)
+	before.Anchors = slices.Clone(options.Anchors)
+	before.IgnoreRegex = slices.Clone(options.IgnoreRegex)
 	d := xdiff.New(&options)
 	old, updated := []byte("north\neast\nsouth\n"), []byte("south\neast\nnorth\n")
-	want := slices.Collect(compare(t, d, old, updated).Edits())
+	opts := diff.Options{Algorithm: diff.Patience}
+	want := slices.Collect(compare(t, d, old, updated, opts).Edits())
 	if !reflect.DeepEqual(options, before) {
 		t.Fatal("constructor modified options")
 	}
-	options.Diff.Algorithm = native.Algorithm(255)
-	options.Diff.Anchors[0] = "east"
-	options.Diff.IgnoreRegex[0] = regexp.MustCompile("^never$")
-	if got := slices.Collect(compare(t, d, old, updated).Edits()); !reflect.DeepEqual(got, want) {
+	options.Anchors[0] = "east"
+	options.IgnoreRegex[0] = regexp.MustCompile("^never$")
+	if got := slices.Collect(compare(t, d, old, updated, opts).Edits()); !reflect.DeepEqual(got, want) {
 		t.Fatalf("options changed backend: got %+v, want %+v", got, want)
 	}
 	r := compare(t, d, []byte("stamp: yesterday\n"), []byte("stamp: today\n"))
@@ -77,14 +83,17 @@ func TestAlgorithms(t *testing.T) {
 	old := []byte("start\nred\nblue\nred\ngreen\nend\n")
 	updated := []byte("start\ngreen\nred\nblue\nred\nend\n")
 	for _, tc := range []struct {
-		name string
-		opts native.Options
+		name    string
+		options diff.Options
+		opts    native.Options
 	}{
-		{"defaults", native.Options{}},
-		{"minimal", native.Options{Minimal: true}},
-		{"patience", native.Options{Algorithm: native.Patience}},
-		{"anchors", native.Options{Algorithm: native.Patience, Anchors: []string{"green"}}},
-		{"histogram", native.Options{Algorithm: native.Histogram, IndentHeuristic: true}},
+		{"defaults", diff.Options{}, native.Options{}},
+		{"myers", diff.Options{Algorithm: diff.Myers}, native.Options{Algorithm: native.Myers}},
+		{"minimal", diff.Options{Algorithm: diff.Minimal}, native.Options{Minimal: true}},
+		{"patience", diff.Options{Algorithm: diff.Patience}, native.Options{Algorithm: native.Patience}},
+		{"anchors", diff.Options{Algorithm: diff.Patience}, native.Options{Algorithm: native.Patience, Anchors: []string{"green"}}},
+		{"histogram", diff.Options{Algorithm: diff.Histogram, IndentHeuristic: true}, native.Options{Algorithm: native.Histogram, IndentHeuristic: true}},
+		{"indent", diff.Options{IndentHeuristic: true}, native.Options{IndentHeuristic: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -101,33 +110,66 @@ func TestAlgorithms(t *testing.T) {
 					After:  diff.LineRange{Start: c.NewStart, End: c.NewStart + c.NewLines},
 				})
 			}
-			options := &xdiff.Options{Diff: tc.opts}
+			options := &xdiff.Options{Anchors: tc.opts.Anchors}
 			if tc.name == "defaults" {
 				options = nil
 			}
-			got := slices.Collect(compare(t, xdiff.New(options), old, updated).Edits())
+			request := tc.options
+			got := slices.Collect(compare(t, xdiff.New(options), old, updated, request).Edits())
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("got %+v, want %+v", got, want)
 			}
-			if !reflect.DeepEqual(tc.opts, before) {
+			if !reflect.DeepEqual(tc.opts, before) || request != tc.options {
 				t.Fatal("comparison modified options")
 			}
 		})
 	}
-	t.Run("whitespace", func(t *testing.T) {
-		t.Parallel()
-		r := compare(t, xdiff.New(&xdiff.Options{Diff: native.Options{Whitespace: native.IgnoreAllSpace}}),
-			[]byte(" a b\n"), []byte("ab\n"))
-		if got := slices.Collect(r.Edits()); len(got) != 0 {
-			t.Fatalf("whitespace option was lost: %+v", got)
-		}
-	})
-	for _, opts := range []native.Options{
-		{Algorithm: native.Algorithm(255)},
-		{Algorithm: native.Histogram, Minimal: true},
+}
+
+func TestWhitespace(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		flag         diff.Whitespace
+		old, updated string
+	}{
+		{"all", diff.IgnoreAllSpace, " a b\n", "ab\n"},
+		{"change", diff.IgnoreSpaceChange, "a  b\n", "a b\n"},
+		{"end", diff.IgnoreSpaceAtEOL, "ab \t\n", "ab\n"},
+		{"cr", diff.IgnoreCRAtEOL, "ab\r\n", "ab\n"},
+		{"combined", diff.IgnoreCRAtEOL | diff.IgnoreAllSpace, " a b\r\n", "ab\n"},
 	} {
-		if _, err := xdiff.New(&xdiff.Options{Diff: opts}).Diff(context.Background(), old, updated); err == nil {
-			t.Fatalf("accepted invalid options: %+v", opts)
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			backend := xdiff.New(nil)
+			if got := slices.Collect(compare(t, backend, []byte(tc.old), []byte(tc.updated)).Edits()); len(got) == 0 {
+				t.Fatal("fixture has no byte changes")
+			}
+			r := compare(t, backend, []byte(tc.old), []byte(tc.updated), diff.Options{Whitespace: tc.flag})
+			if got := slices.Collect(r.Edits()); len(got) != 0 {
+				t.Fatalf("whitespace option was lost: %+v", got)
+			}
+		})
+	}
+}
+
+func TestUnsupportedOptions(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, opts := range []diff.Options{
+		{Algorithm: diff.Algorithm(255)},
+		{Whitespace: diff.Whitespace(128)},
+		{Whitespace: diff.IgnoreAllSpace | diff.Whitespace(128)},
+	} {
+		for _, inputs := range [][2][]byte{{nil, nil}, {[]byte("old\n"), []byte("new\n")}} {
+			result, err := xdiff.New(nil).Diff(context.Background(), inputs[0], inputs[1], opts)
+			if result != nil || !errors.Is(err, diff.ErrUnsupportedOption) {
+				t.Fatalf("options %+v: result=%v, error=%v", opts, result, err)
+			}
+			if _, err := xdiff.New(nil).Diff(ctx, inputs[0], inputs[1], opts); !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation lost precedence: %v", err)
+			}
 		}
 	}
 }
@@ -216,6 +258,70 @@ func TestFunctionOptions(t *testing.T) {
 	}
 }
 
+func TestSectionOverrides(t *testing.T) {
+	t.Parallel()
+	old := []byte("func first() {\n old\n keep\n}\n\nfunc second() {\n next\n}\n")
+	updated := bytes.Replace(old, []byte(" old\n"), []byte(" new\n"), 1)
+	for _, defaults := range []struct{ names, whole bool }{
+		{false, false}, {true, false}, {false, true}, {true, true},
+	} {
+		options := xdiff.Options{FunctionNames: defaults.names, FunctionContext: defaults.whole}
+		result := compare(t, xdiff.New(&options), old, updated)
+		for _, tc := range []struct {
+			name         string
+			mode         diff.SectionMode
+			names, whole bool
+		}{
+			{"default", diff.SectionDefault, defaults.names, defaults.whole},
+			{"none", diff.SectionNone, false, false},
+			{"function", diff.SectionFunction, true, false},
+			{"whole", diff.SectionWholeFunction, true, true},
+			{"default-again", diff.SectionDefault, defaults.names, defaults.whole},
+		} {
+			t.Run(fmt.Sprintf("names=%t/whole=%t/%s", defaults.names, defaults.whole, tc.name), func(t *testing.T) {
+				t.Parallel()
+				opts := diff.HunkOptions{Section: tc.mode}
+				before := opts
+				hunks := collectHunks(t, result.Hunks(context.Background(), opts))
+				if len(hunks) != 1 {
+					t.Fatalf("hunks=%+v", hunks)
+				}
+				h := hunks[0]
+				if tc.names && !tc.whole && h.Section != "func first() {" {
+					t.Fatalf("section=%q", h.Section)
+				}
+				if !tc.names && !tc.whole && h.Section != "" {
+					t.Fatalf("unexpected section=%q", h.Section)
+				}
+				if tc.whole {
+					if h.Before.Start != 0 || h.Before.End != 4 {
+						t.Fatalf("whole function range=%+v", h.Before)
+					}
+				} else if h.Before != (diff.LineRange{Start: 1, End: 2}) {
+					t.Fatalf("line range=%+v", h.Before)
+				}
+				if opts != before || options.FunctionNames != defaults.names || options.FunctionContext != defaults.whole {
+					t.Fatal("render modified options")
+				}
+			})
+		}
+	}
+	t.Run("invalid-without-edits", func(t *testing.T) {
+		t.Parallel()
+		result := compare(t, xdiff.New(nil), nil, nil)
+		count := 0
+		for h, err := range result.Hunks(context.Background(), diff.HunkOptions{Section: diff.SectionMode(255)}) {
+			count++
+			if !errors.Is(err, diff.ErrUnsupportedOption) || !reflect.DeepEqual(h, diff.Hunk{}) {
+				t.Fatalf("hunk=%+v, error=%v", h, err)
+			}
+		}
+		if count != 1 {
+			t.Fatalf("error yielded %d times", count)
+		}
+	})
+}
+
 func TestReusableIteratorsAndContext(t *testing.T) {
 	t.Parallel()
 	r := compare(t, xdiff.New(nil), []byte("a\nkeep\nb\n"), []byte("A\nkeep\nB\n"))
@@ -261,7 +367,7 @@ func TestHunkErrorsAndEarlyStop(t *testing.T) {
 	r := compare(t, xdiff.New(nil), []byte("old\nsame\nold\n"), []byte("new\nsame\nnew\n"))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := xdiff.New(nil).Diff(ctx, nil, nil); err != context.Canceled {
+	if _, err := xdiff.New(nil).Diff(ctx, nil, nil, diff.Options{}); err != context.Canceled {
 		t.Fatalf("Diff: %v", err)
 	}
 	for _, tc := range []struct {
@@ -272,10 +378,12 @@ func TestHunkErrorsAndEarlyStop(t *testing.T) {
 		{ctx: ctx, want: context.Canceled},
 		{ctx: context.Background(), opts: diff.HunkOptions{Context: -1}},
 		{ctx: context.Background(), opts: diff.HunkOptions{InterHunkContext: -1}},
+		{ctx: context.Background(), opts: diff.HunkOptions{Section: diff.SectionMode(255)}, want: diff.ErrUnsupportedOption},
+		{ctx: ctx, opts: diff.HunkOptions{Section: diff.SectionMode(255)}, want: context.Canceled},
 	} {
 		count := 0
 		for h, err := range r.Hunks(tc.ctx, tc.opts) {
-			if err == nil || (tc.want != nil && err != tc.want) || !reflect.DeepEqual(h, diff.Hunk{}) {
+			if err == nil || (tc.want != nil && !errors.Is(err, tc.want)) || !reflect.DeepEqual(h, diff.Hunk{}) {
 				t.Fatalf("unexpected error yield: %+v, %v", h, err)
 			}
 			count++

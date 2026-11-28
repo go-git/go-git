@@ -4,34 +4,59 @@ This separate Go module adapts `github.com/go-git/go-xdiff` to
 `github.com/go-git/go-git/v6/plumbing/diff`.
 The root module does not depend on this adapter.
 
-Import this module and call `xdiff.New` to select the backend explicitly.
-Pass `xdiff.Options` to select comparison rules and function display behavior.
+Register this backend before the first patch or blame operation.
+Pass `xdiff.Options` to select backend-specific rules and default section behavior.
 The constructor signature is `func New(options *Options) diff.Differ`.
-Its `Diff` field holds native options.
 For example:
 
 ```go
-backend := xdiff.New(&xdiff.Options{
-    Diff: native.Options{Algorithm: native.Histogram},
-    FunctionContext: true,
-})
+import (
+    "github.com/go-git/go-git/v6/plumbing/diff"
+    "github.com/go-git/go-git/v6/x/plugin"
+    "github.com/go-git/go-git/v6/x/diff/xdiff"
+)
+
+// In application setup, before the first diff operation:
+if err := plugin.Register(plugin.Differ(), func() diff.Differ {
+    return xdiff.New(&xdiff.Options{FunctionContext: true})
+}); err != nil {
+    panic(err)
+}
 ```
 
-Here, `native` names `github.com/go-git/go-xdiff`.
+The registry freezes this entry on its first use.
+Import does not register this backend.
 Set `FunctionNames: true` to add section headings.
 Set `FindFunc` to supply a custom function finder.
 Nil `FindFunc` uses native ASCII detection.
 The example tests show backend selection and a custom section heading.
 
-`xdiff.New(nil)` retains the native defaults: Myers with `IndentHeuristic: false`.
-Set `Diff.IndentHeuristic: true` explicitly to enable that heuristic.
+Zero comparison options select Myers with `IndentHeuristic: false`.
+Pass `diff.Options{IndentHeuristic: true}` to enable that heuristic.
+The request controls the heuristic exactly, including an explicit false value.
+Use `diff.Options.Algorithm` to select Default, Myers, Minimal, Patience, or Histogram.
+Default selects native Myers; Minimal selects Myers with minimal mode.
+Use `diff.Options.Whitespace` for the neutral whitespace flags.
+Unknown algorithms and whitespace flags return errors that wrap `diff.ErrUnsupportedOption`.
 Nil options disable function names and full function context.
-The constructor copies the options and both native slices, `Anchors` and `IgnoreRegex`.
+The constructor copies the options and both slices, `Anchors` and `IgnoreRegex`.
 It does not modify caller options.
 Regexp pointers remain shared; do not modify those expressions.
 Use neutral `diff.HunkOptions` to control context lengths.
-Pass the backend through `object.PatchOptions{Differ: backend}` or
-`git.BlameOptions{Differ: backend}` to select it for patches or blame.
+Its `Section` field overrides the backend policy for each render:
+
+- `SectionDefault` retains `FunctionNames` and `FunctionContext`.
+- `SectionNone` disables both function options.
+- `SectionFunction` enables names without whole-function context.
+- `SectionWholeFunction` enables names and whole-function context.
+
+An unknown section mode yields one error that wraps `diff.ErrUnsupportedOption`, without hunks.
+Context cancellation takes precedence over unsupported options.
+Pass comparison options through `object.PatchOptions{Diff: options}` or `git.BlameOptions{Diff: options}`.
+For example, call `oldCommit.Patch(newCommit, &object.PatchOptions{Diff: options})`
+or `git.Blame(commit, path, &git.BlameOptions{Diff: options})`.
+The global registration selects the backend for both operations.
+The runnable examples show global selection, whitespace rules, and section overrides.
 Run the examples:
 
 ```sh

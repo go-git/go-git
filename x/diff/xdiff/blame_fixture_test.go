@@ -1,7 +1,6 @@
 package xdiff_test
 
 import (
-	"context"
 	"reflect"
 	"testing"
 
@@ -9,14 +8,22 @@ import (
 
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/diff"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/storage/memory"
+	"github.com/go-git/go-git/v6/x/plugin"
 
 	"github.com/go-git/go-git/v6/x/diff/xdiff"
 )
 
 func TestBlameInstallSpinnaker(t *testing.T) {
 	t.Parallel()
+	if isolatedBackend(t, "default") == "" {
+		return
+	}
+	if err := plugin.Register(plugin.Differ(), func() diff.Differ { return xdiff.New(nil) }); err != nil {
+		t.Fatal(err)
+	}
 	fixture := fixtures.ByURL("https://github.com/spinnaker/spinnaker.git").One()
 	pack, err := fixture.Packfile()
 	if err != nil {
@@ -40,8 +47,7 @@ func TestBlameInstallSpinnaker(t *testing.T) {
 		t.Fatal(err)
 	}
 	const path = "InstallSpinnaker.sh"
-	result, err := git.BlameWithOptions(context.Background(), commit, path,
-		&git.BlameOptions{Differ: xdiff.New(nil)})
+	result, err := git.Blame(commit, path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
