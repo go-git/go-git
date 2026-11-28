@@ -57,6 +57,11 @@ func TestDefaultEdits(t *testing.T) {
 			edits := result.Edits()
 			require.Equal(t, tc.want, slices.Collect(edits))
 			require.Equal(t, tc.want, slices.Collect(edits))
+			myers, err := diff.NewDefault().Diff(t.Context(), oldContent, newContent, diff.Options{Algorithm: diff.Myers})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, slices.Collect(myers.Edits()))
+			options := diff.HunkOptions{Context: 1, Section: diff.SectionNone}
+			require.Equal(t, render(t, result, options), render(t, myers, options))
 			require.Equal(t, tc.old, string(oldContent))
 			require.Equal(t, tc.new, string(newContent))
 		})
@@ -186,7 +191,6 @@ func TestDefaultComparisonOptions(t *testing.T) {
 		name    string
 		options diff.Options
 	}{
-		{"myers", diff.Options{Algorithm: diff.Myers}},
 		{"minimal", diff.Options{Algorithm: diff.Minimal}},
 		{"patience", diff.Options{Algorithm: diff.Patience}},
 		{"histogram", diff.Options{Algorithm: diff.Histogram}},
@@ -194,6 +198,8 @@ func TestDefaultComparisonOptions(t *testing.T) {
 		{"whitespace", diff.Options{Whitespace: diff.IgnoreAllSpace}},
 		{"unknown whitespace", diff.Options{Whitespace: 255}},
 		{"indent heuristic", diff.Options{IndentHeuristic: true}},
+		{"myers with whitespace", diff.Options{Algorithm: diff.Myers, Whitespace: diff.IgnoreAllSpace}},
+		{"myers with indent heuristic", diff.Options{Algorithm: diff.Myers, IndentHeuristic: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

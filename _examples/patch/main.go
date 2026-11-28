@@ -42,7 +42,7 @@ func main() {
 	}
 
 	ctx := context.Background()
-	options := &object.PatchOptions{Diff: diff.Options{Algorithm: diff.Default}}
+	options := &object.PatchOptions{Diff: diff.Options{Algorithm: diff.Myers}}
 	patch, err := commits[0].PatchContext(ctx, commits[1], options)
 	CheckIfError(err)
 	encoder := fdiff.NewUnifiedEncoder(os.Stdout, fdiff.DefaultContextLines).

@@ -15,6 +15,7 @@ import (
 
 // NewDefault returns go-git's go-diff backend. Each comparison uses an
 // independent diffmatchpatch instance with the existing one-hour time limit.
+// Default and Myers select its Myers-based matcher with half-match heuristics.
 //
 // The backend supports context lengths, inter-hunk context, and section names.
 // Cancellation is checked before and after the underlying comparison, which
@@ -45,7 +46,7 @@ func (d defaultDiffer) Diff(ctx context.Context, oldContent, newContent []byte, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if options.Algorithm != Default {
+	if options.Algorithm != Default && options.Algorithm != Myers {
 		return nil, fmt.Errorf("%w: go-diff algorithm %d", ErrUnsupportedOption, options.Algorithm)
 	}
 	if options.Whitespace != 0 {

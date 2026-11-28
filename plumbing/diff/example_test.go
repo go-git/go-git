@@ -11,7 +11,7 @@ import (
 
 func ExampleDiffer() {
 	backend := diff.NewDefault()
-	result, err := backend.Diff(context.Background(), []byte("one\nold\n"), []byte("one\nnew\n"), diff.Options{})
+	result, err := backend.Diff(context.Background(), []byte("one\nold\n"), []byte("one\nnew\n"), diff.Options{Algorithm: diff.Myers})
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -20,6 +20,7 @@ type Options struct {
 }
 
 // Algorithm selects a matching algorithm.
+// Backends may use different heuristics and produce different edit boundaries.
 type Algorithm uint8
 
 const (
