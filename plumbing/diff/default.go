@@ -131,6 +131,8 @@ func (r *defaultResult) Hunks(ctx context.Context, options HunkOptions) iter.Seq
 		}
 		oldOffsets, newOffsets := recordOffsets(r.old), recordOffsets(r.new)
 		var lines []Line
+		var section string
+		sectionBoundary := 0
 		for first := 0; first < len(r.edits); {
 			if err := ctx.Err(); err != nil {
 				yield(Hunk{}, err)
@@ -159,11 +161,12 @@ func (r *defaultResult) Hunks(ctx context.Context, options HunkOptions) iter.Seq
 			}
 			var err error
 			if options.Section != SectionNone {
-				h.Section, err = r.sectionName(ctx, oldOffsets, h.Before.Start)
+				h.Section, err = r.sectionName(ctx, oldOffsets, h.Before.Start, sectionBoundary, section)
 				if err != nil {
 					yield(Hunk{}, err)
 					return
 				}
+				section, sectionBoundary = h.Section, h.Before.Start
 			}
 			lineCount := h.Before.End - h.Before.Start
 			for _, edit := range r.edits[first : last+1] {
@@ -235,8 +238,8 @@ func recordOffsets(data []byte) []int {
 	return offsets
 }
 
-func (r *defaultResult) sectionName(ctx context.Context, offsets []int, start int) (string, error) {
-	for i := start - 1; i >= 0; i-- {
+func (r *defaultResult) sectionName(ctx context.Context, offsets []int, start, boundary int, previous string) (string, error) {
+	for i := start - 1; i >= boundary; i-- {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
@@ -256,5 +259,5 @@ func (r *defaultResult) sectionName(ctx context.Context, offsets []int, start in
 			return string(bytes.TrimRight(line[:min(len(line), 80)], " \t\r\n\v\f")), nil
 		}
 	}
-	return "", nil
+	return previous, nil
 }

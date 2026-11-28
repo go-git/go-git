@@ -140,6 +140,48 @@ func TestDefaultCustomSection(t *testing.T) {
 	require.Contains(t, render(t, result, diff.HunkOptions{}), "@@ -3 +3 @@ section\n")
 }
 
+func TestDefaultSectionSearchIsLinear(t *testing.T) {
+	t.Parallel()
+	for _, headings := range []bool{false, true} {
+		t.Run(fmt.Sprintf("headings=%t", headings), func(t *testing.T) {
+			t.Parallel()
+			var oldContent, newContent strings.Builder
+			for i := range 100 {
+				prefix := "  "
+				if i%25 == 0 {
+					prefix = "# "
+				}
+				fmt.Fprintf(&oldContent, "%ssection %d\n  same %d\n  old %d\n", prefix, i, i, i)
+				fmt.Fprintf(&newContent, "%ssection %d\n  same %d\n  new %d\n", prefix, i, i, i)
+			}
+			calls := 0
+			result, err := diff.NewDefaultWithOptions(diff.DefaultOptions{
+				FindSection: func(line []byte) (string, bool) {
+					calls++
+					return strings.TrimSpace(string(line)), headings && bytes.HasPrefix(line, []byte("# section "))
+				},
+			}).Diff(t.Context(), []byte(oldContent.String()), []byte(newContent.String()), diff.Options{})
+			require.NoError(t, err)
+			hunks := result.Hunks(t.Context(), diff.HunkOptions{})
+			for range 2 {
+				calls = 0
+				count := 0
+				for hunk, err := range hunks {
+					require.NoError(t, err)
+					expected := ""
+					if headings {
+						expected = fmt.Sprintf("# section %d", count/25*25)
+					}
+					require.Equal(t, expected, hunk.Section)
+					count++
+				}
+				require.Equal(t, 100, count)
+				require.LessOrEqual(t, calls, 300, "each record must be inspected at most once per iteration")
+			}
+		})
+	}
+}
+
 func TestDefaultManyDistinctLines(t *testing.T) {
 	t.Parallel()
 	var content strings.Builder
