@@ -2,6 +2,7 @@ package object
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -27,7 +28,7 @@ func FuzzUnifiedEncoder(f *testing.F) {
 			t.Skip()
 		}
 		contextLines %= 8
-		result, err := diff.NewDefault().Diff(t.Context(), oldContent, newContent, diff.Options{})
+		result, err := diff.NewDefault().Diff(context.Background(), oldContent, newContent, diff.Options{})
 		require.NoError(t, err)
 		entry := func(content []byte) ChangeEntry {
 			hasher := plumbing.FromObjectFormat(config.SHA1)

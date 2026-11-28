@@ -2,6 +2,7 @@ package diff
 
 import (
 	"bytes"
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -11,7 +12,7 @@ func FuzzDefaultEdits(f *testing.F) {
 	f.Add([]byte("one\nold\n"), []byte("one\nnew\n"))
 	f.Add([]byte("\xff\x00"), []byte("\xff\x00\n"))
 	f.Fuzz(func(t *testing.T, oldContent, newContent []byte) {
-		result, err := NewDefault().Diff(t.Context(), oldContent, newContent, Options{})
+		result, err := NewDefault().Diff(context.Background(), oldContent, newContent, Options{})
 		require.NoError(t, err)
 		records := func(data []byte) [][]byte {
 			lines := bytes.SplitAfter(data, []byte{'\n'})
