@@ -15,6 +15,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/diff"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/x/plugin"
 )
 
 // BlameResult represents the result of a Blame operation.
@@ -29,19 +30,19 @@ type BlameResult struct {
 
 // Blame returns a BlameResult with the information about the last author of
 // each line from file `path` at commit `c`.
-func Blame(c *object.Commit, path string) (*BlameResult, error) {
-	return BlameWithOptions(context.Background(), c, path, nil)
+func Blame(c *object.Commit, path string, options *BlameOptions) (*BlameResult, error) {
+	return BlameContext(context.Background(), c, path, options)
 }
 
-// BlameOptions selects the text backend. Nil Differ uses the go-diff backend.
+// BlameOptions controls text comparisons. Nil options use default settings.
 // Output filters do not affect attribution, which uses raw change ranges.
 type BlameOptions struct {
-	Differ diff.Differ
+	Diff diff.Options
 }
 
-// BlameWithOptions returns line attribution with the selected text backend.
+// BlameContext returns line attribution with the registered text backend.
 // The context must be non-nil. Options are not modified.
-func BlameWithOptions(ctx context.Context, c *object.Commit, path string, options *BlameOptions) (*BlameResult, error) {
+func BlameContext(ctx context.Context, c *object.Commit, path string, options *BlameOptions) (*BlameResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -63,9 +64,16 @@ func BlameWithOptions(ctx context.Context, c *object.Commit, path string, option
 
 	b := new(blame)
 	b.ctx = ctx
-	b.differ = diff.NewDefault()
-	if options != nil && options.Differ != nil {
-		b.differ = options.Differ
+	var err error
+	b.differ, err = plugin.Get(plugin.Differ())
+	if err != nil {
+		return nil, err
+	}
+	if b.differ == nil {
+		return nil, errors.New("diff: factory returned a nil backend")
+	}
+	if options != nil {
+		b.options = options.Diff
 	}
 	b.fRev = c
 	b.path = path
@@ -179,8 +187,9 @@ func newLines(contents []string, commits []*object.Commit) []*Line {
 // this struct is internally used by the blame function to hold its
 // inputs, outputs and state.
 type blame struct {
-	ctx    context.Context
-	differ diff.Differ
+	ctx     context.Context
+	differ  diff.Differ
+	options diff.Options
 	// the path of the file to blame
 	path string
 	// the commit of the final revision of the file to blame
@@ -268,7 +277,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 		curItem.Child = nil
 	}
 
-	parents, err := parentsContainingPath(curItem.path, curItem.Commit)
+	parents, err := parentsContainingPath(b.ctx, curItem.path, curItem.Commit)
 	if err != nil {
 		return false, err
 	}
@@ -321,7 +330,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 			return false, err
 		}
 
-		result, err := b.differ.Diff(b.ctx, prevContents, curItem.Contents)
+		result, err := b.differ.Diff(b.ctx, prevContents, curItem.Contents, b.options)
 		if err != nil {
 			return false, err
 		}
@@ -548,12 +557,16 @@ type parentCommit struct {
 	Path   string
 }
 
-func parentsContainingPath(path string, c *object.Commit) ([]parentCommit, error) {
+func parentsContainingPath(ctx context.Context, path string, c *object.Commit) ([]parentCommit, error) {
 	// TODO: benchmark this method making git.object.Commit.parent public instead of using
 	// an iterator
 	var result []parentCommit
 	iter := c.Parents()
+	defer iter.Close()
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		parent, err := iter.Next()
 		if err == io.EOF {
 			return result, nil
@@ -565,16 +578,25 @@ func parentsContainingPath(path string, c *object.Commit) ([]parentCommit, error
 			result = append(result, parentCommit{parent, path})
 		} else {
 			// look for renames
-			patch, err := parent.Patch(c)
+			from, err := parent.Tree()
 			if err != nil {
 				return nil, err
-			} else if patch != nil {
-				for _, fp := range patch.FilePatches() {
-					from, to := fp.Files()
-					if from != nil && to != nil && to.Path() == path {
-						result = append(result, parentCommit{parent, from.Path()})
-						break
-					}
+			}
+			to, err := c.Tree()
+			if err != nil {
+				return nil, err
+			}
+			changes, err := from.DiffContext(ctx, to)
+			if err != nil {
+				if cause := ctx.Err(); cause != nil {
+					return nil, cause
+				}
+				return nil, err
+			}
+			for _, change := range changes {
+				if change.From.Name != "" && change.To.Name == path {
+					result = append(result, parentCommit{parent, change.From.Name})
+					break
 				}
 			}
 		}

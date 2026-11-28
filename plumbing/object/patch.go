@@ -13,33 +13,37 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/diff"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	fdiff "github.com/go-git/go-git/v6/plumbing/format/diff"
+	"github.com/go-git/go-git/v6/x/plugin"
 )
 
 // ErrCanceled is returned when the operation is canceled.
 var ErrCanceled = errors.New("operation canceled")
 
-// PatchOptions selects the text backend. Nil Differ uses the go-diff backend.
-// The backend must be safe for the caller's use of concurrent operations.
+// PatchOptions controls text comparisons. Nil options use default settings.
+// Register the backend with plugin.Differ before the first operation.
 type PatchOptions struct {
-	Differ diff.Differ
+	Diff diff.Options
 }
 
-func getPatch(message string, changes ...*Change) (*Patch, error) {
+func getPatch(message string, options *PatchOptions, changes ...*Change) (*Patch, error) {
 	ctx := context.Background()
-	return getPatchContext(ctx, message, changes...)
+	return getPatchContext(ctx, message, options, changes...)
 }
 
-func getPatchContext(ctx context.Context, message string, changes ...*Change) (*Patch, error) {
-	return getPatchWithOptions(ctx, message, nil, changes...)
-}
-
-func getPatchWithOptions(ctx context.Context, message string, options *PatchOptions, changes ...*Change) (*Patch, error) {
+func getPatchContext(ctx context.Context, message string, options *PatchOptions, changes ...*Change) (*Patch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, ErrCanceled
 	}
-	backend := diff.NewDefault()
-	if options != nil && options.Differ != nil {
-		backend = options.Differ
+	backend, err := plugin.Get(plugin.Differ())
+	if err != nil {
+		return nil, err
+	}
+	if backend == nil {
+		return nil, errors.New("diff: factory returned a nil backend")
+	}
+	var comparison diff.Options
+	if options != nil {
+		comparison = options.Diff
 	}
 	if len(changes) == 0 {
 		return &Patch{message: message}, nil
@@ -53,7 +57,7 @@ func getPatchWithOptions(ctx context.Context, message string, options *PatchOpti
 		default:
 		}
 
-		fp, err := filePatchWithDiffer(ctx, c, backend)
+		fp, err := filePatchWithDiffer(ctx, c, backend, comparison)
 		if err != nil {
 			return nil, err
 		}
@@ -65,10 +69,14 @@ func getPatchWithOptions(ctx context.Context, message string, options *PatchOpti
 }
 
 func filePatchWithContext(ctx context.Context, c *Change) (fdiff.FilePatch, error) {
-	return filePatchWithDiffer(ctx, c, diff.NewDefault())
+	patch, err := getPatchContext(ctx, "", nil, c)
+	if err != nil {
+		return nil, err
+	}
+	return patch.filePatches[0], nil
 }
 
-func filePatchWithDiffer(ctx context.Context, c *Change, backend diff.Differ) (fdiff.FilePatch, error) {
+func filePatchWithDiffer(ctx context.Context, c *Change, backend diff.Differ, options diff.Options) (fdiff.FilePatch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, ErrCanceled
 	}
@@ -99,7 +107,7 @@ func filePatchWithDiffer(ctx context.Context, c *Change, backend diff.Differ) (f
 		}
 	}
 
-	result, err := backend.Diff(ctx, fromContent, toContent)
+	result, err := backend.Diff(ctx, fromContent, toContent, options)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, ErrCanceled

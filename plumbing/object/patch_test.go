@@ -53,7 +53,7 @@ func TestPatchByteContents(t *testing.T) {
 			if !tc.insertion {
 				change.From = entry(tc.old)
 			}
-			patch, err := change.Patch()
+			patch, err := change.Patch(nil)
 			require.NoError(t, err)
 			fp := patch.FilePatches()[0]
 			require.Equal(t, tc.binary, fp.IsBinary())
@@ -84,7 +84,7 @@ func TestPatchByteContents(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			_, err = change.PatchContext(ctx)
+			_, err = change.PatchContext(ctx, nil)
 			require.ErrorIs(t, err, ErrCanceled)
 			if !tc.binary {
 				_, err = filePatchWithContext(ctx, change)
@@ -132,7 +132,7 @@ func (s *PatchSuite) TestStatsWithSubmodules() {
 		},
 	}
 
-	p, err := getPatch("", ch)
+	p, err := getPatch("", nil, ch)
 	s.NoError(err)
 	s.NotNil(p)
 }
@@ -162,7 +162,7 @@ func (s *PatchSuite) TestPatchWithSubmodule() {
 		},
 	}
 
-	p, err := getPatch("", added)
+	p, err := getPatch("", nil, added)
 	s.Require().NoError(err)
 
 	got := p.String()
@@ -188,7 +188,7 @@ func (s *PatchSuite) TestPatchWithSubmodule() {
 		},
 	}
 
-	p, err = getPatch("", updated)
+	p, err = getPatch("", nil, updated)
 	s.Require().NoError(err)
 
 	got = p.String()

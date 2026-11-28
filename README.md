@@ -117,9 +117,17 @@ You can find this [example](_examples/log/main.go) and many others in the [examp
 
 ### Diff backends
 
-The core module uses go-diff by default. Patch generation and blame accept
-an explicit `plumbing/diff.Differ` through `object.PatchOptions` and
-`git.BlameOptions`. There is no global backend registry.
+The core module uses go-diff by default. Register another backend with
+`plugin.Register(plugin.Differ(), factory)` before the first patch or blame
+operation. The first operation freezes registration. Each operation gets
+a backend instance from the factory.
+
+Patch methods accept `*object.PatchOptions` directly. `git.Blame` and
+`git.BlameContext` accept `*git.BlameOptions`. Pass `nil` for defaults.
+Their `Diff` field controls the algorithm, whitespace rules, and indent
+heuristic for that comparison. Unsupported options return an error that
+wraps `diff.ErrUnsupportedOption`. The go-diff backend supports only
+the default comparison settings.
 
 The [patch example](_examples/patch/main.go) shows backend selection,
 context-aware encoding, statistics, and blame. `FilePatch.Diff()` returns
@@ -131,7 +139,11 @@ Comparison errors reach the caller when it creates the patch.
 
 Configure algorithms, section detection, and display filters on the selected
 backend. `NewDefaultWithOptions` accepts a custom section detector.
-Use `UnifiedEncoder.SetHunkOptions` for context and inter-hunk context.
+Use `UnifiedEncoder.SetHunkOptions` for context, inter-hunk context, and
+section mode. `SectionDefault` preserves the backend's section policy.
+`SectionNone` disables headings and function expansion. `SectionFunction`
+requests function headings. `SectionWholeFunction` requests full function
+context; the default go-diff backend does not support this mode.
 The encoder owns metadata, prefixes, colors, and missing-newline notices.
 
 ## Contribute

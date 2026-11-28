@@ -52,7 +52,7 @@ func TestBlameMatchesGit(t *testing.T) {
 			require.NoError(t, err)
 			commit, err := repo.CommitObject(head.Hash())
 			require.NoError(t, err)
-			actual, err := Blame(commit, "file")
+			actual, err := Blame(commit, "file", nil)
 			require.NoError(t, err)
 
 			var hash string
@@ -120,7 +120,7 @@ func (s *BlameSuite) TestBlame() {
 		commit, err := r.CommitObject(plumbing.NewHash(t.rev))
 		s.Require().NoError(err)
 
-		obt, err := Blame(commit, t.path)
+		obt, err := Blame(commit, t.path, nil)
 		s.Require().NoError(err)
 		s.Equal(exp, obt)
 

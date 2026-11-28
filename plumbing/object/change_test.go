@@ -84,14 +84,14 @@ func (s *ChangeSuite) TestInsert() {
 	s.Equal(name, to.Name)
 	s.Equal(blob, to.Hash)
 
-	p, err := change.Patch()
+	p, err := change.Patch(nil)
 	s.NoError(err)
 	s.Equal(1, len(p.FilePatches()))
 	edit := s.singleChange(p.FilePatches()[0].Diff())
 	s.Equal(edit.Before.Start, edit.Before.End)
 	s.Greater(edit.After.End, edit.After.Start)
 
-	p, err = change.PatchContext(context.Background())
+	p, err = change.PatchContext(context.Background(), nil)
 	s.NoError(err)
 	s.Equal(1, len(p.FilePatches()))
 	edit = s.singleChange(p.FilePatches()[0].Diff())
@@ -144,14 +144,14 @@ func (s *ChangeSuite) TestDelete() {
 	s.Equal(name, from.Name)
 	s.Equal(blob, from.Hash)
 
-	p, err := change.Patch()
+	p, err := change.Patch(nil)
 	s.NoError(err)
 	s.Equal(1, len(p.FilePatches()))
 	edit := s.singleChange(p.FilePatches()[0].Diff())
 	s.Greater(edit.Before.End, edit.Before.Start)
 	s.Equal(edit.After.Start, edit.After.End)
 
-	p, err = change.PatchContext(context.Background())
+	p, err = change.PatchContext(context.Background(), nil)
 	s.NoError(err)
 	s.Equal(1, len(p.FilePatches()))
 	edit = s.singleChange(p.FilePatches()[0].Diff())
@@ -218,12 +218,12 @@ func (s *ChangeSuite) TestModify() {
 	s.Equal(name, to.Name)
 	s.Equal(toBlob, to.Hash)
 
-	p, err := change.Patch()
+	p, err := change.Patch(nil)
 	s.NoError(err)
 	s.Equal(1, len(p.FilePatches()))
 	s.assertPatchContents(p.FilePatches()[0].Diff(), from, to)
 
-	p, err = change.PatchContext(context.Background())
+	p, err = change.PatchContext(context.Background(), nil)
 	s.NoError(err)
 	s.Equal(1, len(p.FilePatches()))
 	s.assertPatchContents(p.FilePatches()[0].Diff(), from, to)
@@ -449,7 +449,7 @@ func (s *ChangeSuite) TestCancel() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	p, err := change.PatchContext(ctx)
+	p, err := change.PatchContext(ctx, nil)
 	s.Nil(p)
 	s.ErrorContains(err, "operation canceled")
 }

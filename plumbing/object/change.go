@@ -82,21 +82,15 @@ func (c *Change) String() string {
 }
 
 // Patch returns a Patch with metadata and text differences for the file.
-func (c *Change) Patch() (*Patch, error) {
-	return c.PatchContext(context.Background())
+func (c *Change) Patch(options *PatchOptions) (*Patch, error) {
+	return c.PatchContext(context.Background(), options)
 }
 
 // PatchContext returns a Patch with metadata and text differences for the file.
 // If the context expires, a non-nil error is returned.
 // Provided context must be non-nil.
-func (c *Change) PatchContext(ctx context.Context) (*Patch, error) {
-	return c.PatchWithOptions(ctx, nil)
-}
-
-// PatchWithOptions creates a patch with the selected text backend.
-// A nil options value uses the default backend. The context must be non-nil.
-func (c *Change) PatchWithOptions(ctx context.Context, options *PatchOptions) (*Patch, error) {
-	return getPatchWithOptions(ctx, "", options, c)
+func (c *Change) PatchContext(ctx context.Context, options *PatchOptions) (*Patch, error) {
+	return getPatchContext(ctx, "", options, c)
 }
 
 func (c *Change) name() string {
@@ -149,19 +143,13 @@ func (c Changes) String() string {
 }
 
 // Patch returns a Patch with metadata and text differences for the changes.
-func (c Changes) Patch() (*Patch, error) {
-	return c.PatchContext(context.Background())
+func (c Changes) Patch(options *PatchOptions) (*Patch, error) {
+	return c.PatchContext(context.Background(), options)
 }
 
 // PatchContext returns a Patch with metadata and text differences for the changes.
 // If the context expires, a non-nil error is returned.
 // Provided context must be non-nil.
-func (c Changes) PatchContext(ctx context.Context) (*Patch, error) {
-	return c.PatchWithOptions(ctx, nil)
-}
-
-// PatchWithOptions creates patches with the selected text backend.
-// A nil options value uses the default backend. The context must be non-nil.
-func (c Changes) PatchWithOptions(ctx context.Context, options *PatchOptions) (*Patch, error) {
-	return getPatchWithOptions(ctx, "", options, c...)
+func (c Changes) PatchContext(ctx context.Context, options *PatchOptions) (*Patch, error) {
+	return getPatchContext(ctx, "", options, c...)
 }

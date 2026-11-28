@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -51,7 +52,7 @@ func TestDefaultEdits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			oldContent, newContent := []byte(tc.old), []byte(tc.new)
-			result, err := diff.NewDefault().Diff(t.Context(), oldContent, newContent)
+			result, err := diff.NewDefault().Diff(t.Context(), oldContent, newContent, diff.Options{})
 			require.NoError(t, err)
 			edits := result.Edits()
 			require.Equal(t, tc.want, slices.Collect(edits))
@@ -83,7 +84,7 @@ func TestDefaultHunksMatchGit(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			result, err := diff.NewDefault().Diff(t.Context(), []byte(tc.old), []byte(tc.new))
+			result, err := diff.NewDefault().Diff(t.Context(), []byte(tc.old), []byte(tc.new), diff.Options{})
 			require.NoError(t, err)
 			options := diff.HunkOptions{
 				Context: tc.context, InterHunkContext: tc.inter,
@@ -129,9 +130,26 @@ func TestDefaultCustomSection(t *testing.T) {
 	backend := diff.NewDefaultWithOptions(options)
 	options.FindSection = nil
 	result, err := backend.Diff(t.Context(),
-		[]byte("# section\n  same\n  old\n"), []byte("# section\n  same\n  new\n"))
+		[]byte("# section\n  same\n  old\n"), []byte("# section\n  same\n  new\n"), diff.Options{})
 	require.NoError(t, err)
 	require.Contains(t, render(t, result, diff.HunkOptions{}), "@@ -3 +3 @@ section\n")
+}
+
+func TestDefaultManyDistinctLines(t *testing.T) {
+	t.Parallel()
+	var content strings.Builder
+	for i := range 300 {
+		fmt.Fprintf(&content, "line %d\n", i)
+	}
+	before := strings.TrimSuffix(content.String(), "\n")
+	after := strings.Replace(before, "line 128\n", "replacement\n", 1)
+	after = strings.Replace(after, "line 260\n", "first\nsecond\n", 1)
+	result, err := diff.NewDefault().Diff(t.Context(), []byte(before), []byte(after), diff.Options{})
+	require.NoError(t, err)
+	require.Equal(t, []diff.Edit{
+		{Before: diff.LineRange{Start: 128, End: 129}, After: diff.LineRange{Start: 128, End: 129}},
+		{Before: diff.LineRange{Start: 260, End: 261}, After: diff.LineRange{Start: 260, End: 262}},
+	}, slices.Collect(result.Edits()))
 }
 
 func TestDefaultErrors(t *testing.T) {
@@ -139,10 +157,10 @@ func TestDefaultErrors(t *testing.T) {
 	backend := diff.NewDefault()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := backend.Diff(ctx, nil, nil)
+	_, err := backend.Diff(ctx, nil, nil, diff.Options{})
 	require.ErrorIs(t, err, context.Canceled)
 
-	result, err := backend.Diff(t.Context(), []byte("old\n0\nold\n"), []byte("new\n0\nnew\n"))
+	result, err := backend.Diff(t.Context(), []byte("old\n0\nold\n"), []byte("new\n0\nnew\n"), diff.Options{})
 	require.NoError(t, err)
 	count := 0
 	for hunk, err := range result.Hunks(ctx, diff.HunkOptions{}) {
@@ -162,6 +180,69 @@ func TestDefaultErrors(t *testing.T) {
 	}
 }
 
+func TestDefaultComparisonOptions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		options diff.Options
+	}{
+		{"myers", diff.Options{Algorithm: diff.Myers}},
+		{"minimal", diff.Options{Algorithm: diff.Minimal}},
+		{"patience", diff.Options{Algorithm: diff.Patience}},
+		{"histogram", diff.Options{Algorithm: diff.Histogram}},
+		{"unknown algorithm", diff.Options{Algorithm: 255}},
+		{"whitespace", diff.Options{Whitespace: diff.IgnoreAllSpace}},
+		{"unknown whitespace", diff.Options{Whitespace: 255}},
+		{"indent heuristic", diff.Options{IndentHeuristic: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			options := tc.options
+			result, err := diff.NewDefault().Diff(t.Context(), nil, nil, options)
+			require.ErrorIs(t, err, diff.ErrUnsupportedOption)
+			require.Nil(t, result)
+			require.Equal(t, tc.options, options)
+		})
+	}
+}
+
+func TestDefaultSectionModes(t *testing.T) {
+	t.Parallel()
+	result, err := diff.NewDefault().Diff(t.Context(),
+		[]byte("func example() {\n  old\n}\n"),
+		[]byte("func example() {\n  new\n}\n"), diff.Options{})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		mode        diff.SectionMode
+		section     string
+		unsupported bool
+	}{
+		{name: "default", section: "func example() {"},
+		{name: "none", mode: diff.SectionNone},
+		{name: "function", mode: diff.SectionFunction, section: "func example() {"},
+		{name: "whole function", mode: diff.SectionWholeFunction, unsupported: true},
+		{name: "unknown", mode: 255, unsupported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			count := 0
+			for hunk, err := range result.Hunks(t.Context(), diff.HunkOptions{Section: tc.mode}) {
+				count++
+				if tc.unsupported {
+					require.Zero(t, hunk)
+					require.ErrorIs(t, err, diff.ErrUnsupportedOption)
+				} else {
+					require.NoError(t, err)
+					require.Equal(t, tc.section, hunk.Section)
+					require.Equal(t, diff.LineRange{Start: 1, End: 2}, hunk.Before)
+				}
+			}
+			require.Equal(t, 1, count)
+		})
+	}
+}
+
 func TestDefaultIteratorTermination(t *testing.T) {
 	t.Parallel()
 	sections := 0
@@ -170,7 +251,7 @@ func TestDefaultIteratorTermination(t *testing.T) {
 			sections++
 			return "section", true
 		},
-	}).Diff(t.Context(), []byte("old\nsame\nold\n"), []byte("new\nsame\nnew\n"))
+	}).Diff(t.Context(), []byte("old\nsame\nold\n"), []byte("new\nsame\nnew\n"), diff.Options{})
 	require.NoError(t, err)
 	for range result.Edits() {
 		break
@@ -203,7 +284,7 @@ func TestDefaultHunkCancellation(t *testing.T) {
 			if stage == "section" {
 				options.FindSection = func([]byte) (string, bool) { cancel(); return "same", true }
 			}
-			result, err := diff.NewDefaultWithOptions(options).Diff(ctx, []byte("same\nold\n"), []byte("same\nnew\n"))
+			result, err := diff.NewDefaultWithOptions(options).Diff(ctx, []byte("same\nold\n"), []byte("same\nnew\n"), diff.Options{})
 			require.NoError(t, err)
 			hunkCount, errors := 0, 0
 			for hunk, err := range result.Hunks(ctx, diff.HunkOptions{}) {
@@ -261,7 +342,7 @@ func FuzzDefaultEdits(f *testing.F) {
 	f.Add([]byte("one\nold\n"), []byte("one\nnew\n"))
 	f.Add([]byte("\xff\x00"), []byte("\xff\x00\n"))
 	f.Fuzz(func(t *testing.T, oldContent, newContent []byte) {
-		result, err := diff.NewDefault().Diff(t.Context(), oldContent, newContent)
+		result, err := diff.NewDefault().Diff(t.Context(), oldContent, newContent, diff.Options{})
 		require.NoError(t, err)
 		records := func(data []byte) [][]byte {
 			lines := bytes.SplitAfter(data, []byte{'\n'})
@@ -296,4 +377,42 @@ func FuzzDefaultEdits(f *testing.F) {
 		}
 		require.Equal(t, string(newContent), actual.String())
 	})
+}
+
+func BenchmarkDefaultHunks(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		lineBytes int
+	}{
+		{"ShortLines", 4},
+		{"SourceLines", 80},
+		{"LongLines", 128 << 10},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			line := bytes.Repeat([]byte{'x'}, tc.lineBytes)
+			line[len(line)-1] = '\n'
+			oldContent := bytes.Repeat(line, (256<<10)/len(line))
+			newContent := bytes.Clone(oldContent)
+			newContent[len(newContent)/2] = 'y'
+			ctx := context.Background()
+			result, err := diff.NewDefault().Diff(ctx, oldContent, newContent, diff.Options{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			options := diff.HunkOptions{Context: 3, Section: diff.SectionNone}
+			b.ReportAllocs()
+			for b.Loop() {
+				lines := 0
+				for hunk, err := range result.Hunks(ctx, options) {
+					if err != nil {
+						b.Fatal(err)
+					}
+					lines += len(hunk.Lines)
+				}
+				if lines == 0 {
+					b.Fatal("missing hunk")
+				}
+			}
+		})
+	}
 }

@@ -15,9 +15,11 @@ import (
 	fdiff "github.com/go-git/go-git/v6/plumbing/format/diff"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/storage/memory"
+	"github.com/go-git/go-git/v6/x/plugin"
 )
 
 func main() {
+	CheckIfError(plugin.Register(plugin.Differ(), diff.NewDefault))
 	fs := memfs.New()
 	repo, err := git.Init(memory.NewStorage(), git.WithWorkTree(fs))
 	CheckIfError(err)
@@ -40,12 +42,11 @@ func main() {
 	}
 
 	ctx := context.Background()
-	backend := diff.NewDefault()
-	options := &object.PatchOptions{Differ: backend}
-	patch, err := commits[0].PatchWithOptions(ctx, commits[1], options)
+	options := &object.PatchOptions{Diff: diff.Options{Algorithm: diff.Default}}
+	patch, err := commits[0].PatchContext(ctx, commits[1], options)
 	CheckIfError(err)
 	encoder := fdiff.NewUnifiedEncoder(os.Stdout, fdiff.DefaultContextLines).
-		SetHunkOptions(diff.HunkOptions{Context: 1, InterHunkContext: 2})
+		SetHunkOptions(diff.HunkOptions{Context: 1, InterHunkContext: 2, Section: diff.SectionNone})
 	CheckIfError(encoder.EncodeContext(ctx, patch))
 	for _, filePatch := range patch.FilePatches() {
 		if result := filePatch.Diff(); result != nil {
@@ -56,7 +57,7 @@ func main() {
 			fmt.Printf("Changed ranges: %d\n", count)
 		}
 		fmt.Print(patch.Stats().String())
-		blame, err := git.BlameWithOptions(ctx, commits[1], "hello.txt", &git.BlameOptions{Differ: backend})
+		blame, err := git.BlameContext(ctx, commits[1], "hello.txt", &git.BlameOptions{Diff: options.Diff})
 		CheckIfError(err)
 		fmt.Printf("Blamed lines: %d\n", len(blame.Lines))
 	}

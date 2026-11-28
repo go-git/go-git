@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"slices"
-	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sergi/go-diff/diffmatchpatch"
 )
@@ -40,14 +41,23 @@ type defaultDiffer struct {
 	options DefaultOptions
 }
 
-func (d defaultDiffer) Diff(ctx context.Context, oldContent, newContent []byte) (Result, error) {
+func (d defaultDiffer) Diff(ctx context.Context, oldContent, newContent []byte, options Options) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if options.Algorithm != Default {
+		return nil, fmt.Errorf("%w: go-diff algorithm %d", ErrUnsupportedOption, options.Algorithm)
+	}
+	if options.Whitespace != 0 {
+		return nil, fmt.Errorf("%w: go-diff whitespace %d", ErrUnsupportedOption, options.Whitespace)
+	}
+	if options.IndentHeuristic {
+		return nil, fmt.Errorf("%w: go-diff indent heuristic", ErrUnsupportedOption)
+	}
 	dmp := diffmatchpatch.New()
 	dmp.DiffTimeout = time.Hour
-	a, b, lines := dmp.DiffLinesToRunes(string(oldContent), string(newContent))
-	script := dmp.DiffCharsToLines(dmp.DiffMainRunes(a, b, false), lines)
+	a, b, _ := dmp.DiffLinesToRunes(string(oldContent), string(newContent))
+	script := dmp.DiffMainRunes(a, b, false)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -65,10 +75,8 @@ func (d defaultDiffer) Diff(ctx context.Context, oldContent, newContent []byte) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		count := strings.Count(part.Text, "\n")
-		if part.Text != "" && !strings.HasSuffix(part.Text, "\n") {
-			count++
-		}
+		// Each encoded rune represents one complete input record.
+		count := utf8.RuneCountInString(part.Text)
 		if part.Type == diffmatchpatch.DiffEqual {
 			flush()
 			oldLine += count
@@ -111,6 +119,12 @@ func (r *defaultResult) Hunks(ctx context.Context, options HunkOptions) iter.Seq
 			yield(Hunk{}, errors.New("diff: negative context length"))
 			return
 		}
+		switch options.Section {
+		case SectionDefault, SectionNone, SectionFunction:
+		default:
+			yield(Hunk{}, fmt.Errorf("%w: go-diff section mode %d", ErrUnsupportedOption, options.Section))
+			return
+		}
 		if len(r.edits) == 0 {
 			return
 		}
@@ -142,12 +156,14 @@ func (r *defaultResult) Hunks(ctx context.Context, options HunkOptions) iter.Seq
 				Before: LineRange{start.Before.Start - before, end.Before.End + after},
 				After:  LineRange{start.After.Start - before, end.After.End + after},
 			}
-			name, err := r.sectionName(ctx, oldOffsets, h.Before.Start)
-			if err != nil {
-				yield(Hunk{}, err)
-				return
+			var err error
+			if options.Section != SectionNone {
+				h.Section, err = r.sectionName(ctx, oldOffsets, h.Before.Start)
+				if err != nil {
+					yield(Hunk{}, err)
+					return
+				}
 			}
-			h.Section = name
 			lineCount := h.Before.End - h.Before.Start
 			for _, edit := range r.edits[first : last+1] {
 				lineCount += edit.After.End - edit.After.Start
@@ -193,10 +209,23 @@ func (r *defaultResult) Hunks(ctx context.Context, options HunkOptions) iter.Seq
 }
 
 func recordOffsets(data []byte) []int {
-	offsets := make([]int, 1, bytes.Count(data, []byte{'\n'})+2)
-	for i, c := range data {
-		if c == '\n' {
-			offsets = append(offsets, i+1)
+	count := bytes.Count(data, []byte{'\n'})
+	offsets := make([]int, 1, count+2)
+	// Short records favor a scalar scan over one search call per newline.
+	if count > len(data)/16 {
+		for i, c := range data {
+			if c == '\n' {
+				offsets = append(offsets, i+1)
+			}
+		}
+	} else {
+		for start := 0; start < len(data); {
+			index := bytes.IndexByte(data[start:], '\n')
+			if index < 0 {
+				break
+			}
+			start += index + 1
+			offsets = append(offsets, start)
 		}
 	}
 	if len(data) > 0 && data[len(data)-1] != '\n' {

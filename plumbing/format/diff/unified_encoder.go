@@ -40,7 +40,7 @@ func NewUnifiedEncoder(w io.Writer, contextLines int) *UnifiedEncoder {
 	}
 }
 
-// SetHunkOptions replaces the context controls and returns e.
+// SetHunkOptions replaces the context and section controls and returns e.
 // The encoder copies options and does not modify them.
 func (e *UnifiedEncoder) SetHunkOptions(options textdiff.HunkOptions) *UnifiedEncoder {
 	e.hunkOptions = options

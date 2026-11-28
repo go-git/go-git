@@ -4,17 +4,60 @@ package diff
 
 import (
 	"context"
+	"errors"
 	"iter"
 )
 
+// ErrUnsupportedOption identifies an option the backend cannot honor.
+var ErrUnsupportedOption = errors.New("diff: unsupported option")
+
+// Options controls one comparison. Backends must not modify options or inputs.
+// Unsupported requests must return an error that wraps ErrUnsupportedOption.
+type Options struct {
+	Algorithm       Algorithm
+	Whitespace      Whitespace
+	IndentHeuristic bool
+}
+
+// Algorithm selects a matching algorithm.
+type Algorithm uint8
+
+const (
+	// Default preserves the backend's default algorithm.
+	Default Algorithm = iota
+	// Myers requests the Myers algorithm.
+	Myers
+	// Minimal requests a minimal Myers edit script.
+	Minimal
+	// Patience requests the patience algorithm.
+	Patience
+	// Histogram requests the histogram algorithm.
+	Histogram
+)
+
+// Whitespace is a set of whitespace comparison rules. Zero compares exactly.
+type Whitespace uint8
+
+const (
+	// IgnoreAllSpace ignores whitespace within records.
+	IgnoreAllSpace Whitespace = 1 << iota
+	// IgnoreSpaceChange treats runs of whitespace as equivalent.
+	IgnoreSpaceChange
+	// IgnoreSpaceAtEOL ignores trailing whitespace.
+	IgnoreSpaceAtEOL
+	// IgnoreCRAtEOL ignores a carriage return before a record's newline.
+	IgnoreCRAtEOL
+)
+
 // Differ compares text as newline-delimited byte records. A final record does
-// not need a newline. Configure algorithm-specific options on the implementation.
+// not need a newline. Options apply only to this comparison. False and zero
+// fields do not inherit constructor settings, except for Algorithm Default.
 //
 // The context must be non-nil. Implementations must not modify the inputs.
 // A result may retain them, so callers must not modify the inputs while they
 // use the result.
 type Differ interface {
-	Diff(ctx context.Context, oldContent, newContent []byte) (Result, error)
+	Diff(ctx context.Context, oldContent, newContent []byte, options Options) (Result, error)
 }
 
 // Result describes a completed text comparison. Its methods must not modify it.
@@ -48,15 +91,15 @@ type Edit struct {
 }
 
 // Operation identifies the role of an emitted line.
-type Operation uint8
+type Operation int8
 
 const (
-	// Equal identifies unchanged context.
-	Equal Operation = iota
 	// Delete identifies a removed line.
-	Delete
+	Delete Operation = -1
+	// Equal identifies unchanged context.
+	Equal Operation = 0
 	// Insert identifies an added line.
-	Insert
+	Insert Operation = 1
 )
 
 // Line contains one input record, including its newline when present.
@@ -80,11 +123,26 @@ type Hunk struct {
 	Lines   []Line
 }
 
-// HunkOptions controls context around edits. Plugins own their other settings,
-// including algorithms, section detection, and display filters.
+// HunkOptions controls display hunks without changing raw edits.
 type HunkOptions struct {
 	// Context is the number of unchanged lines before and after each change.
 	Context int
 	// InterHunkContext joins hunks separated by at most this many extra lines.
 	InterHunkContext int
+	// Section controls section headings and function expansion.
+	Section SectionMode
 }
+
+// SectionMode selects section headings and function expansion.
+type SectionMode uint8
+
+const (
+	// SectionDefault preserves the backend's default section policy.
+	SectionDefault SectionMode = iota
+	// SectionNone disables section headings and function expansion.
+	SectionNone
+	// SectionFunction adds function headings without expanding context.
+	SectionFunction
+	// SectionWholeFunction expands context to include complete functions.
+	SectionWholeFunction
+)

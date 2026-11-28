@@ -146,13 +146,7 @@ func (c *Commit) Tree() (*Tree, error) {
 //
 // NOTE: Since version 5.1.0 the renames are correctly handled, the settings
 // used are the recommended options DefaultDiffTreeOptions.
-func (c *Commit) PatchContext(ctx context.Context, to *Commit) (*Patch, error) {
-	return c.PatchWithOptions(ctx, to, nil)
-}
-
-// PatchWithOptions compares commits with the selected text backend.
-// A nil destination deletes the source tree. The context must be non-nil.
-func (c *Commit) PatchWithOptions(ctx context.Context, to *Commit, options *PatchOptions) (*Patch, error) {
+func (c *Commit) PatchContext(ctx context.Context, to *Commit, options *PatchOptions) (*Patch, error) {
 	fromTree, err := c.Tree()
 	if err != nil {
 		return nil, err
@@ -166,15 +160,15 @@ func (c *Commit) PatchWithOptions(ctx context.Context, to *Commit, options *Patc
 		}
 	}
 
-	return fromTree.PatchWithOptions(ctx, toTree, options)
+	return fromTree.PatchContext(ctx, toTree, options)
 }
 
 // Patch returns the Patch between the actual commit and the provided one.
 //
 // NOTE: Since version 5.1.0 the renames are correctly handled, the settings
 // used are the recommended options DefaultDiffTreeOptions.
-func (c *Commit) Patch(to *Commit) (*Patch, error) {
-	return c.PatchContext(context.Background(), to)
+func (c *Commit) Patch(to *Commit, options *PatchOptions) (*Patch, error) {
+	return c.PatchContext(context.Background(), to, options)
 }
 
 // Parents return a CommitIter to the parent Commits.
@@ -469,7 +463,7 @@ func (c *Commit) StatsContext(ctx context.Context) (FileStats, error) {
 		}
 	}
 
-	patch, err := toTree.PatchContext(ctx, fromTree)
+	patch, err := toTree.PatchContext(ctx, fromTree, nil)
 	if err != nil {
 		return nil, err
 	}

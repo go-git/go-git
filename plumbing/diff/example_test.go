@@ -11,7 +11,7 @@ import (
 
 func ExampleDiffer() {
 	backend := diff.NewDefault()
-	result, err := backend.Diff(context.Background(), []byte("one\nold\n"), []byte("one\nnew\n"))
+	result, err := backend.Diff(context.Background(), []byte("one\nold\n"), []byte("one\nnew\n"), diff.Options{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -20,7 +20,7 @@ func ExampleDiffer() {
 		fmt.Printf("line %d: remove %d, add %d\n",
 			edit.Before.Start+1, edit.Before.End-edit.Before.Start, edit.After.End-edit.After.Start)
 	}
-	for hunk, err := range result.Hunks(context.Background(), diff.HunkOptions{}) {
+	for hunk, err := range result.Hunks(context.Background(), diff.HunkOptions{Section: diff.SectionNone}) {
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -43,7 +43,7 @@ func ExampleNewDefaultWithOptions() {
 		},
 	})
 	result, err := backend.Diff(context.Background(),
-		[]byte("# Introduction\nold\n"), []byte("# Introduction\nnew\n"))
+		[]byte("# Introduction\nold\n"), []byte("# Introduction\nnew\n"), diff.Options{})
 	if err != nil {
 		log.Fatal(err)
 	}

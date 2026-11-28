@@ -919,7 +919,7 @@ func (t testFilePatch) Diff() textdiff.Result {
 	if t.to != nil {
 		newContent = []byte(t.to.seed)
 	}
-	result, err := textdiff.NewDefault().Diff(context.Background(), oldContent, newContent)
+	result, err := textdiff.NewDefault().Diff(context.Background(), oldContent, newContent, textdiff.Options{})
 	if err != nil {
 		panic(err)
 	}
