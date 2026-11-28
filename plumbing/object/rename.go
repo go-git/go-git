@@ -74,14 +74,23 @@ type renameDetector struct {
 // were added where the hash is the same on both. If there are multiple targets
 // the one with the most similar path will be chosen as the rename and the
 // rest as either deletions or additions.
-func (d *renameDetector) detectExactRenames() {
-	added := groupChangesByHash(d.added)
-	deletes := groupChangesByHash(d.deleted)
+func (d *renameDetector) detectExactRenames(ctx context.Context) error {
+	added, err := groupChangesByHash(ctx, d.added)
+	if err != nil {
+		return err
+	}
+	deletes, err := groupChangesByHash(ctx, d.deleted)
+	if err != nil {
+		return err
+	}
 	var uniqueAdds []*Change
 	var nonUniqueAdds [][]*Change
 	var addedLeft []*Change
 
 	for _, cs := range added {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if len(cs) == 1 {
 			uniqueAdds = append(uniqueAdds, cs[0])
 		} else {
@@ -90,6 +99,9 @@ func (d *renameDetector) detectExactRenames() {
 	}
 
 	for _, c := range uniqueAdds {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hash := changeHash(c)
 		deleted := deletes[hash]
 
@@ -102,13 +114,19 @@ func (d *renameDetector) detectExactRenames() {
 				addedLeft = append(addedLeft, c)
 			}
 		case len(deleted) > 1:
-			bestMatch := bestNameMatch(c, deleted)
+			bestMatch, err := bestNameMatch(ctx, c, deleted)
+			if err != nil {
+				return err
+			}
 			if bestMatch != nil && sameMode(c, bestMatch) {
 				d.modified = append(d.modified, &Change{From: bestMatch.From, To: c.To})
 				delete(deletes, hash)
 
 				newDeletes := make([]*Change, 0, len(deleted)-1)
 				for _, d := range deleted {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					if d != bestMatch {
 						newDeletes = append(newDeletes, d)
 					}
@@ -121,18 +139,27 @@ func (d *renameDetector) detectExactRenames() {
 	}
 
 	for _, added := range nonUniqueAdds {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hash := changeHash(added[0])
 		deleted := deletes[hash]
 
 		switch {
 		case len(deleted) == 1:
 			deleted := deleted[0]
-			bestMatch := bestNameMatch(deleted, added)
+			bestMatch, err := bestNameMatch(ctx, deleted, added)
+			if err != nil {
+				return err
+			}
 			if bestMatch != nil && sameMode(deleted, bestMatch) {
 				d.modified = append(d.modified, &Change{From: deleted.From, To: bestMatch.To})
 				delete(deletes, hash)
 
 				for _, c := range added {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					if c != bestMatch {
 						addedLeft = append(addedLeft, c)
 					}
@@ -152,6 +179,9 @@ func (d *renameDetector) detectExactRenames() {
 				deletedName := changeName(del)
 
 				for addIdx, add := range added {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
 					addedName := changeName(add)
 
 					score := nameSimilarityScore(addedName, deletedName)
@@ -167,11 +197,20 @@ func (d *renameDetector) detectExactRenames() {
 				}
 			}
 
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			sort.Stable(matrix)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 
 			usedAdds := make(map[*Change]struct{})
 			usedDeletes := make(map[*Change]struct{})
 			for _, m := range slices.Backward(matrix) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				del := deleted[m.deleted]
 				add := added[m.added]
 
@@ -188,6 +227,9 @@ func (d *renameDetector) detectExactRenames() {
 			}
 
 			for _, c := range added {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if _, ok := usedAdds[c]; !ok && c != nil {
 					addedLeft = append(addedLeft, c)
 				}
@@ -195,6 +237,9 @@ func (d *renameDetector) detectExactRenames() {
 
 			newDeletes := make([]*Change, 0, len(deleted)-len(usedDeletes))
 			for _, c := range deleted {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if _, ok := usedDeletes[c]; !ok && c != nil {
 					newDeletes = append(newDeletes, c)
 				}
@@ -208,8 +253,12 @@ func (d *renameDetector) detectExactRenames() {
 	d.added = addedLeft
 	d.deleted = nil
 	for _, dels := range deletes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		d.deleted = append(d.deleted, dels...)
 	}
+	return ctx.Err()
 }
 
 // detectContentRenames detects renames based on the similarity of the content
@@ -262,7 +311,9 @@ func (d *renameDetector) detect(ctx context.Context) (Changes, error) {
 		return nil, err
 	}
 	if len(d.added) > 0 && len(d.deleted) > 0 {
-		d.detectExactRenames()
+		if err := d.detectExactRenames(ctx); err != nil {
+			return nil, err
+		}
 
 		if !d.onlyExact {
 			if err := d.detectContentRenames(ctx); err != nil {
@@ -276,18 +327,27 @@ func (d *renameDetector) detect(ctx context.Context) (Changes, error) {
 	result = append(result, d.deleted...)
 	result = append(result, d.modified...)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sort.Stable(result)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	return result, ctx.Err()
+	return result, nil
 }
 
-func bestNameMatch(change *Change, changes []*Change) *Change {
+func bestNameMatch(ctx context.Context, change *Change, changes []*Change) (*Change, error) {
 	var best *Change
 	var bestScore int
 
 	cname := changeName(change)
 
 	for _, c := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		score := nameSimilarityScore(cname, changeName(c))
 		if score > bestScore {
 			bestScore = score
@@ -295,7 +355,7 @@ func bestNameMatch(change *Change, changes []*Change) *Change {
 		}
 	}
 
-	return best
+	return best, ctx.Err()
 }
 
 func nameSimilarityScore(a, b string) int {
@@ -373,13 +433,16 @@ func sameMode(a, b *Change) bool {
 	return changeMode(a) == changeMode(b)
 }
 
-func groupChangesByHash(changes []*Change) map[plumbing.Hash][]*Change {
+func groupChangesByHash(ctx context.Context, changes []*Change) (map[plumbing.Hash][]*Change, error) {
 	result := make(map[plumbing.Hash][]*Change)
 	for _, c := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		hash := changeHash(c)
 		result[hash] = append(result[hash], c)
 	}
-	return result
+	return result, ctx.Err()
 }
 
 type similarityMatrix []similarityPair
