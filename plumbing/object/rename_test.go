@@ -1,6 +1,7 @@
 package object
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -332,22 +333,22 @@ func (s *SimilarityIndexSuite) TestScoreFiles() {
 	tree := s.tree(plumbing.NewHash("a8d315b2b1c615d43042c3a62402b8a54288cf5c"))
 	binary, err := tree.File("binary.jpg")
 	s.NoError(err)
-	binIndex, err := fileSimilarityIndex(binary)
+	binIndex, err := fileSimilarityIndex(context.Background(), binary)
 	s.NoError(err)
 
 	long, err := tree.File("json/long.json")
 	s.NoError(err)
-	longIndex, err := fileSimilarityIndex(long)
+	longIndex, err := fileSimilarityIndex(context.Background(), long)
 	s.NoError(err)
 
 	short, err := tree.File("json/short.json")
 	s.NoError(err)
-	shortIndex, err := fileSimilarityIndex(short)
+	shortIndex, err := fileSimilarityIndex(context.Background(), short)
 	s.NoError(err)
 
 	php, err := tree.File("php/crappy.php")
 	s.NoError(err)
-	phpIndex, err := fileSimilarityIndex(php)
+	phpIndex, err := fileSimilarityIndex(context.Background(), php)
 	s.NoError(err)
 
 	testCases := []struct {
@@ -448,7 +449,7 @@ func (s *SimilarityIndexSuite) TestSimilarity75() {
 
 func keyFor(s *SimilarityIndexSuite, line string) int {
 	idx := newSimilarityIndex()
-	err := idx.hashContent(strings.NewReader(line), int64(len(line)), false)
+	err := idx.hashContent(context.Background(), strings.NewReader(line), int64(len(line)), false)
 	s.NoError(err)
 
 	s.Equal(1, idx.numHashes)
@@ -463,7 +464,7 @@ func keyFor(s *SimilarityIndexSuite, line string) int {
 
 func textIndex(s *SimilarityIndexSuite, content string) *similarityIndex {
 	idx := newSimilarityIndex()
-	err := idx.hashContent(strings.NewReader(content), int64(len(content)), false)
+	err := idx.hashContent(context.Background(), strings.NewReader(content), int64(len(content)), false)
 	s.NoError(err)
 	return idx
 }

@@ -92,7 +92,7 @@ func DiffTreeWithOptions(
 	}
 
 	if opts.DetectRenames {
-		return DetectRenames(changes, opts)
+		return detectRenamesContext(ctx, changes, opts)
 	}
 
 	return changes, nil

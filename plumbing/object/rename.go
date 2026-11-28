@@ -1,6 +1,7 @@
 package object
 
 import (
+	"context"
 	"errors"
 	"io"
 	"slices"
@@ -21,6 +22,10 @@ func DetectRenames(
 	changes Changes,
 	opts *DiffTreeOptions,
 ) (Changes, error) {
+	return detectRenamesContext(context.Background(), changes, opts)
+}
+
+func detectRenamesContext(ctx context.Context, changes Changes, opts *DiffTreeOptions) (Changes, error) {
 	if opts == nil {
 		opts = DefaultDiffTreeOptions
 	}
@@ -32,6 +37,9 @@ func DetectRenames(
 	}
 
 	for _, c := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		action, err := c.Action()
 		if err != nil {
 			return nil, err
@@ -47,7 +55,7 @@ func DetectRenames(
 		}
 	}
 
-	return detector.detect()
+	return detector.detect(ctx)
 }
 
 // renameDetector will detect and resolve renames in a set of changes.
@@ -208,14 +216,14 @@ func (d *renameDetector) detectExactRenames() {
 // in the files by building a matrix of pairs between sources and destinations
 // and matching by the highest score.
 // see: https://github.com/eclipse/jgit/blob/master/org.eclipse.jgit/src/org/eclipse/jgit/diff/SimilarityRenameDetector.java
-func (d *renameDetector) detectContentRenames() error {
+func (d *renameDetector) detectContentRenames(ctx context.Context) error {
 	cnt := max(len(d.added), len(d.deleted))
 	if d.renameLimit > 0 && cnt > d.renameLimit {
 		return nil
 	}
 
 	srcs, dsts := d.deleted, d.added
-	matrix, err := buildSimilarityMatrix(srcs, dsts, d.renameScore)
+	matrix, err := buildSimilarityMatrix(ctx, srcs, dsts, d.renameScore)
 	if err != nil {
 		return err
 	}
@@ -224,6 +232,9 @@ func (d *renameDetector) detectContentRenames() error {
 	// Match rename pairs on a first come, first serve basis until
 	// we have looked at everything that is above the minimum score.
 	for _, pair := range slices.Backward(matrix) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		src := srcs[pair.deleted]
 		dst := dsts[pair.added]
 
@@ -246,12 +257,15 @@ func (d *renameDetector) detectContentRenames() error {
 	return nil
 }
 
-func (d *renameDetector) detect() (Changes, error) {
+func (d *renameDetector) detect(ctx context.Context) (Changes, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(d.added) > 0 && len(d.deleted) > 0 {
 		d.detectExactRenames()
 
 		if !d.onlyExact {
-			if err := d.detectContentRenames(); err != nil {
+			if err := d.detectContentRenames(ctx); err != nil {
 				return nil, err
 			}
 		}
@@ -264,7 +278,7 @@ func (d *renameDetector) detect() (Changes, error) {
 
 	sort.Stable(result)
 
-	return result, nil
+	return result, ctx.Err()
 }
 
 func bestNameMatch(change *Change, changes []*Change) *Change {
@@ -393,7 +407,7 @@ type similarityPair struct {
 
 const maxMatrixSize = 10000
 
-func buildSimilarityMatrix(srcs, dsts []*Change, renameScore int) (similarityMatrix, error) {
+func buildSimilarityMatrix(ctx context.Context, srcs, dsts []*Change, renameScore int) (similarityMatrix, error) {
 	// Allocate for the worst-case scenario where every pair has a score
 	// that we need to consider. We might not need that many.
 	matrixSize := min(len(srcs)*len(dsts), maxMatrixSize)
@@ -407,6 +421,9 @@ func buildSimilarityMatrix(srcs, dsts []*Change, renameScore int) (similarityMat
 	// later find the best matches.
 outerLoop:
 	for srcIdx, src := range srcs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if changeMode(src) != filemode.Regular {
 			continue
 		}
@@ -420,6 +437,9 @@ outerLoop:
 		var s *similarityIndex
 		var err error
 		for dstIdx, dst := range dsts {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if changeMode(dst) != filemode.Regular {
 				continue
 			}
@@ -460,7 +480,7 @@ outerLoop:
 			}
 
 			if s == nil {
-				s, err = fileSimilarityIndex(from)
+				s, err = fileSimilarityIndex(ctx, from)
 				if err != nil {
 					if errors.Is(err, errIndexFull) {
 						continue outerLoop
@@ -476,7 +496,7 @@ outerLoop:
 				}
 			}
 
-			di, err := fileSimilarityIndex(to)
+			di, err := fileSimilarityIndex(ctx, to)
 			if err != nil {
 				if errors.Is(err, errIndexFull) {
 					dstTooLarge[dstIdx] = true
@@ -486,6 +506,9 @@ outerLoop:
 			}
 
 			contentScore := s.score(di, 10000)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			// The name score returns a value between 0 and 100, so we need to
 			// convert it to the same range as the content score.
 			nameScore := nameSimilarityScore(src.From.Name, dst.To.Name) * 100
@@ -501,7 +524,7 @@ outerLoop:
 
 	sort.Stable(matrix)
 
-	return matrix, nil
+	return matrix, ctx.Err()
 }
 
 func compactChanges(changes []*Change) []*Change {
@@ -538,9 +561,9 @@ type similarityIndex struct {
 	hashBits  int
 }
 
-func fileSimilarityIndex(f *File) (*similarityIndex, error) {
+func fileSimilarityIndex(ctx context.Context, f *File) (*similarityIndex, error) {
 	idx := newSimilarityIndex()
-	if err := idx.hash(f); err != nil {
+	if err := idx.hash(ctx, f); err != nil {
 		return nil, err
 	}
 
@@ -557,9 +580,15 @@ func newSimilarityIndex() *similarityIndex {
 	}
 }
 
-func (i *similarityIndex) hash(f *File) error {
+func (i *similarityIndex) hash(ctx context.Context, f *File) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	isBin, err := f.IsBinary()
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -570,10 +599,10 @@ func (i *similarityIndex) hash(f *File) error {
 
 	defer ioutil.CheckClose(r, &err)
 
-	return i.hashContent(r, f.Size, isBin)
+	return i.hashContent(ctx, r, f.Size, isBin)
 }
 
-func (i *similarityIndex) hashContent(r io.Reader, size int64, isBin bool) error {
+func (i *similarityIndex) hashContent(ctx context.Context, r io.Reader, size int64, isBin bool) error {
 	buf := make([]byte, 4096)
 	var ptr, cnt int
 	remaining := size
@@ -586,9 +615,15 @@ func (i *similarityIndex) hashContent(r io.Reader, size int64, isBin bool) error
 		n := int64(0)
 		for {
 			if ptr == cnt {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				ptr = 0
 				var err error
 				cnt, err = io.ReadFull(r, buf)
+				if cause := ctx.Err(); cause != nil {
+					return cause
+				}
 				if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 					return err
 				}
@@ -624,7 +659,7 @@ func (i *similarityIndex) hashContent(r io.Reader, size int64, isBin bool) error
 		remaining -= n
 	}
 
-	return nil
+	return ctx.Err()
 }
 
 // score computes the similarity score between this index and another one.

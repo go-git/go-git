@@ -3,8 +3,10 @@ package git
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/go-git/go-billy/v6/memfs"
@@ -115,6 +117,84 @@ func (s *renameCancelStorage) EncodedObject(kind plumbing.ObjectType, hash plumb
 		}
 	}
 	return s.Storer.EncodedObject(kind, hash)
+}
+
+func TestBlameCancellationDuringRenameContent(t *testing.T) {
+	t.Parallel()
+	fs := memfs.New()
+	repo, err := Init(memory.NewStorage(), WithWorkTree(fs))
+	require.NoError(t, err)
+	defer func() { _ = repo.Close() }()
+	wt, err := repo.Worktree()
+	require.NoError(t, err)
+	content := strings.Repeat("unchanged content\n", 2000)
+	require.NoError(t, util.WriteFile(fs, "old", []byte(content+"old\n"), 0o644))
+	source, err := wt.Add("old")
+	require.NoError(t, err)
+	_, err = wt.Commit("original", &CommitOptions{
+		Author: &object.Signature{Name: "Example", Email: "example@example.com"},
+	})
+	require.NoError(t, err)
+	_, err = wt.Remove("old")
+	require.NoError(t, err)
+	require.NoError(t, util.WriteFile(fs, "new", []byte(content+"new\n"), 0o644))
+	_, err = wt.Add("new")
+	require.NoError(t, err)
+	hash, err := wt.Commit("rename with changes", &CommitOptions{
+		Author: &object.Signature{Name: "Example", Email: "example@example.com"},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	storer := &renameContentCancelStorage{Storer: repo.Storer, source: source, cancel: cancel}
+	repo.Storer = storer
+	commit, err := repo.CommitObject(hash)
+	require.NoError(t, err)
+	_, err = BlameContext(ctx, commit, "new", nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 2, storer.reads, "rename detection must stop after cancellation during content hashing")
+}
+
+type renameContentCancelStorage struct {
+	storage.Storer
+	source plumbing.Hash
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (s *renameContentCancelStorage) EncodedObject(kind plumbing.ObjectType, hash plumbing.Hash) (plumbing.EncodedObject, error) {
+	obj, err := s.Storer.EncodedObject(kind, hash)
+	if err != nil || hash != s.source {
+		return obj, err
+	}
+	return &renameContentCancelObject{EncodedObject: obj, storage: s}, nil
+}
+
+type renameContentCancelObject struct {
+	plumbing.EncodedObject
+	storage *renameContentCancelStorage
+}
+
+func (o *renameContentCancelObject) Reader() (io.ReadCloser, error) {
+	reader, err := o.EncodedObject.Reader()
+	if err != nil {
+		return nil, err
+	}
+	return &renameContentCancelReader{ReadCloser: reader, storage: o.storage}, nil
+}
+
+type renameContentCancelReader struct {
+	io.ReadCloser
+	storage *renameContentCancelStorage
+}
+
+func (r *renameContentCancelReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.storage.reads++
+	if r.storage.reads == 2 {
+		r.storage.cancel()
+	}
+	return n, err
 }
 
 type blameTestDiffer struct {
