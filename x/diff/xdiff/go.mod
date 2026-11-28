@@ -1,4 +1,4 @@
-module github.com/go-git/go-git/v6/x/diff/xdiff
+module github.com/go-git/go-git/x/diff/xdiff
 
 go 1.26.0
 

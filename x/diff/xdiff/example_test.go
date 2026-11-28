@@ -8,7 +8,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/diff"
 	"github.com/go-git/go-git/v6/x/plugin"
 
-	"github.com/go-git/go-git/v6/x/diff/xdiff"
+	"github.com/go-git/go-git/x/diff/xdiff"
 )
 
 func ExampleNew() {

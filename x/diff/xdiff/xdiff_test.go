@@ -16,7 +16,7 @@ import (
 
 	"github.com/go-git/go-git/v6/plumbing/diff"
 
-	"github.com/go-git/go-git/v6/x/diff/xdiff"
+	"github.com/go-git/go-git/x/diff/xdiff"
 )
 
 func compare(t *testing.T, d diff.Differ, old, updated []byte, options ...diff.Options) diff.Result {

@@ -2,6 +2,7 @@
 
 This separate Go module adapts `github.com/go-git/go-xdiff` to
 `github.com/go-git/go-git/v6/plumbing/diff`.
+Its module path is `github.com/go-git/go-git/x/diff/xdiff`.
 The root module does not depend on this adapter.
 
 Register this backend before the first patch or blame operation.
@@ -13,7 +14,7 @@ For example:
 import (
     "github.com/go-git/go-git/v6/plumbing/diff"
     "github.com/go-git/go-git/v6/x/plugin"
-    "github.com/go-git/go-git/v6/x/diff/xdiff"
+    "github.com/go-git/go-git/x/diff/xdiff"
 )
 
 // In application setup, before the first diff operation:
