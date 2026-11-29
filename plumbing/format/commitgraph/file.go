@@ -611,25 +611,16 @@ func (fi *fileIndex) GetCommitDataByIndex(idx uint32) (*CommitData, error) {
 	}
 
 	offset := fi.offsets[CommitDataChunk] + int64(idx)*int64(fi.objSize+szCommitData)
-	commitDataReader := io.NewSectionReader(fi.reader, offset, int64(fi.objSize+szCommitData))
+	record := make([]byte, fi.objSize+szCommitData)
+	if _, err := fi.reader.ReadAt(record, offset); err != nil {
+		return nil, err
+	}
 
 	treeHash := fi.newHash()
-	_, err := treeHash.ReadFrom(commitDataReader)
-	if err != nil {
-		return nil, err
-	}
-	parent1, err := binary.ReadUint32(commitDataReader)
-	if err != nil {
-		return nil, err
-	}
-	parent2, err := binary.ReadUint32(commitDataReader)
-	if err != nil {
-		return nil, err
-	}
-	genAndTime, err := binary.ReadUint64(commitDataReader)
-	if err != nil {
-		return nil, err
-	}
+	_, _ = treeHash.Write(record[:fi.objSize])
+	parent1 := encbin.BigEndian.Uint32(record[fi.objSize:])
+	parent2 := encbin.BigEndian.Uint32(record[fi.objSize+szUint32:])
+	genAndTime := encbin.BigEndian.Uint64(record[fi.objSize+2*szUint32:])
 
 	var parentIndexes []uint32
 	switch {
