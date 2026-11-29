@@ -1,7 +1,6 @@
 package sideband
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -37,9 +36,12 @@ type Demuxer struct {
 	s *pktline.Scanner
 
 	max     int
-	pending []byte
+	pending []byte // rest of the current packet; aliases the scanner buffer
+	err     error  // first error returned by Read
 
-	// Progress is where the progress messages are stored
+	// Progress is where the progress messages are stored. A message is
+	// written with its control characters masked, as the server chooses them
+	// and the writer is usually a terminal; see sanitize.
 	Progress Progress
 }
 
@@ -67,13 +69,22 @@ func NewDemuxer(t Type, r io.Reader) *Demuxer {
 //
 // Read will return io.EOF when a flush packet is received after reading all
 // the PackData channel data.
+//
+// After Read returns an error, including io.EOF, later calls return the same
+// error without reading from the underlying reader, so any data following
+// the flush-pkt is left unread.
 func (d *Demuxer) Read(b []byte) (read int, err error) {
+	if d.err != nil {
+		return 0, d.err
+	}
+
 	req := len(b)
 	for read < req {
 		n, err := d.doRead(b[read:req])
 		read += n
 
 		if err != nil {
+			d.err = err
 			return read, err
 		}
 	}
@@ -82,28 +93,22 @@ func (d *Demuxer) Read(b []byte) (read int, err error) {
 }
 
 func (d *Demuxer) doRead(b []byte) (int, error) {
+	if len(d.pending) > 0 {
+		n := copy(b, d.pending)
+		d.pending = d.pending[n:]
+		return n, nil
+	}
+
 	read, err := d.nextPackData()
-	size := len(read)
-	wanted := len(b)
+	n := copy(b, read)
+	// The scanner keeps read valid until its next Scan, which happens only
+	// once pending is drained, so the rest of the packet is not copied.
+	d.pending = read[n:]
 
-	if size > wanted {
-		d.pending = bytes.Clone(read[wanted:])
-	}
-
-	if wanted > size {
-		wanted = size
-	}
-
-	size = copy(b, read[:wanted])
-	return size, err
+	return n, err
 }
 
 func (d *Demuxer) nextPackData() ([]byte, error) {
-	content := d.getPending()
-	if len(content) != 0 {
-		return content, nil
-	}
-
 	if !d.s.Scan() {
 		if err := d.s.Err(); err != nil {
 			return nil, err
@@ -118,7 +123,7 @@ func (d *Demuxer) nextPackData() ([]byte, error) {
 		return nil, ErrMaxPackedExceeded
 	}
 
-	content = d.s.Bytes()
+	content := d.s.Bytes()
 	if len(content) < 1 {
 		return nil, fmt.Errorf("invalid sideband pktline %04x %q", l, content)
 	}
@@ -128,25 +133,88 @@ func (d *Demuxer) nextPackData() ([]byte, error) {
 		return content[1:], nil
 	case ProgressMessage:
 		if d.Progress != nil {
-			_, err := d.Progress.Write(content[1:])
+			_, err := d.Progress.Write(sanitize(content[1:], true))
 			return nil, err
 		}
 	case ErrorMessage:
-		return nil, fmt.Errorf("unexpected error: %s", content[1:])
+		return nil, fmt.Errorf("unexpected error: %s", sanitize(content[1:], false))
 	default:
-		return nil, fmt.Errorf("unknown channel %s", content)
+		return nil, fmt.Errorf("unknown channel %s", sanitize(content, false))
 	}
 
 	return nil, nil
 }
 
-func (d *Demuxer) getPending() (b []byte) {
-	if len(d.pending) == 0 {
-		return nil
+// sanitize returns message with each control character replaced by its caret
+// notation (^[ for ESC, ^A for 0x01, ^? for DEL), keeping the tab and line feed
+// and the ANSI SGR sequences that color the output. Carriage return is kept
+// only when keepCR is true, for the progress channel where it redraws the
+// current line. It returns message itself when it contains no control bytes.
+//
+// The bytes on the progress and error channels are whatever the server, or a
+// hook running on it, wrote to stderr, and they end up on the user's terminal.
+// An escape sequence there can redraw the screen, hide what was printed before
+// it, or type into the input buffer (CWE-150). Git masks the sideband the same
+// way by default, see strbuf_add_sanitized in sideband.c[1]. That function
+// masks carriage return, and Git keeps it on the progress channel by splitting
+// lines before masking them.
+// Color sequences pass because hooks in the wild rely on them. They cannot move
+// the cursor, clear the screen or write to the input buffer.
+//
+// [1]: https://github.com/git/git/blob/v2.56.0/sideband.c
+func sanitize(message []byte, keepCR bool) []byte {
+	var out []byte
+	for i := 0; i < len(message); i++ {
+		c := message[i]
+		if c == '\t' || c == '\n' || (c == '\r' && keepCR) || (c >= 0x20 && c != 0x7f) {
+			if out != nil {
+				out = append(out, c)
+			}
+			continue
+		}
+
+		if out == nil {
+			out = make([]byte, 0, len(message)+len(message)/8+1)
+			out = append(out, message[:i]...)
+		}
+
+		if n := colorSequenceLen(message[i:]); n > 0 {
+			out = append(out, message[i:i+n]...)
+			i += n - 1
+			continue
+		}
+
+		if c == 0x7f {
+			out = append(out, '^', '?')
+		} else {
+			out = append(out, '^', c+0x40)
+		}
 	}
 
-	content := d.pending
-	d.pending = nil
+	if out == nil {
+		return message
+	}
 
-	return content
+	return out
+}
+
+// colorSequenceLen returns the length of the ANSI SGR sequence at the start of
+// b, ESC [ followed by digits, colons or semicolons and a final m, or 0 when b
+// does not start with one.
+func colorSequenceLen(b []byte) int {
+	if len(b) < 3 || b[0] != 0x1b || b[1] != '[' {
+		return 0
+	}
+
+	for i := 2; i < len(b); i++ {
+		switch c := b[i]; {
+		case c == 'm':
+			return i + 1
+		case c >= '0' && c <= '9', c == ':', c == ';':
+		default:
+			return 0
+		}
+	}
+
+	return 0
 }

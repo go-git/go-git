@@ -137,6 +137,11 @@ func (r *LsRefsArgs) Decode(rd io.Reader) error {
 // consumed by the transport layer and not seen by Decode.
 type LsRefsOutput struct {
 	References []*plumbing.Reference
+	// UnbornHead is the symref target of HEAD when the server reported HEAD
+	// as unborn. References still holds HEAD as a single symbolic reference
+	// to it. It tells an unborn HEAD apart from a HEAD whose target a
+	// ref-prefix left out, since both decode to the same symbolic reference.
+	UnbornHead plumbing.ReferenceName
 }
 
 // Encode writes the ls-refs response lines as pkt-lines following the v2
@@ -186,6 +191,7 @@ func (r *LsRefsOutput) Encode(w io.Writer) error {
 
 // Decode reads ref lines until a flush-pkt.
 func (r *LsRefsOutput) Decode(rd io.Reader) error {
+	unbornAt := -1
 	for {
 		l, pkt, err := pktline.ReadLine(rd)
 		if err != nil {
@@ -205,9 +211,20 @@ func (r *LsRefsOutput) Decode(rd io.Reader) error {
 			continue
 		}
 
-		refs, err := parseLsRefsLine(line)
+		refs, unbornHead, err := parseLsRefsLine(line)
 		if err != nil {
 			return err
+		}
+		if unbornHead != "" {
+			r.UnbornHead = unbornHead
+			// A repeated unborn HEAD replaces the earlier one, since upstream
+			// keeps the last target (connect.c process_ref_v2). Keeping a
+			// single entry lets callers discount it from References.
+			if unbornAt >= 0 {
+				r.References[unbornAt] = refs[0]
+				continue
+			}
+			unbornAt = len(r.References)
 		}
 		r.References = append(r.References, refs...)
 	}
@@ -215,50 +232,78 @@ func (r *LsRefsOutput) Decode(rd io.Reader) error {
 
 // parseLsRefsLine parses a single ref line from ls-refs output.
 // Format: <oid-or-unborn> SP <refname> [SP <attr>...] LF
-// Returns one or two references (base + peeled if the peeled attribute is present).
-func parseLsRefsLine(line string) ([]*plumbing.Reference, error) {
-	// Fields tolerates the SP-separated grammar without producing empty tokens
-	// on repeated spaces: [oid-or-unborn, refname, attr1, attr2, ...].
-	parts := strings.Fields(line)
+// Returns one or two references (base + peeled if the peeled attribute is present),
+// and the symref target of HEAD when the line reports HEAD as unborn.
+//
+// It follows upstream connect.c process_ref_v2, which ignores a ref with an
+// invalid name and an invalid symref-target instead of failing the whole
+// advertisement.
+// See https://github.com/git/git/blob/f357b9c2c77eae1a1d37dfa44c1dda53f532a82a/connect.c#L393-L490.
+func parseLsRefsLine(line string) (refs []*plumbing.Reference, unbornHead plumbing.ReferenceName, err error) {
+	// Upstream splits on each single space, so a repeated space yields an empty
+	// field: [oid-or-unborn, refname, attr1, attr2, ...]. Splitting on any
+	// whitespace would instead cut a ref name at a non-ASCII space, which a
+	// valid name may hold.
+	parts := strings.Split(line, " ")
 	if len(parts) < 2 {
-		return nil, fmt.Errorf("malformed ref line: %q", line)
+		return nil, "", fmt.Errorf("malformed ref line: %q", line)
 	}
 
 	oidStr := parts[0]
 	refName := plumbing.ReferenceName(parts[1])
+	attrs := parts[2:]
+
+	// Only HEAD can be unborn, and upstream skips any other unborn line. For
+	// HEAD it reads only the first symref-target and ignores the line when
+	// that target is missing or invalid, so a clone falls back to its default
+	// branch.
+	if oidStr == "unborn" {
+		if refName != plumbing.HEAD {
+			return nil, "", nil
+		}
+		for _, attr := range attrs {
+			target, ok := strings.CutPrefix(attr, "symref-target:")
+			if !ok {
+				continue
+			}
+			unbornHead = plumbing.ReferenceName(target)
+			if !validSymrefTarget(unbornHead) {
+				return nil, "", nil
+			}
+			return []*plumbing.Reference{plumbing.NewSymbolicReference(refName, unbornHead)}, unbornHead, nil
+		}
+		return nil, "", nil
+	}
+
+	hash, ok := parseFullHash(oidStr)
+	if !ok {
+		return nil, "", fmt.Errorf("malformed object id: %q", oidStr)
+	}
+
+	// Upstream skips a ref with an invalid name before reading its attributes.
+	if !validAdvertisedName(refName) {
+		return nil, "", nil
+	}
 
 	var symrefTarget plumbing.ReferenceName
 	var peeledHash plumbing.Hash
 	hasPeeled := false
 
-	for _, attr := range parts[2:] {
-		if strings.HasPrefix(attr, "symref-target:") {
-			symrefTarget = plumbing.ReferenceName(attr[len("symref-target:"):])
-		} else if strings.HasPrefix(attr, "peeled:") {
-			h, ok := parseFullHash(attr[len("peeled:"):])
+	for _, attr := range attrs {
+		if target, ok := strings.CutPrefix(attr, "symref-target:"); ok {
+			// Upstream ignores an invalid target and keeps any earlier valid
+			// one, so a ref left without a target is reported by its object id.
+			if t := plumbing.ReferenceName(target); validSymrefTarget(t) {
+				symrefTarget = t
+			}
+		} else if p, ok := strings.CutPrefix(attr, "peeled:"); ok {
+			h, ok := parseFullHash(p)
 			if !ok {
-				return nil, fmt.Errorf("malformed peeled hash: %q", attr)
+				return nil, "", fmt.Errorf("malformed peeled hash: %q", attr)
 			}
 			peeledHash = h
 			hasPeeled = true
 		}
-	}
-
-	var refs []*plumbing.Reference
-
-	// Handle unborn refs
-	if oidStr == "unborn" {
-		if symrefTarget == "" {
-			return nil, fmt.Errorf("malformed unborn ref line, missing symref-target: %q", line)
-		}
-		refs = append(refs, plumbing.NewSymbolicReference(refName, symrefTarget))
-		return refs, nil
-	}
-
-	// Regular hash ref
-	hash, ok := parseFullHash(oidStr)
-	if !ok {
-		return nil, fmt.Errorf("malformed object id: %q", oidStr)
 	}
 
 	if symrefTarget != "" {
@@ -275,13 +320,33 @@ func parseLsRefsLine(line string) ([]*plumbing.Reference, error) {
 		))
 	}
 
-	return refs, nil
+	return refs, "", nil
+}
+
+// validAdvertisedName reports whether an advertised ref name passes upstream's
+// check_refname_format(name, REFNAME_ALLOW_ONELEVEL). Validate has no
+// one-level mode, so a one-level name is checked as the last component of a
+// name under refs/, which applies the same component rules. "@" is the only
+// whole-name rule that the prefix would hide.
+func validAdvertisedName(name plumbing.ReferenceName) bool {
+	if strings.Contains(string(name), "/") {
+		return name.Validate() == nil
+	}
+	return name != "@" && plumbing.ReferenceName("refs/"+name).Validate() == nil
+}
+
+// validSymrefTarget reports whether a symref-target advertised by the remote is
+// a valid reference name. Upstream checks it with check_refname_format(target,
+// 0), which refuses one-level names, so HEAD is refused as well even though
+// Validate admits it.
+// See https://github.com/git/git/commit/8cb7e2e031978c59381adf086fd1c0ce1e3a7315.
+func validSymrefTarget(target plumbing.ReferenceName) bool {
+	return target != plumbing.HEAD && target.Validate() == nil
 }
 
 // parseFullHash strictly parses a full-length SHA-1 or SHA-256 object id in hex
-// form. Object ids on the wire are always full length, so unlike
-// plumbing.FromHex (which zero-pads shorter input as a partial SHA-1) it rejects
-// anything that is not exactly an object-id length, refusing malformed input.
+// form. Object ids on the wire are always full length, so it rejects anything
+// that is not exactly an object-id length, refusing malformed input.
 func parseFullHash(s string) (plumbing.Hash, bool) {
 	if !plumbing.IsHash(s) {
 		return plumbing.ZeroHash, false

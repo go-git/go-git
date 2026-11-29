@@ -3,6 +3,7 @@ package git
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"errors"
 	"fmt"
 	"io"
@@ -37,7 +38,9 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/format/gitignore"
 	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/storage/filesystem"
+	"github.com/go-git/go-git/v6/storage/filesystem/dotgit"
 	"github.com/go-git/go-git/v6/storage/memory"
 )
 
@@ -298,6 +301,104 @@ func (s *RepositorySuite) TestPullAdd() {
 	branch, err = r.Reference("refs/heads/master", false)
 	s.NoError(err)
 	s.NotEqual("6ecf0ef2c2dffb796033e5a02219af86ec6584e5", branch.Hash().String())
+}
+
+func (s *WorktreeSuite) TestPullAbsentSubtreePreservesCurrentBranch() {
+	const (
+		readmePath     = "README"
+		directoryName  = "adir"
+		childName      = "child"
+		siblingPath    = "zsibling"
+		payloadContent = "payload\n"
+	)
+
+	t := s.T()
+	dir := t.TempDir()
+	remote, _, initial := initRepoWithReadme(t, dir)
+
+	local, err := Clone(memory.NewStorage(), memfs.New(), &CloneOptions{URL: dir})
+	s.Require().NoError(err)
+	t.Cleanup(func() { require.NoError(t, local.Close()) })
+
+	w, err := local.Worktree()
+	s.Require().NoError(err)
+
+	beforeBranch, err := local.Head()
+	s.Require().NoError(err)
+
+	beforeHEAD, err := local.Storer.Reference(plumbing.HEAD)
+	s.Require().NoError(err)
+
+	beforeIndex := snapshotIndex(t, local)
+
+	payload := writeBlob(t, remote.Storer, []byte(payloadContent))
+	subtree := storeRawTree(t, remote.Storer, []object.TreeEntry{
+		{Name: childName, Mode: filemode.Regular, Hash: payload},
+	})
+	target := buildCommitWithEntries(t, remote.Storer, initial, initial.Hash, []object.TreeEntry{
+		{Name: directoryName, Mode: filemode.Dir, Hash: subtree},
+		{Name: siblingPath, Mode: filemode.Regular, Hash: payload},
+	}, "withheld subtree")
+
+	err = remote.Storer.SetReference(plumbing.NewHashReference(beforeBranch.Name(), target.Hash))
+	s.Require().NoError(err)
+
+	// Model a filtered fetch by copying the commit, root tree, and blobs
+	// while withholding the subtree.
+	for _, hash := range []plumbing.Hash{payload, target.TreeHash, target.Hash} {
+		obj, err := remote.Storer.EncodedObject(plumbing.AnyObject, hash)
+		s.Require().NoError(err)
+
+		_, err = local.Storer.SetEncodedObject(obj)
+		s.Require().NoError(err)
+	}
+
+	for range 2 {
+		err = w.Pull(&PullOptions{})
+		s.Require().ErrorIs(err, plumbing.ErrObjectNotFound)
+
+		afterHEAD, err := local.Storer.Reference(plumbing.HEAD)
+		s.Require().NoError(err)
+		s.Equal(beforeHEAD, afterHEAD)
+
+		afterBranch, err := local.Head()
+		s.Require().NoError(err)
+		s.Equal(beforeBranch, afterBranch)
+
+		s.Equal(beforeIndex, snapshotIndex(t, local))
+
+		readme, err := util.ReadFile(w.Filesystem(), readmePath)
+		s.Require().NoError(err)
+		s.Equal("init", string(readme))
+
+		_, err = w.Filesystem().Lstat(siblingPath)
+		s.ErrorIs(err, os.ErrNotExist)
+	}
+
+	_, err = w.Commit("after failed pull", &CommitOptions{Author: defaultSignature()})
+	s.ErrorIs(err, ErrEmptyCommit)
+
+	err = w.Checkout(&CheckoutOptions{Branch: beforeBranch.Name(), Force: true})
+	s.Require().NoError(err)
+
+	obj, err := remote.Storer.EncodedObject(plumbing.TreeObject, subtree)
+	s.Require().NoError(err)
+
+	_, err = local.Storer.SetEncodedObject(obj)
+	s.Require().NoError(err)
+
+	err = w.Pull(&PullOptions{})
+	s.Require().NoError(err)
+
+	afterBranch, err := local.Head()
+	s.Require().NoError(err)
+	s.Equal(target.Hash, afterBranch.Hash())
+
+	for _, path := range []string{directoryName + "/" + childName, siblingPath} {
+		data, err := util.ReadFile(w.Filesystem(), path)
+		s.Require().NoError(err)
+		s.Equal(payloadContent, string(data), "path: %s", path)
+	}
 }
 
 func (s *WorktreeSuite) TestPullAlreadyUptodate() {
@@ -580,7 +681,7 @@ func (s *WorktreeSuite) TestCheckoutReplacesBlockingFinalSymlink() {
 		blob, err := object.DecodeBlob(blobObj)
 		require.NoError(t, err)
 
-		err = w.checkoutFile(&config.Config{}, w.filesystem, object.NewFile("tracked.txt", filemode.Regular, blob))
+		_, err = w.checkoutFile(&config.Config{}, w.filesystem, object.NewFile("tracked.txt", filemode.Regular, blob))
 		require.NoError(t, err)
 
 		got, err := fs.Open("tracked.txt")
@@ -1303,7 +1404,7 @@ func (s *WorktreeSuite) TestCheckoutCreateInvalidBranch() {
 	}
 }
 
-// A name outside refs/heads/ takes the other arm of createBranch and keeps the
+// A name outside refs/heads/ takes the other arm of validateNewBranch and keeps the
 // reference-name rules alone. The creation rules must not reach it: they would
 // splice a second "refs/heads/" in front and judge that instead, which accepts
 // the one-level spellings Validate exists to refuse.
@@ -1564,6 +1665,159 @@ func (s *WorktreeSuite) TestStatusUnmodified() {
 
 	s.Equal(Untracked, status.File("LICENSE").Staging)
 	s.Equal(Untracked, status.File("LICENSE").Worktree)
+}
+
+func (s *WorktreeSuite) TestResetUnreadableTreePreservesReferences() {
+	const (
+		targetBranch    = "refs/heads/target"
+		newBranch       = "refs/heads/new"
+		missingObjectID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		readmePath      = "README"
+		readmeContent   = "initial\n"
+		siblingPath     = "zsibling"
+	)
+
+	tests := []struct {
+		name string
+		run  func(*Worktree, plumbing.Hash) error
+	}{
+		{
+			name: "checkout hash",
+			run: func(w *Worktree, hash plumbing.Hash) error {
+				return w.Checkout(&CheckoutOptions{Hash: hash})
+			},
+		},
+		{
+			name: "force checkout hash",
+			run: func(w *Worktree, hash plumbing.Hash) error {
+				return w.Checkout(&CheckoutOptions{Hash: hash, Force: true})
+			},
+		},
+		{
+			name: "checkout branch",
+			run: func(w *Worktree, _ plumbing.Hash) error {
+				return w.Checkout(&CheckoutOptions{Branch: targetBranch, Force: true})
+			},
+		},
+		{
+			name: "create branch",
+			run: func(w *Worktree, hash plumbing.Hash) error {
+				return w.Checkout(&CheckoutOptions{Branch: newBranch, Hash: hash, Create: true, Force: true})
+			},
+		},
+		{
+			name: "hard reset",
+			run: func(w *Worktree, hash plumbing.Hash) error {
+				return w.Reset(&ResetOptions{Commit: hash, Mode: HardReset})
+			},
+		},
+		{
+			name: "mixed reset",
+			run: func(w *Worktree, hash plumbing.Hash) error {
+				return w.Reset(&ResetOptions{Commit: hash, Mode: MixedReset})
+			},
+		},
+		{
+			name: "merge reset",
+			run: func(w *Worktree, hash plumbing.Hash) error {
+				return w.Reset(&ResetOptions{Commit: hash, Mode: MergeReset})
+			},
+		},
+		{
+			name: "keep reset",
+			run: func(w *Worktree, hash plumbing.Hash) error {
+				return w.Reset(&ResetOptions{Commit: hash, Mode: KeepReset})
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			t := s.T()
+			fs := memfs.New()
+			r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+			s.Require().NoError(err)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+			w, err := r.Worktree()
+			s.Require().NoError(err)
+
+			err = util.WriteFile(fs, readmePath, []byte(readmeContent), 0o644)
+			s.Require().NoError(err)
+
+			_, err = w.Add(readmePath)
+			s.Require().NoError(err)
+
+			initialHash, err := w.Commit("initial", &CommitOptions{Author: defaultSignature()})
+			s.Require().NoError(err)
+
+			initial, err := r.CommitObject(initialHash)
+			s.Require().NoError(err)
+
+			payload := writeBlob(t, r.Storer, []byte("payload\n"))
+			target := buildCommitWithEntries(t, r.Storer, initial, initialHash, []object.TreeEntry{
+				{Name: "adir", Mode: filemode.Dir, Hash: plumbing.NewHash(missingObjectID)},
+				{Name: siblingPath, Mode: filemode.Regular, Hash: payload},
+			}, "absent subtree")
+
+			err = r.Storer.SetReference(plumbing.NewHashReference(targetBranch, target.Hash))
+			s.Require().NoError(err)
+
+			snapshotReferences := func() map[plumbing.ReferenceName]string {
+				t.Helper()
+
+				iter, err := r.Storer.IterReferences()
+				s.Require().NoError(err)
+
+				refs := make(map[plumbing.ReferenceName]string)
+				err = iter.ForEach(func(ref *plumbing.Reference) error {
+					refs[ref.Name()] = ref.String()
+					return nil
+				})
+				s.Require().NoError(err)
+
+				return refs
+			}
+			beforeRefs := snapshotReferences()
+			beforeIndex := snapshotIndex(t, r)
+
+			err = tc.run(w, target.Hash)
+			s.Require().ErrorIs(err, plumbing.ErrObjectNotFound)
+
+			s.Equal(beforeRefs, snapshotReferences())
+			s.Equal(beforeIndex, snapshotIndex(t, r))
+
+			readme, err := util.ReadFile(fs, readmePath)
+			s.Require().NoError(err)
+			s.Equal(readmeContent, string(readme))
+
+			_, err = fs.Lstat(siblingPath)
+			s.ErrorIs(err, os.ErrNotExist)
+
+			_, err = w.Commit("after failed reset", &CommitOptions{Author: defaultSignature()})
+			s.ErrorIs(err, ErrEmptyCommit)
+
+			err = w.Checkout(&CheckoutOptions{Hash: initialHash, Force: true})
+			s.Require().NoError(err)
+
+			status, err := w.Status()
+			s.Require().NoError(err)
+			s.True(status.IsClean())
+		})
+	}
+}
+
+func snapshotIndex(t *testing.T, r *Repository) []byte {
+	t.Helper()
+
+	idx, err := r.Storer.Index()
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	err = index.NewEncoder(&buf, crypto.SHA1.New()).Encode(idx)
+	require.NoError(t, err)
+
+	return buf.Bytes()
 }
 
 func (s *WorktreeSuite) TestReset() {
@@ -1959,6 +2213,125 @@ func (s *WorktreeSuite) TestResetKeepUntrackedOverwrite() {
 	head, err := r.Head()
 	s.NoError(err)
 	s.Equal(commitA, head.Hash())
+}
+
+func (s *WorktreeSuite) TestResetHardRecoversFromUnreadableHEADTree() {
+	const (
+		readmePath       = "README"
+		initialContent   = "initial\n"
+		directoryName    = "dir"
+		childPath        = directoryName + "/child"
+		stagedPath       = "staged"
+		untrackedPath    = "untracked"
+		untrackedContent = "keep\n"
+	)
+
+	tests := []struct {
+		name          string
+		missingRoot   bool
+		forceCheckout bool
+	}{
+		{name: "subtree/reset"},
+		{name: "subtree/force checkout", forceCheckout: true},
+		{name: "root/reset", missingRoot: true},
+		{name: "root/force checkout", missingRoot: true, forceCheckout: true},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			t := s.T()
+			st := memory.NewStorage()
+			fs := memfs.New()
+			r, err := Init(st, WithWorkTree(fs))
+			s.Require().NoError(err)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+			w, err := r.Worktree()
+			s.Require().NoError(err)
+
+			err = util.WriteFile(fs, readmePath, []byte(initialContent), 0o644)
+			s.Require().NoError(err)
+
+			_, err = w.Add(readmePath)
+			s.Require().NoError(err)
+
+			target, err := w.Commit("initial", &CommitOptions{Author: defaultSignature()})
+			s.Require().NoError(err)
+
+			err = util.WriteFile(fs, readmePath, []byte("changed\n"), 0o644)
+			s.Require().NoError(err)
+
+			err = util.WriteFile(fs, childPath, []byte("tracked\n"), 0o644)
+			s.Require().NoError(err)
+
+			_, err = w.Add(".")
+			s.Require().NoError(err)
+
+			current, err := w.Commit("with subtree", &CommitOptions{Author: defaultSignature()})
+			s.Require().NoError(err)
+
+			commit, err := r.CommitObject(current)
+			s.Require().NoError(err)
+
+			tree, err := commit.Tree()
+			s.Require().NoError(err)
+
+			entry, err := tree.FindEntry(directoryName)
+			s.Require().NoError(err)
+
+			err = util.WriteFile(fs, stagedPath, []byte("staged\n"), 0o644)
+			s.Require().NoError(err)
+
+			_, err = w.Add(stagedPath)
+			s.Require().NoError(err)
+
+			err = util.WriteFile(fs, untrackedPath, []byte(untrackedContent), 0o644)
+			s.Require().NoError(err)
+
+			missingHash := entry.Hash
+			if tc.missingRoot {
+				missingHash = tree.Hash
+			}
+			delete(st.Objects, missingHash)
+			delete(st.Trees, missingHash)
+
+			for range 2 {
+				if tc.forceCheckout {
+					err = w.Checkout(&CheckoutOptions{Hash: target, Force: true})
+				} else {
+					err = w.Reset(&ResetOptions{Commit: target, Mode: HardReset})
+				}
+				s.Require().NoError(err)
+
+				head, err := r.Head()
+				s.Require().NoError(err)
+				s.Equal(target, head.Hash())
+
+				idx, err := st.Index()
+				s.Require().NoError(err)
+				s.Require().Len(idx.Entries, 1)
+				s.Equal(readmePath, idx.Entries[0].Name)
+
+				data, err := util.ReadFile(fs, readmePath)
+				s.Require().NoError(err)
+				s.Equal(initialContent, string(data))
+
+				for _, path := range []string{childPath, stagedPath} {
+					_, err := fs.Lstat(path)
+					s.ErrorIs(err, os.ErrNotExist, "path: %s", path)
+				}
+
+				data, err = util.ReadFile(fs, untrackedPath)
+				s.Require().NoError(err)
+				s.Equal(untrackedContent, string(data))
+
+				status, err := w.Status()
+				s.Require().NoError(err)
+				s.Require().Len(status, 1)
+				s.Equal(Untracked, status.File(untrackedPath).Worktree)
+			}
+		})
+	}
 }
 
 func (s *WorktreeSuite) TestResetHard() {
@@ -2365,23 +2738,24 @@ func TestRemovalPreservesNonemptyDirectories(t *testing.T) {
 				"sub/nested/b.txt": "nested",
 			}
 			require.Equal(t, expected, snapshotSubtree(t, raw, "sub"))
-			require.NoError(t, rmFileAndDirsIfEmpty(wrapped, "sub"))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "sub", filemode.Submodule))
 			require.Equal(t, expected, snapshotSubtree(t, raw, "sub"))
 
 			require.NoError(t, util.WriteFile(raw, "p/q/only.txt", []byte("remove"), 0o644))
-			require.NoError(t, rmFileAndDirsIfEmpty(wrapped, "p/q/only.txt"))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "p/q/only.txt", filemode.Regular))
 			_, err := raw.Lstat("p")
 			require.ErrorIs(t, err, os.ErrNotExist)
 
+			// An empty submodule worktree is what rmdir takes.
 			require.NoError(t, raw.MkdirAll("empty", 0o755))
-			require.NoError(t, rmFileAndDirsIfEmpty(wrapped, "empty"))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "empty", filemode.Submodule))
 			_, err = raw.Lstat("empty")
 			require.ErrorIs(t, err, os.ErrNotExist)
 
-			require.NoError(t, rmFileAndDirsIfEmpty(wrapped, "missing"))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "missing", filemode.Regular))
 
 			require.NoError(t, util.WriteFile(raw, "tracked.txt/precious", []byte("keep"), 0o644))
-			require.NoError(t, rmFileAndDirsIfEmpty(wrapped, "tracked.txt"))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "tracked.txt", filemode.Regular))
 			require.Equal(t, map[string]string{
 				"tracked.txt/":         "",
 				"tracked.txt/precious": "keep",
@@ -2453,11 +2827,40 @@ func TestRemovalKeepsDirectoriesItCannotRemove(t *testing.T) {
 			}
 
 			stub := &stubReadDirFS{Filesystem: raw, dir: "sub", err: test.readDir, once: test.once}
-			require.NoError(t, rmFileAndDirsIfEmpty(newWorktreeFilesystem(stub, true, false), test.target))
+			require.NoError(t, rmEntryAndDirsIfEmpty(newWorktreeFilesystem(stub, true, false), test.target, unknownMode))
 
 			require.Positive(t, stub.hits, "sub was never read")
 			require.Equal(t, test.expected, snapshotSubtree(t, raw, "sub"))
 		})
+	}
+}
+
+func TestRemovalRefusesDotGitAliases(t *testing.T) {
+	t.Parallel()
+
+	for _, backend := range []string{"memfs", "osfs"} {
+		for _, name := range []string{".git", "a/.git/b", "sub/.GIT", "sub/git~1"} {
+			for _, directory := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/refuse/%q/directory=%t", backend, name, directory), func(t *testing.T) {
+					t.Parallel()
+
+					raw := memfs.New()
+					if backend == "osfs" {
+						raw = osfs.New(t.TempDir())
+					}
+
+					p := name
+					if directory {
+						p += "/inner.txt"
+					}
+					require.NoError(t, util.WriteFile(raw, p, []byte("keep"), 0o644))
+
+					before := snapshotSubtree(t, raw, name)
+					require.Error(t, rmEntryAndDirsIfEmpty(newWorktreeFilesystem(raw, true, false), name, unknownMode))
+					require.Equal(t, before, snapshotSubtree(t, raw, name))
+				})
+			}
+		}
 	}
 }
 
@@ -2563,7 +2966,7 @@ func TestRemovalPreservesLeadingSymlink(t *testing.T) {
 			wrapped := newWorktreeFilesystem(raw, true, false)
 
 			require.ErrorIs(t, wrapped.Remove(name), errLeadingSymlink)
-			require.NoError(t, rmFileAndDirsIfEmpty(wrapped, name))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, name, unknownMode))
 			require.Equal(t, before, snapshotSubtree(t, raw, "target"))
 			for link, target := range map[string]string{"link": "target", "dangling": "missing"} {
 				got, err := raw.Readlink(link)
@@ -2587,7 +2990,7 @@ func TestResetPreservesLeadingSymlink(t *testing.T) {
 
 			// Git 2.32 fixed unlink_entry following leading symlinks
 			// when removing entries (upstream commit fab78a0c3d).
-			if implementation == "git" && !gitAtLeast(t, 2, 32) {
+			if implementation == "git" && !gitAtLeast(t, 2, 32, 0) {
 				t.Skip("Git 2.32 or newer is required for symlink-safe removal")
 			}
 
@@ -4856,4 +5259,1049 @@ func (s *WorktreeSuite) TestRestoreBoth() {
 		{Worktree: Untracked, Staging: Untracked},
 		{Worktree: Untracked, Staging: Untracked},
 	})
+}
+
+// failingRemoveFS fails Remove of one name while failing is set.
+type failingRemoveFS struct {
+	billy.Filesystem
+	name    string
+	failing bool
+}
+
+func (f *failingRemoveFS) Remove(name string) error {
+	if f.failing && name == f.name {
+		return errors.New("injected remove failure")
+	}
+	return f.Filesystem.Remove(name)
+}
+
+// A hard reset that fails to remove a path the target drops leaves the index
+// as it was, so a retry finds the path again and removes it. Writing the
+// index first would have recorded the target, and the retry would have
+// nothing left to delete.
+func TestHardResetRetryRemovesWhatAFailedResetCouldNot(t *testing.T) {
+	t.Parallel()
+
+	fs := &failingRemoveFS{Filesystem: memfs.New(), name: "b"}
+	r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	require.NoError(t, util.WriteFile(fs, "a", []byte("a"), 0o644))
+	_, err = w.Add("a")
+	require.NoError(t, err)
+	target, err := w.Commit("a", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+
+	require.NoError(t, util.WriteFile(fs, "b", []byte("b"), 0o644))
+	_, err = w.Add("b")
+	require.NoError(t, err)
+	_, err = w.Commit("b", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+
+	fs.failing = true
+	require.Error(t, w.Reset(&ResetOptions{Commit: target, Mode: HardReset}))
+	idx, err := r.Storer.Index()
+	require.NoError(t, err)
+	_, err = idx.Entry("b")
+	require.NoError(t, err, "the failed reset already dropped b from the index")
+
+	fs.failing = false
+	require.NoError(t, w.Reset(&ResetOptions{Commit: target, Mode: HardReset}))
+	_, err = fs.Lstat("b")
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A hard reset removes a staged path the target lacks as a single entry, as
+// Git does: a staged gitlink's directory, or a directory that replaced a
+// staged file, keeps its contents.
+func TestHardResetKeepsContentsOfStagedOnlyDirectories(t *testing.T) {
+	t.Parallel()
+
+	fs := memfs.New()
+	r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	require.NoError(t, util.WriteFile(fs, "a", []byte("a"), 0o644))
+	_, err = w.Add("a")
+	require.NoError(t, err)
+	head, err := w.Commit("a", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+
+	// Stage a gitlink and a file that HEAD does not have.
+	require.NoError(t, util.WriteFile(fs, "f", []byte("f"), 0o644))
+	_, err = w.Add("f")
+	require.NoError(t, err)
+	idx, err := r.Storer.Index()
+	require.NoError(t, err)
+	idx.Entries = append(idx.Entries, &index.Entry{
+		Name: "sub",
+		Mode: filemode.Submodule,
+		Hash: plumbing.NewHash("1111111111111111111111111111111111111111"),
+	})
+	require.NoError(t, r.Storer.SetIndex(idx))
+
+	// The gitlink's directory holds a file, and the staged file has been
+	// replaced by a directory.
+	require.NoError(t, util.WriteFile(fs, "sub/keep.txt", []byte("keep"), 0o644))
+	require.NoError(t, fs.Remove("f"))
+	require.NoError(t, util.WriteFile(fs, "f/keep.txt", []byte("keep"), 0o644))
+
+	require.NoError(t, w.Reset(&ResetOptions{Commit: head, Mode: HardReset}))
+	for _, name := range []string{"sub/keep.txt", "f/keep.txt"} {
+		body, err := util.ReadFile(fs, name)
+		require.NoError(t, err, name)
+		require.Equal(t, "keep", string(body), name)
+	}
+}
+
+// A hard reset or forced checkout to a commit whose tree names an invalid
+// path fails before it changes anything, as Git's unpack_trees checks
+// every path with verify_path first: a tracked file the target drops keeps
+// its local edit, and the index and HEAD stay where they were.
+func TestHardResetInvalidTargetPathKeepsWorktree(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []string{".git/config", "../config", "a/b"} {
+		for _, op := range []string{"reset", "checkout"} {
+			t.Run(bad+"/"+op, func(t *testing.T) {
+				t.Parallel()
+
+				fs := memfs.New()
+				s := memory.NewStorage()
+				r, err := Init(s, WithWorkTree(fs))
+				require.NoError(t, err)
+				w, err := r.Worktree()
+				require.NoError(t, err)
+				sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+				require.NoError(t, util.WriteFile(fs, "f", []byte("f"), 0o644))
+				_, err = w.Add("f")
+				require.NoError(t, err)
+				head, err := w.Commit("f", &CommitOptions{Author: sig})
+				require.NoError(t, err)
+				require.NoError(t, util.WriteFile(fs, "f", []byte("edited"), 0o644))
+
+				blob := writeBlob(t, s, []byte("x"))
+				var entries []object.TreeEntry
+				if dir, file, ok := strings.Cut(bad, "/"); ok && bad != "a/b" {
+					sub := storeRawTree(t, s, []object.TreeEntry{{Name: file, Mode: filemode.Regular, Hash: blob}})
+					entries = []object.TreeEntry{{Name: dir, Mode: filemode.Dir, Hash: sub}}
+				} else {
+					entries = []object.TreeEntry{{Name: bad, Mode: filemode.Regular, Hash: blob}}
+				}
+				tree := storeRawTree(t, s, entries)
+				target := storeCommit(t, s, &object.Commit{Author: *sig, Committer: *sig, Message: "bad\n", TreeHash: tree, ParentHashes: []plumbing.Hash{head}})
+
+				if op == "reset" {
+					err = w.Reset(&ResetOptions{Commit: target, Mode: HardReset})
+				} else {
+					err = w.Checkout(&CheckoutOptions{Hash: target, Force: true})
+				}
+				require.Error(t, err)
+
+				body, err := util.ReadFile(fs, "f")
+				require.NoError(t, err, "f was removed")
+				require.Equal(t, "edited", string(body))
+				ref, err := r.Head()
+				require.NoError(t, err)
+				require.Equal(t, head, ref.Hash())
+				idx, err := s.Index()
+				require.NoError(t, err)
+				_, err = idx.Entry("f")
+				require.NoError(t, err, "f left the index")
+			})
+		}
+	}
+}
+
+// failingCreateFS fails to create one file while failing is set.
+type failingCreateFS struct {
+	billy.Filesystem
+	name    string
+	failing bool
+}
+
+func (f *failingCreateFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
+	if f.failing && name == f.name && flag&os.O_CREATE != 0 {
+		return nil, errors.New("injected create failure")
+	}
+	return f.Filesystem.OpenFile(name, flag, perm)
+}
+
+func (f *failingCreateFS) Create(name string) (billy.File, error) {
+	return f.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+}
+
+// A hard reset whose file write fails leaves the index and HEAD as they
+// were, as Git writes the index only once the worktree is updated, so the
+// reset can be run again.
+func TestHardResetWriteFailureKeepsIndexAndHEAD(t *testing.T) {
+	t.Parallel()
+
+	fs := &failingCreateFS{Filesystem: memfs.New(), name: "b"}
+	s := memory.NewStorage()
+	r, err := Init(s, WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	require.NoError(t, util.WriteFile(fs, "a", []byte("a"), 0o644))
+	_, err = w.Add("a")
+	require.NoError(t, err)
+	first, err := w.Commit("a", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+	require.NoError(t, util.WriteFile(fs, "b", []byte("b"), 0o644))
+	_, err = w.Add("b")
+	require.NoError(t, err)
+	second, err := w.Commit("b", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+	require.NoError(t, w.Reset(&ResetOptions{Commit: first, Mode: HardReset}))
+
+	// A non-force checkout, which resets with MergeReset, and Pull fail
+	// the same way, and leave the index and HEAD as they were too.
+	fs.failing = true
+	require.Error(t, w.Checkout(&CheckoutOptions{Hash: second}))
+	ref, err := r.Head()
+	require.NoError(t, err)
+	require.Equal(t, first, ref.Hash())
+	idx, err := s.Index()
+	require.NoError(t, err)
+	_, err = idx.Entry("b")
+	require.ErrorIs(t, err, index.ErrEntryNotFound, "the checkout stored the target index")
+
+	require.Error(t, w.Reset(&ResetOptions{Commit: second, Mode: HardReset}))
+	ref, err = r.Head()
+	require.NoError(t, err)
+	require.Equal(t, first, ref.Hash())
+	idx, err = s.Index()
+	require.NoError(t, err)
+	_, err = idx.Entry("b")
+	require.ErrorIs(t, err, index.ErrEntryNotFound, "the index already holds the target")
+
+	fs.failing = false
+	require.NoError(t, w.Reset(&ResetOptions{Commit: second, Mode: HardReset}))
+	body, err := util.ReadFile(fs, "b")
+	require.NoError(t, err)
+	require.Equal(t, "b", string(body))
+}
+
+// storeCommit writes commit to s and returns its hash.
+func storeCommit(t *testing.T, s storer.Storer, commit *object.Commit) plumbing.Hash {
+	t.Helper()
+
+	obj := s.NewEncodedObject()
+	require.NoError(t, commit.Encode(obj))
+	hash, err := s.SetEncodedObject(obj)
+	require.NoError(t, err)
+	return hash
+}
+
+// A checkout moves HEAD to the branch it checks out and leaves the branch
+// it leaves where it was, whether or not it forces.
+func TestCheckoutLeavesTheBranchItLeaves(t *testing.T) {
+	t.Parallel()
+
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%t", force), func(t *testing.T) {
+			t.Parallel()
+
+			fs := memfs.New()
+			r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+			require.NoError(t, err)
+			w, err := r.Worktree()
+			require.NoError(t, err)
+			sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+			require.NoError(t, util.WriteFile(fs, "a", []byte("a"), 0o644))
+			_, err = w.Add("a")
+			require.NoError(t, err)
+			first, err := w.Commit("a", &CommitOptions{Author: sig})
+			require.NoError(t, err)
+			head, err := r.Head()
+			require.NoError(t, err)
+			require.NoError(t, r.Storer.SetReference(plumbing.NewHashReference("refs/heads/other", first)))
+
+			require.NoError(t, util.WriteFile(fs, "b", []byte("b"), 0o644))
+			_, err = w.Add("b")
+			require.NoError(t, err)
+			second, err := w.Commit("b", &CommitOptions{Author: sig})
+			require.NoError(t, err)
+
+			require.NoError(t, w.Checkout(&CheckoutOptions{Branch: "refs/heads/other", Force: force}))
+			left, err := r.Reference(head.Name(), false)
+			require.NoError(t, err)
+			require.Equal(t, second, left.Hash(), "the branch checked out from moved")
+			now, err := r.Head()
+			require.NoError(t, err)
+			require.Equal(t, plumbing.ReferenceName("refs/heads/other"), now.Name())
+			require.Equal(t, first, now.Hash())
+		})
+	}
+}
+
+// A hard reset restricted to some files leaves every other path alone,
+// including a staged file the target does not have.
+func TestHardResetWithFilesKeepsOtherStagedFiles(t *testing.T) {
+	t.Parallel()
+
+	fs := memfs.New()
+	r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	require.NoError(t, util.WriteFile(fs, "a", []byte("a"), 0o644))
+	_, err = w.Add("a")
+	require.NoError(t, err)
+	_, err = w.Commit("a", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+
+	require.NoError(t, util.WriteFile(fs, "a", []byte("edited"), 0o644))
+	require.NoError(t, util.WriteFile(fs, "new", []byte("new"), 0o644))
+	_, err = w.Add("new")
+	require.NoError(t, err)
+
+	require.NoError(t, w.Restore(&RestoreOptions{Staged: true, Worktree: true, Files: []string{"a"}}))
+	body, err := util.ReadFile(fs, "a")
+	require.NoError(t, err)
+	require.Equal(t, "a", string(body))
+	body, err = util.ReadFile(fs, "new")
+	require.NoError(t, err, "the staged file outside Files was removed")
+	require.Equal(t, "new", string(body))
+}
+
+// A hard reset that fails to write leaves every stored index entry as it
+// was, the hashes of entries it changed and the skip-worktree flags it set
+// for SparseDirs included: the index it builds is a copy.
+func TestHardResetWriteFailureLeavesStoredEntries(t *testing.T) {
+	t.Parallel()
+
+	for _, sparse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sparse=%t", sparse), func(t *testing.T) {
+			t.Parallel()
+
+			fs := &failingCreateFS{Filesystem: memfs.New(), name: "a"}
+			s := memory.NewStorage()
+			r, err := Init(s, WithWorkTree(fs))
+			require.NoError(t, err)
+			w, err := r.Worktree()
+			require.NoError(t, err)
+			sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+			for _, n := range []string{"a", "b", "c", "d"} {
+				require.NoError(t, util.WriteFile(fs, n, []byte(n), 0o644))
+				_, err = w.Add(n)
+				require.NoError(t, err)
+			}
+			target, err := w.Commit("abcd", &CommitOptions{Author: sig})
+			require.NoError(t, err)
+			require.NoError(t, util.WriteFile(fs, "a", []byte("A"), 0o644))
+			_, err = w.Add("a")
+			require.NoError(t, err)
+			_, err = w.Commit("A", &CommitOptions{Author: sig})
+			require.NoError(t, err)
+
+			before, err := s.Index()
+			require.NoError(t, err)
+			want := map[string]index.Entry{}
+			for _, e := range before.Entries {
+				want[e.Name] = *e
+			}
+
+			opts := &ResetOptions{Commit: target, Mode: HardReset}
+			if sparse {
+				opts.SparseDirs = []string{"a"}
+				opts.SkipSparseDirValidation = true
+			}
+			fs.failing = true
+			require.Error(t, w.Reset(opts))
+
+			after, err := s.Index()
+			require.NoError(t, err)
+			require.Len(t, after.Entries, len(want))
+			for _, e := range after.Entries {
+				w := want[e.Name]
+				require.Equal(t, w.Hash, e.Hash, "entry %s changed", e.Name)
+				require.Equal(t, w.SkipWorktree, e.SkipWorktree, "entry %s changed", e.Name)
+			}
+		})
+	}
+}
+
+// TestRemovalHonoursTheEntryMode covers the two worktree shapes that separate
+// the removals: a directory at a regular entry, which unlink refuses, and a
+// file at a gitlink, which rmdir refuses. Git warns and continues in both
+// places, so both must survive. unknownMode selects neither removal and keeps
+// only what both refuse.
+func TestRemovalHonoursTheEntryMode(t *testing.T) {
+	t.Parallel()
+
+	for _, backend := range []string{"memfs", "osfs"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Parallel()
+
+			raw := memfs.New()
+			if backend == "osfs" {
+				raw = osfs.New(t.TempDir())
+			}
+			wrapped := newWorktreeFilesystem(raw, true, false)
+
+			require.NoError(t, raw.MkdirAll("regular-entry", 0o755))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "regular-entry", filemode.Regular))
+			fi, err := raw.Lstat("regular-entry")
+			require.NoError(t, err, "unlink must not take a directory")
+			require.True(t, fi.IsDir())
+
+			require.NoError(t, util.WriteFile(raw, "gitlink-entry", []byte("keep"), 0o644))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "gitlink-entry", filemode.Submodule))
+			require.Equal(t, map[string]string{
+				"gitlink-entry": "keep",
+			}, snapshotSubtree(t, raw, "gitlink-entry"), "rmdir must not take a file")
+
+			// A symlink is a non-directory, so unlink takes it.
+			require.NoError(t, raw.Symlink("elsewhere", "link"))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "link", filemode.Symlink))
+			_, err = raw.Lstat("link")
+			require.ErrorIs(t, err, os.ErrNotExist)
+
+			// Both shapes go without a mode to select a removal.
+			require.NoError(t, raw.MkdirAll("no-mode-dir", 0o755))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "no-mode-dir", unknownMode))
+			_, err = raw.Lstat("no-mode-dir")
+			require.ErrorIs(t, err, os.ErrNotExist)
+
+			require.NoError(t, util.WriteFile(raw, "no-mode-file", []byte("go"), 0o644))
+			require.NoError(t, rmEntryAndDirsIfEmpty(wrapped, "no-mode-file", unknownMode))
+			_, err = raw.Lstat("no-mode-file")
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+// TestResetHardHonoursTheRemovedEntryMode drives the two mode-dependent
+// removals through a reset --hard, which reads the mode from the index entry
+// it removes. Both shapes are ones a user can leave
+// in a worktree: a submodule directory replaced by a file, and a tracked file
+// replaced by a directory. Git's remove_or_warn refuses each of them, so the
+// reset must leave both in place.
+func TestResetHardHonoursTheRemovedEntryMode(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		mode filemode.FileMode
+		// directory is the shape standing in the worktree at the entry's
+		// path, in place of what mode describes.
+		directory bool
+	}{
+		{name: "file at a gitlink", mode: filemode.Submodule},
+		{name: "directory at a regular entry", mode: filemode.Regular, directory: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			const name = "entry"
+
+			s := memory.NewStorage()
+			wt := memfs.New()
+			r, err := Init(s, WithWorkTree(wt))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = r.Close() })
+
+			// A gitlink names a commit in another repository, so its hash
+			// need not resolve here. A blob's must.
+			target := plumbing.NewHash("0123456789012345678901234567890123456789")
+			if tc.mode != filemode.Submodule {
+				target = writeBlob(t, s, []byte("tracked\n"))
+			}
+			fromTree := storeRawTree(t, s, []object.TreeEntry{{Name: name, Mode: tc.mode, Hash: target}})
+			toTree := storeRawTree(t, s, nil)
+
+			sig := defaultSignature()
+			from := storeCommit(t, s, &object.Commit{Author: *sig, Committer: *sig, Message: "carries the entry\n", TreeHash: fromTree})
+			to := storeCommit(t, s, &object.Commit{
+				Author: *sig, Committer: *sig, Message: "drops the entry\n",
+				TreeHash: toTree, ParentHashes: []plumbing.Hash{from},
+			})
+
+			head, err := r.Reference(plumbing.HEAD, false)
+			require.NoError(t, err)
+			require.NoError(t, s.SetReference(plumbing.NewHashReference(head.Target(), from)))
+
+			// Stage the entry, so the hard reset has an index entry to
+			// remove.
+			w, err := r.Worktree()
+			require.NoError(t, err)
+			require.NoError(t, w.Reset(&ResetOptions{Mode: MixedReset, Commit: from}))
+			idx, err := s.Index()
+			require.NoError(t, err)
+			e, err := idx.Entry(name)
+			require.NoError(t, err)
+			require.Equal(t, tc.mode, e.Mode)
+
+			if tc.directory {
+				require.NoError(t, wt.MkdirAll(name, 0o755))
+			} else {
+				require.NoError(t, util.WriteFile(wt, name, []byte("user data\n"), 0o644))
+			}
+
+			require.NoError(t, w.Reset(&ResetOptions{Mode: HardReset, Commit: to}))
+
+			fi, err := wt.Lstat(name)
+			require.NoError(t, err, "the reset must leave %q in place", name)
+			require.Equal(t, tc.directory, fi.IsDir(), "the reset must not change the shape at %q", name)
+			if !tc.directory {
+				body, err := util.ReadFile(wt, name)
+				require.NoError(t, err)
+				require.Equal(t, "user data\n", string(body))
+			}
+		})
+	}
+}
+
+// A hard reset removes an entry by the mode of the index entry it removes,
+// as Git's unlink_entry does: a file staged where HEAD has a gitlink is
+// unlinked, though HEAD's gitlink mode would select rmdir and keep it.
+func TestHardResetRemovesByTheIndexEntryMode(t *testing.T) {
+	t.Parallel()
+
+	fs := memfs.New()
+	s := memory.NewStorage()
+	r, err := Init(s, WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	require.NoError(t, util.WriteFile(fs, "a", []byte("a"), 0o644))
+	_, err = w.Add("a")
+	require.NoError(t, err)
+	target, err := w.Commit("a", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+
+	idx, err := s.Index()
+	require.NoError(t, err)
+	a, err := idx.Entry("a")
+	require.NoError(t, err)
+	tree := storeRawTree(t, s, []object.TreeEntry{
+		{Name: "a", Mode: filemode.Regular, Hash: a.Hash},
+		{Name: "sub", Mode: filemode.Submodule, Hash: plumbing.NewHash("1111111111111111111111111111111111111111")},
+	})
+	withGitlink := storeCommit(t, s, &object.Commit{Author: *sig, Committer: *sig, Message: "sub\n", TreeHash: tree, ParentHashes: []plumbing.Hash{target}})
+	head, err := r.Head()
+	require.NoError(t, err)
+	require.NoError(t, s.SetReference(plumbing.NewHashReference(head.Name(), withGitlink)))
+
+	require.NoError(t, util.WriteFile(fs, "sub", []byte("staged"), 0o644))
+	_, err = w.Add("sub")
+	require.NoError(t, err)
+
+	require.NoError(t, w.Reset(&ResetOptions{Commit: target, Mode: HardReset}))
+	_, err = fs.Lstat("sub")
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A skip-worktree gitlink is removed by its own mode, so a file standing at
+// its path is kept, as rmdir refuses it.
+func TestHardResetSkipWorktreeKeepsFileAtGitlink(t *testing.T) {
+	t.Parallel()
+
+	fs := memfs.New()
+	s := memory.NewStorage()
+	r, err := Init(s, WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	require.NoError(t, util.WriteFile(fs, "a", []byte("a"), 0o644))
+	_, err = w.Add("a")
+	require.NoError(t, err)
+	first, err := w.Commit("a", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+	idx, err := s.Index()
+	require.NoError(t, err)
+	a, err := idx.Entry("a")
+	require.NoError(t, err)
+	tree := storeRawTree(t, s, []object.TreeEntry{
+		{Name: "a", Mode: filemode.Regular, Hash: a.Hash},
+		{Name: "sub", Mode: filemode.Submodule, Hash: plumbing.NewHash("1111111111111111111111111111111111111111")},
+	})
+	commit := storeCommit(t, s, &object.Commit{Author: *sig, Committer: *sig, Message: "sub\n", TreeHash: tree, ParentHashes: []plumbing.Hash{first}})
+
+	require.NoError(t, w.Reset(&ResetOptions{Commit: commit, Mode: MixedReset}))
+	idx, err = s.Index()
+	require.NoError(t, err)
+	e, err := idx.Entry("sub")
+	require.NoError(t, err)
+	e.SkipWorktree = true
+	require.NoError(t, s.SetIndex(idx))
+	require.NoError(t, util.WriteFile(fs, "sub", []byte("user"), 0o644))
+
+	require.NoError(t, w.Reset(&ResetOptions{Commit: commit, Mode: HardReset}))
+	body, err := util.ReadFile(fs, "sub")
+	require.NoError(t, err, "the file at the gitlink was removed")
+	require.Equal(t, "user", string(body))
+}
+
+// A conflict is removed by the mode of its lowest stage, as Git drops an
+// unmerged path to that stage before a hard reset, whatever order the
+// stages have in the index. Here the base stage is a regular file and both
+// sides a gitlink, so the file standing at the path is unlinked, where a
+// gitlink's rmdir would keep it.
+func TestHardResetRemovesAConflictByItsLowestStage(t *testing.T) {
+	t.Parallel()
+
+	fs := memfs.New()
+	s := memory.NewStorage()
+	r, err := Init(s, WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	require.NoError(t, util.WriteFile(fs, "a", []byte("a"), 0o644))
+	_, err = w.Add("a")
+	require.NoError(t, err)
+	target, err := w.Commit("a", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+
+	idx, err := s.Index()
+	require.NoError(t, err)
+	gitlink := plumbing.NewHash("1111111111111111111111111111111111111111")
+	base := writeBlob(t, s, []byte("base\n"))
+	// Neither the first nor the last stage listed is the lowest.
+	idx.Entries = append(idx.Entries,
+		&index.Entry{Name: "c", Stage: index.OurMode, Mode: filemode.Submodule, Hash: gitlink},
+		&index.Entry{Name: "c", Stage: index.AncestorMode, Mode: filemode.Regular, Hash: base},
+		&index.Entry{Name: "c", Stage: index.TheirMode, Mode: filemode.Submodule, Hash: gitlink},
+	)
+	require.NoError(t, s.SetIndex(idx))
+	require.NoError(t, util.WriteFile(fs, "c", []byte("user"), 0o644))
+
+	require.NoError(t, w.Reset(&ResetOptions{Commit: target, Mode: HardReset}))
+	_, err = fs.Lstat("c")
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A merge reset removes an entry by the mode of the index entry it removes,
+// so a file standing where an uninitialised submodule's gitlink is tracked
+// is kept, as rmdir refuses it. The status of an uninitialised submodule
+// reports its expected hash, which the file hashes as, so the reset is not
+// refused for unstaged changes.
+func TestMergeResetKeepsFileAtUninitialisedGitlink(t *testing.T) {
+	t.Parallel()
+
+	fs := memfs.New()
+	s := memory.NewStorage()
+	r, err := Init(s, WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	const gitlink = "1111111111111111111111111111111111111111"
+	modules := "[submodule \"sub\"]\n\tpath = sub\n\turl = https://example.com/sub.git\n"
+	modulesBlob := writeBlob(t, s, []byte(modules))
+	withGitlink := storeCommit(t, s, &object.Commit{
+		Author: *sig, Committer: *sig, Message: "adds sub\n",
+		TreeHash: storeRawTree(t, s, []object.TreeEntry{
+			{Name: ".gitmodules", Mode: filemode.Regular, Hash: modulesBlob},
+			{Name: "sub", Mode: filemode.Submodule, Hash: plumbing.NewHash(gitlink)},
+		}),
+	})
+	withoutGitlink := storeCommit(t, s, &object.Commit{
+		Author: *sig, Committer: *sig, Message: "drops sub\n",
+		TreeHash: storeRawTree(t, s, []object.TreeEntry{
+			{Name: ".gitmodules", Mode: filemode.Regular, Hash: modulesBlob},
+		}),
+		ParentHashes: []plumbing.Hash{withGitlink},
+	})
+
+	head, err := r.Reference(plumbing.HEAD, false)
+	require.NoError(t, err)
+	require.NoError(t, s.SetReference(plumbing.NewHashReference(head.Target(), withGitlink)))
+	require.NoError(t, util.WriteFile(fs, ".gitmodules", []byte(modules), 0o644))
+	require.NoError(t, w.Reset(&ResetOptions{Mode: MixedReset, Commit: withGitlink}))
+	require.NoError(t, util.WriteFile(fs, "sub", []byte("user data\n"), 0o644))
+
+	require.NoError(t, w.Reset(&ResetOptions{Mode: MergeReset, Commit: withoutGitlink}))
+
+	body, err := util.ReadFile(fs, "sub")
+	require.NoError(t, err, "the file at the gitlink was removed")
+	require.Equal(t, "user data\n", string(body))
+}
+
+// TestStatusAndCleanWithDotGitAliases checks that an untracked file or
+// directory named like a .git alias, which Git reports and removes like any
+// other, is listed by Status, file by file, and removed by Clean with every
+// other untracked file. Only .git is skipped, and under core.ignorecase
+// .git in any case, as Git's fspathcmp compares it: on a case-insensitive
+// filesystem ".GIT" may be the repository's own directory. Clean also
+// skips it with the setting unset. memfs is case-sensitive, so every
+// setting is exercised on every host.
+func TestStatusAndCleanWithDotGitAliases(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{".GIT", "dir/.Git"} {
+		for _, ignoreCase := range []config.OptBool{config.OptBoolUnset, config.OptBoolFalse, config.OptBoolTrue} {
+			t.Run(fmt.Sprintf("%s/ignorecase=%s", name, ignoreCase), func(t *testing.T) {
+				t.Parallel()
+
+				fs := memfs.New()
+				r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+				require.NoError(t, err)
+				cfg, err := r.Config()
+				require.NoError(t, err)
+				cfg.Core.IgnoreCase = ignoreCase
+				require.NoError(t, r.SetConfig(cfg))
+				w, err := r.Worktree()
+				require.NoError(t, err)
+				untracked := name + "/HEAD"
+				require.NoError(t, util.WriteFile(fs, untracked, []byte("x"), 0o644))
+				// An empty directory, as a repository holds, which Clean
+				// removes unless it skips the whole directory.
+				empty := name + "/refs/tags"
+				require.NoError(t, fs.MkdirAll(empty, 0o755))
+
+				// Status follows Git, which skips .GIT only under
+				// core.ignorecase.
+				status, err := w.Status()
+				require.NoError(t, err)
+				if ignoreCase.IsTrue() {
+					require.Empty(t, status)
+				} else {
+					require.Equal(t, Status{untracked: &FileStatus{Staging: Untracked, Worktree: Untracked}}, status)
+				}
+
+				// Clean also leaves .GIT alone with the setting unset,
+				// as go-git's init never writes it.
+				require.NoError(t, w.Clean(&CleanOptions{Dir: true}))
+				for _, p := range []string{untracked, empty} {
+					_, err = fs.Stat(p)
+					if ignoreCase != config.OptBoolFalse {
+						require.NoError(t, err, "Clean removed %q", p)
+					} else {
+						require.ErrorIs(t, err, os.ErrNotExist, "Clean left %q", p)
+					}
+				}
+			})
+		}
+	}
+
+	for _, name := range []string{"git~1", "GIT~1", "dir/git~1"} {
+		for _, dir := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/directory=%t", name, dir), func(t *testing.T) {
+				t.Parallel()
+
+				fs := memfs.New()
+				r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+				require.NoError(t, err)
+				w, err := r.Worktree()
+				require.NoError(t, err)
+				untracked := name
+				if dir {
+					untracked = name + "/f"
+				}
+				require.NoError(t, util.WriteFile(fs, untracked, []byte("x"), 0o644))
+				require.NoError(t, util.WriteFile(fs, "z", []byte("x"), 0o644))
+
+				status, err := w.Status()
+				require.NoError(t, err)
+				require.True(t, status.IsUntracked(untracked), "status: %v", status)
+
+				require.NoError(t, w.Clean(&CleanOptions{Dir: true}))
+				for _, p := range []string{untracked, "z"} {
+					_, err = fs.Stat(p)
+					require.ErrorIs(t, err, os.ErrNotExist, "Clean left %q", p)
+				}
+			})
+		}
+	}
+}
+
+// On a case-insensitive filesystem a repository whose directory is spelled
+// ".GIT" opens, and Clean must never remove it, whatever core.ignorecase
+// says: go-git's init does not write the setting, and with it false Git
+// itself would remove the directory. Status follows Git and lists its files
+// unless core.ignorecase is true.
+func TestCleanKeepsRepositorySpelledInOtherCase(t *testing.T) {
+	t.Parallel()
+
+	probe := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(probe, "probe"), nil, 0o644))
+	if _, err := os.Stat(filepath.Join(probe, "PROBE")); err != nil {
+		t.Skip("the filesystem is case-sensitive")
+	}
+
+	for _, ignoreCase := range []config.OptBool{config.OptBoolUnset, config.OptBoolFalse, config.OptBoolTrue} {
+		t.Run("ignorecase="+ignoreCase.String(), func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			_, err := PlainInit(dir, false)
+			require.NoError(t, err)
+			require.NoError(t, os.Rename(filepath.Join(dir, ".git"), filepath.Join(dir, ".GIT")))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "untracked"), []byte("x"), 0o644))
+
+			r, err := PlainOpen(dir)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = r.Close() })
+			cfg, err := r.Config()
+			require.NoError(t, err)
+			cfg.Core.IgnoreCase = ignoreCase
+			require.NoError(t, r.SetConfig(cfg))
+			w, err := r.Worktree()
+			require.NoError(t, err)
+
+			status, err := w.Status()
+			require.NoError(t, err)
+			require.True(t, status.IsUntracked("untracked"))
+			if ignoreCase.IsTrue() {
+				require.Len(t, status, 1)
+			}
+
+			require.NoError(t, w.Clean(&CleanOptions{Dir: true}))
+			_, err = os.Stat(filepath.Join(dir, ".GIT", "HEAD"))
+			require.NoError(t, err, "Clean removed the repository")
+			_, err = os.Stat(filepath.Join(dir, "untracked"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+// Clean must never remove the storer's Git directory, even where its name
+// is not .git and the name rules would not skip it. This runs on any host:
+// the storage is opened on the directory directly, so a case-sensitive
+// filesystem stands in for a case-insensitive one where .GIT is the
+// repository. With core.ignorecase false only the identity check protects
+// it.
+func TestCleanKeepsStorerGitDir(t *testing.T) {
+	t.Parallel()
+
+	for _, gitDir := range []string{".GIT", "repo.git"} {
+		for _, ignoreCase := range []config.OptBool{config.OptBoolUnset, config.OptBoolFalse, config.OptBoolTrue} {
+			t.Run(gitDir+"/ignorecase="+ignoreCase.String(), func(t *testing.T) {
+				t.Parallel()
+
+				dir := t.TempDir()
+				st := filesystem.NewStorage(osfs.New(filepath.Join(dir, gitDir)), cache.NewObjectLRUDefault())
+				// Init with a worktree would write a .git file, which a
+				// case-insensitive filesystem cannot hold beside .GIT.
+				_, err := Init(st)
+				require.NoError(t, err)
+				r, err := Open(st, osfs.New(dir))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = r.Close() })
+				cfg, err := r.Config()
+				require.NoError(t, err)
+				cfg.Core.IgnoreCase = ignoreCase
+				require.NoError(t, r.SetConfig(cfg))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "untracked"), []byte("x"), 0o644))
+
+				w, err := r.Worktree()
+				require.NoError(t, err)
+				require.NoError(t, w.Clean(&CleanOptions{Dir: true}))
+
+				_, err = os.Stat(filepath.Join(dir, gitDir, "HEAD"))
+				require.NoError(t, err, "Clean removed the repository")
+				_, err = os.Stat(filepath.Join(dir, "untracked"))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			})
+		}
+	}
+}
+
+// For a linked worktree, the storer's own Git directory is the private one
+// below worktrees/, and the common directory must be kept too. Here the
+// common directory sits inside the worktree under a name no rule skips,
+// so only the identity check keeps it, on any host.
+func TestCleanKeepsLinkedWorktreeCommonDir(t *testing.T) {
+	t.Parallel()
+
+	for _, commonName := range []string{".GIT", "store.git"} {
+		t.Run(commonName, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			common := filepath.Join(dir, commonName)
+			_, err := Init(filesystem.NewStorage(osfs.New(common), cache.NewObjectLRUDefault()))
+			require.NoError(t, err)
+			private := filepath.Join(common, "worktrees", "wt")
+			require.NoError(t, os.MkdirAll(private, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(private, "HEAD"), []byte("ref: refs/heads/master\n"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(private, "commondir"), []byte("../..\n"), 0o644))
+
+			st := filesystem.NewStorage(
+				dotgit.NewRepositoryFilesystem(osfs.New(private), osfs.New(common)),
+				cache.NewObjectLRUDefault(),
+			)
+			r, err := Open(st, osfs.New(dir))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = r.Close() })
+			cfg, err := r.Config()
+			require.NoError(t, err)
+			cfg.Core.IgnoreCase = config.OptBoolFalse
+			require.NoError(t, r.SetConfig(cfg))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "untracked"), []byte("x"), 0o644))
+
+			w, err := r.Worktree()
+			require.NoError(t, err)
+			require.NoError(t, w.Clean(&CleanOptions{Dir: true}))
+
+			for _, p := range []string{filepath.Join(common, "HEAD"), filepath.Join(common, "objects"), filepath.Join(private, "HEAD")} {
+				_, err = os.Stat(p)
+				require.NoError(t, err, "Clean removed %q", p)
+			}
+			_, err = os.Stat(filepath.Join(dir, "untracked"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+// foldGitFS shows a directory with the given spelling also as .git to
+// Lstat, as a case-insensitive or HFS+ filesystem does.
+type foldGitFS struct {
+	billy.Filesystem
+	spelling string
+}
+
+func (f foldGitFS) Lstat(p string) (os.FileInfo, error) {
+	if filepath.Base(p) == ".git" {
+		p = filepath.Join(filepath.Dir(p), f.spelling)
+	}
+	return f.Filesystem.Lstat(p)
+}
+
+// Git keeps a nested repository spelled .GIT, or .g<U+200C>it on HFS+, as
+// it is the same directory as .git, even with core.ignorecase false.
+// Clean must not empty it.
+func TestCleanKeepsNestedGitDirCaseVariant(t *testing.T) {
+	t.Parallel()
+
+	for _, spelling := range []string{".GIT", ".g\u200cit"} {
+		t.Run(spelling, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			r, err := Init(memory.NewStorage(), WithWorkTree(foldGitFS{osfs.New(dir), spelling}))
+			require.NoError(t, err)
+			cfg, err := r.Config()
+			require.NoError(t, err)
+			cfg.Core.IgnoreCase = config.OptBoolFalse
+			require.NoError(t, r.SetConfig(cfg))
+			nested := filepath.Join(dir, "sub", spelling)
+			require.NoError(t, os.MkdirAll(nested, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(nested, "HEAD"), []byte("ref: refs/heads/master\n"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "untracked"), []byte("x"), 0o644))
+
+			w, err := r.Worktree()
+			require.NoError(t, err)
+			require.NoError(t, w.Clean(&CleanOptions{Dir: true}))
+
+			_, err = os.Stat(filepath.Join(nested, "HEAD"))
+			require.NoError(t, err, "Clean emptied the nested repository")
+			_, err = os.Stat(filepath.Join(dir, "untracked"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
+}
+
+// swapDirFS replaces dir with a symlink right after the swapAt-th listing
+// of it, as a local process racing Clean could, and records every removal.
+type swapDirFS struct {
+	billy.Filesystem
+	dir     string
+	swapAt  int
+	reads   int
+	listed  []string // listings after the swap
+	removed []string
+}
+
+func (f *swapDirFS) ReadDir(p string) ([]fs.DirEntry, error) {
+	if f.swapAt != 0 && f.reads >= f.swapAt {
+		f.listed = append(f.listed, p)
+	}
+	entries, err := f.Filesystem.ReadDir(p)
+	if err != nil || p != f.dir {
+		return entries, err
+	}
+	f.reads++
+	if f.reads == f.swapAt {
+		if err := util.RemoveAll(f.Filesystem, f.dir); err != nil {
+			return nil, err
+		}
+		if err := f.Symlink("/outside", f.dir); err != nil {
+			return nil, err
+		}
+	}
+	return entries, nil
+}
+
+func (f *swapDirFS) Remove(p string) error {
+	f.removed = append(f.removed, p)
+	return f.Filesystem.Remove(p)
+}
+
+// Clean lists and removes through the worktree's own filesystem, so it
+// must refuse a removal through a symlink as the worktree filesystem does:
+// a directory swapped for a link after Clean listed it must not be
+// followed to the link's target, neither for an untracked file below it
+// nor for an empty directory below it.
+func TestCleanRefusesRemovalThroughSwappedSymlink(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		create func(billy.Filesystem) error
+		target string
+	}{
+		{
+			name:   "file",
+			create: func(fs billy.Filesystem) error { return util.WriteFile(fs, "dir/f", []byte("x"), 0o644) },
+			target: "dir/f",
+		},
+		{
+			name:   "empty directory",
+			create: func(fs billy.Filesystem) error { return fs.MkdirAll("dir/sub", 0o755) },
+			target: "dir/sub",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			sfs := &swapDirFS{Filesystem: memfs.New(), dir: "dir"}
+			r, err := Init(memory.NewStorage(), WithWorkTree(sfs))
+			require.NoError(t, err)
+			w, err := r.Worktree()
+			require.NoError(t, err)
+			require.NoError(t, tc.create(sfs))
+			// The link's target holds the same layout, so a removal
+			// that follows the link finds something to remove there.
+			require.NoError(t, util.WriteFile(sfs, "/outside/f", []byte("x"), 0o644))
+			require.NoError(t, sfs.MkdirAll("/outside/sub", 0o755))
+
+			// Clean runs Status first, then lists dir once more itself.
+			_, err = w.Status()
+			require.NoError(t, err)
+			sfs.swapAt = 2*sfs.reads + 1
+
+			err = w.Clean(&CleanOptions{Dir: true})
+			require.ErrorIs(t, err, errLeadingSymlink)
+			require.NotContains(t, sfs.removed, tc.target)
+			require.NotContains(t, sfs.listed, tc.target, "Clean listed a directory through the link")
+
+			fi, err := sfs.Lstat("dir")
+			require.NoError(t, err)
+			require.NotZero(t, fi.Mode()&os.ModeSymlink)
+		})
+	}
 }

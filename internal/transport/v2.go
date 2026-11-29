@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
@@ -83,10 +84,9 @@ func lsRefsSupportsUnborn(server capability.List) bool {
 
 // LsRefs lists references using the v2 ls-refs command run through cmd. It
 // always requests peeled tags and symref targets so HEAD resolves to its
-// branch, and requests unborn HEAD reporting when the server advertises it. The
-// returned references include a symbolic HEAD (and an unborn HEAD as a symref
-// whose target has no hash reference) so callers can detect an unborn branch.
-func LsRefs(ctx context.Context, cmd CommandFunc, server capability.List, refPrefixes []string) ([]*plumbing.Reference, error) {
+// branch, and requests unborn HEAD reporting when the server advertises it. An
+// unborn HEAD is returned as a symbolic reference and named by UnbornHead.
+func LsRefs(ctx context.Context, cmd CommandFunc, server capability.List, refPrefixes []string) (*packp.LsRefsOutput, error) {
 	args := &packp.LsRefsArgs{
 		Peel:        true,
 		Symrefs:     true,
@@ -99,20 +99,20 @@ func LsRefs(ctx context.Context, cmd CommandFunc, server capability.List, refPre
 		return nil, err
 	}
 
-	return out.References, nil
+	return out, nil
 }
 
-// HasHashRef reports whether refs contains at least one hash (non-symbolic)
-// reference. A v2 ls-refs result with only a symbolic or unborn HEAD and no
-// hash references corresponds to an empty repository, so callers treat the
-// absence of hash references the same as the v0/v1 empty advertisement.
-func HasHashRef(refs []*plumbing.Reference) bool {
-	for _, r := range refs {
-		if r.Type() == plumbing.HashReference {
-			return true
-		}
+// IsEmptyLsRefs reports whether out advertises no reference with an object id,
+// the v2 equivalent of an empty v0/v1 advertisement. An unborn HEAD is not a
+// reference (connect.c process_ref_v2), and the decoder keeps it in References
+// once at most. A symbolic HEAD that carries an object id is a reference, even
+// when a ref-prefix left its target out of the result.
+func IsEmptyLsRefs(out *packp.LsRefsOutput) bool {
+	n := len(out.References)
+	if out.UnbornHead != "" {
+		n--
 	}
-	return false
+	return n == 0
 }
 
 // wantsLocal reports whether every wanted object is already present in haves, so
@@ -209,6 +209,15 @@ func FetchV2(ctx context.Context, st storage.Storer, req *FetchRequest, round Fe
 				Shallows:   out.ShallowInfo.Shallows,
 				Unshallows: out.ShallowInfo.Unshallows,
 			}
+			// Git dies on a bad shallow line before it reads the pack, so
+			// a rejected update stores nothing. The fetch fails, so the
+			// response is closed without draining it for reuse.
+			if err := CheckShallowUpdate(st, shallowInfo); err != nil {
+				if c, ok := packReader.(io.Closer); ok {
+					_ = c.Close()
+				}
+				return err
+			}
 		}
 
 		if out.Acknowledgments != nil {
@@ -242,7 +251,7 @@ func FetchV2(ctx context.Context, st storage.Storer, req *FetchRequest, round Fe
 	}
 
 	if shallowInfo != nil {
-		if err := updateShallow(st, shallowInfo); err != nil {
+		if err := UpdateShallow(st, shallowInfo); err != nil {
 			return err
 		}
 	}
@@ -265,9 +274,20 @@ func streamPackfile(ctx context.Context, st storage.Storer, packReader io.Reader
 		// The marker is left empty. Git fills it with the refs it sought on
 		// this path and leaves it empty when repacking, and accepts either,
 		// because only the file's presence is ever consulted.
-		return packfile.UpdatePromisorObjectStorage(st, demuxer, "")
+		if err := packfile.UpdatePromisorObjectStorage(st, demuxer, ""); err != nil {
+			return err
+		}
+	} else if err := packfile.UpdateObjectStorage(st, demuxer); err != nil {
+		return err
 	}
-	return packfile.UpdateObjectStorage(st, demuxer)
+
+	// Storage that parses the pack stops reading at its trailer, so read the
+	// rest of the section here: an error the server sends after the pack
+	// must fail the fetch, as must pack data after it, trailing progress
+	// must reach the caller, and a stream session must be left after the
+	// flush-pkt for its next command. The packfile section is always muxed,
+	// and the demuxer stops at its closing flush-pkt.
+	return DrainPackSection(demuxer)
 }
 
 // closeReader drains and closes r when it owns a closable resource (such as an
@@ -282,8 +302,31 @@ func closeReader(r io.Reader) {
 	}
 }
 
-// updateShallow merges a shallow-info update into st's shallow boundary.
-func updateShallow(st storage.Storer, info *packp.ShallowUpdate) error {
+// CheckShallowUpdate returns an error when info holds an object ID that is
+// not of st's object format. Call it before the pack is read, so that a
+// rejected fetch leaves storage as it was.
+func CheckShallowUpdate(st storage.Storer, info *packp.ShallowUpdate) error {
+	cfg, err := st.Config()
+	if err != nil {
+		return err
+	}
+	format := formatcfg.DefaultObjectFormat
+	if cfg != nil && cfg.Extensions.ObjectFormat != formatcfg.UnsetObjectFormat {
+		format = cfg.Extensions.ObjectFormat
+	}
+	for _, hashes := range [][]plumbing.Hash{info.Shallows, info.Unshallows} {
+		for _, h := range hashes {
+			if h.HexSize() != format.HexSize() {
+				return fmt.Errorf("shallow update: %s is not a %s object ID", h, format)
+			}
+		}
+	}
+	return nil
+}
+
+// UpdateShallow merges a shallow update into st's shallow boundary. The
+// update must have passed [CheckShallowUpdate].
+func UpdateShallow(st storage.Storer, info *packp.ShallowUpdate) error {
 	shallows, err := st.Shallow()
 	if err != nil {
 		return err

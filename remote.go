@@ -1071,7 +1071,7 @@ func (r *Remote) checkForceWithLease(localRef *plumbing.Reference, cmd *packp.Co
 }
 
 func checkTagUpdate(cmd *packp.Command) error {
-	if cmd.Name.IsTag() && cmd.Old != plumbing.ZeroHash {
+	if cmd.Name.IsTag() && !cmd.Old.IsZero() {
 		return fmt.Errorf("tag already exists: %s", cmd.Name.String())
 	}
 
@@ -1504,24 +1504,22 @@ func (r *Remote) updateLocalReferenceStorage(
 		}
 	}
 
-	if tagMode == plumbing.NoTags {
-		return updated, nil
-	}
+	if tagMode != plumbing.NoTags {
+		tags := fetchedRefs
+		if isWildcard {
+			tags = remoteRefs
+		}
+		tagUpdated, tagForceNeeded, err := r.buildFetchedTags(tags, tagMode == plumbing.AllTags, force)
+		if err != nil {
+			return updated, err
+		}
 
-	tags := fetchedRefs
-	if isWildcard {
-		tags = remoteRefs
-	}
-	tagUpdated, tagForceNeeded, err := r.buildFetchedTags(tags, tagMode == plumbing.AllTags, force)
-	if err != nil {
-		return updated, err
-	}
-
-	if tagUpdated {
-		updated = true
-	}
-	if tagForceNeeded {
-		forceNeeded = true
+		if tagUpdated {
+			updated = true
+		}
+		if tagForceNeeded {
+			forceNeeded = true
+		}
 	}
 
 	if forceNeeded {

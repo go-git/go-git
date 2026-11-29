@@ -175,26 +175,27 @@ func (r *FetchArgs) Encode(w io.Writer) error {
 
 // Decode reads v2 fetch command arguments from a reader until a flush-pkt
 // is encountered. The caller is responsible for reading the delim-pkt
-// and command header before calling Decode.
+// and command header before calling Decode. Decode returns an error for
+// an argument it does not know, and for a delim-pkt, an empty line or the end of
+// the stream before the flush-pkt.
 func (r *FetchArgs) Decode(rd io.Reader) error {
 	for {
 		l, pkt, err := pktline.ReadLine(rd)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil
+				return errors.New("expected flush after fetch arguments")
 			}
 			return err
 		}
 
-		if l == pktline.Flush || l == pktline.Delim {
+		if l == pktline.Flush {
 			return nil
+		}
+		if l == pktline.Delim {
+			return errors.New("expected flush after fetch arguments")
 		}
 
 		line := strings.TrimSpace(string(pkt))
-		if len(line) == 0 {
-			return nil
-		}
-
 		switch {
 		case strings.HasPrefix(line, "want "):
 			h, ok := parseFullHash(line[5:])
@@ -274,6 +275,11 @@ func (r *FetchArgs) Decode(rd io.Reader) error {
 
 		case line == "wait-for-done":
 			r.WaitForDone = true
+
+		default:
+			// Upstream dies on anything else rather than answer a request
+			// it did not understand (upload-pack.c, process_args).
+			return fmt.Errorf("unexpected line: %q", line)
 		}
 	}
 }
@@ -763,12 +769,12 @@ func (r *FetchOutput) encodeAcknowledgments(w io.Writer) error {
 
 func (r *FetchOutput) encodeShallowInfo(w io.Writer) error {
 	for _, h := range r.ShallowInfo.Shallows {
-		if _, err := pktline.Writef(w, "shallow %s\n", h); err != nil {
+		if _, err := pktline.Writef(w, "shallow %s", h); err != nil {
 			return err
 		}
 	}
 	for _, h := range r.ShallowInfo.Unshallows {
-		if _, err := pktline.Writef(w, "unshallow %s\n", h); err != nil {
+		if _, err := pktline.Writef(w, "unshallow %s", h); err != nil {
 			return err
 		}
 	}

@@ -136,6 +136,47 @@ func (s *UploadPackServeSuite) TestUploadPackSkipDeltaCompression() {
 	s.Equal(0, countDeltas(skipPack))
 }
 
+func (s *UploadPackServeSuite) TestUploadPackV1DeepenBoundsPack() {
+	dot, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(s.T().TempDir))
+	s.Require().NoError(err)
+	st := filesystem.NewStorage(dot, cache.NewObjectLRUDefault())
+	defer func() { _ = st.Close() }()
+
+	head, err := storer.ResolveReference(st, plumbing.HEAD)
+	s.Require().NoError(err)
+	tip, err := object.GetCommit(st, head.Hash())
+	s.Require().NoError(err)
+	s.Require().NotEmpty(tip.ParentHashes)
+
+	upreq := &packp.UploadRequest{}
+	upreq.Capabilities.Add(capability.Shallow)
+	upreq.Wants = append(upreq.Wants, head.Hash())
+	upreq.Depth.Deepen = 1
+
+	var reqW bytes.Buffer
+	s.Require().NoError(upreq.Encode(&reqW))
+	s.Require().NoError((&packp.UploadHaves{Done: true}).Encode(&reqW))
+	out := testServe(s.T(), st, UploadPack, io.NopCloser(&reqW), &UploadPackRequest{
+		GitProtocol:  "version=1",
+		StatelessRPC: true,
+	})
+
+	const nakPktline = "0008NAK\n"
+	shallowSection, pack, ok := bytes.Cut(out.Bytes(), []byte(nakPktline))
+	s.Require().True(ok, "response must contain a NAK before the pack")
+
+	var shupd packp.ShallowUpdate
+	s.Require().NoError(shupd.Decode(bytes.NewReader(shallowSection)))
+	s.Equal([]plumbing.Hash{head.Hash()}, shupd.Shallows)
+
+	packed := memory.NewStorage()
+	s.Require().NoError(packfile.UpdateObjectStorage(packed, bytes.NewReader(pack)))
+	_, err = packed.EncodedObject(plumbing.CommitObject, head.Hash())
+	s.NoError(err, "boundary commit must be in the pack")
+	_, err = packed.EncodedObject(plumbing.CommitObject, tip.ParentHashes[0])
+	s.ErrorIs(err, plumbing.ErrObjectNotFound, "depth-1 pack must not contain the tip's parent")
+}
+
 func (s *UploadPackServeSuite) TestUploadPackStatefulMultiRoundSendsFinalACK() {
 	dot, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(s.T().TempDir))
 	s.Require().NoError(err)
@@ -197,14 +238,45 @@ func (s *UploadPackServeSuite) TestUploadPackStatefulMultiRoundSendsFinalACK() {
 	s.Require().NotEqual(-1, finalAt)
 }
 
-// A have that is reachable from any of the wants must be recognised as common,
-// not only one reachable from the first want.
-//
-// The request asks for multi_ack_detailed rather than multi_ack because only
-// the former distinguishes the two outcomes: it answers "common" when the have
-// is in the reachable set and "ready" when it is not. multi_ack answers
-// "continue" either way, so it cannot tell a populated reachable set from an
-// empty one.
+func (s *UploadPackServeSuite) TestUploadPackStatefulEOFAfterHavesFails() {
+	dot, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(s.T().TempDir))
+	s.Require().NoError(err)
+	st := filesystem.NewStorage(dot, cache.NewObjectLRUDefault())
+	s.T().Cleanup(func() { _ = st.Close() })
+
+	head, err := storer.ResolveReference(st, plumbing.HEAD)
+	s.Require().NoError(err)
+	headCommit, err := object.GetCommit(st, head.Hash())
+	s.Require().NoError(err)
+	s.Require().NotEmpty(headCommit.ParentHashes)
+
+	var upreq packp.UploadRequest
+	upreq.Capabilities.Add(capability.NoProgress)
+	upreq.Wants = []plumbing.Hash{head.Hash()}
+
+	var reqW bytes.Buffer
+	s.Require().NoError(upreq.Encode(&reqW))
+	s.Require().NoError((&packp.UploadHaves{Haves: headCommit.ParentHashes[:1]}).Encode(&reqW))
+
+	var out bytes.Buffer
+	errc := make(chan error, 1)
+	go func() {
+		errc <- UploadPack(context.Background(), st, io.NopCloser(&reqW), ioutil.WriteNopCloser(&out), &UploadPackRequest{
+			GitProtocol: "version=1",
+		})
+	}()
+
+	select {
+	case err := <-errc:
+		s.Require().ErrorIs(err, io.ErrUnexpectedEOF)
+	case <-time.After(5 * time.Second):
+		s.FailNow("upload-pack kept looping after the client closed the connection")
+	}
+}
+
+// A have the server has is common, and once every want reaches a common have
+// or a parent of one, the server is ready (upstream ok_to_give_up). Here tipA
+// reaches base, mid's parent, and tipB reaches mid itself.
 func (s *UploadPackServeSuite) TestUploadPackCommonAcrossMultipleWants() {
 	st := memory.NewStorage()
 	sig := object.Signature{Name: "t", Email: "t@example.com", When: time.Unix(0, 0).UTC()}
@@ -263,10 +335,46 @@ func (s *UploadPackServeSuite) TestUploadPackCommonAcrossMultipleWants() {
 		io.NopCloser(&req), ioutil.WriteNopCloser(&out),
 		&UploadPackRequest{GitProtocol: "version=1"}))
 
-	s.Contains(out.String(), fmt.Sprintf("ACK %s common\n", mid),
-		"a have reachable from the second want must be acknowledged as common")
-	s.NotContains(out.String(), fmt.Sprintf("ACK %s ready\n", mid),
-		"the have must not be reported as merely ready: it is reachable through the second want")
+	s.Contains(out.String(), fmt.Sprintf("ACK %s common\n", mid))
+	s.Contains(out.String(), fmt.Sprintf("ACK %s ready\n", mid))
+}
+
+// The filter capability is not advertised, so a filter line was never
+// negotiated and the request is refused rather than answered with a pack the
+// client takes for a filtered one. The capability alone, without a filter line,
+// is ignored. Both match upload-pack with uploadpack.allowFilter unset.
+func (s *UploadPackServeSuite) TestUploadPackRejectsUnadvertisedFilter() {
+	dot, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(s.T().TempDir))
+	s.Require().NoError(err)
+	st := filesystem.NewStorage(dot, cache.NewObjectLRUDefault())
+	s.T().Cleanup(func() { _ = st.Close() })
+
+	head, err := storer.ResolveReference(st, plumbing.HEAD)
+	s.Require().NoError(err)
+
+	serve := func(filter packp.Filter) (string, error) {
+		upreq := packp.UploadRequest{Wants: []plumbing.Hash{head.Hash()}, Filter: filter}
+		upreq.Capabilities.Add(capability.Filter)
+		upreq.Capabilities.Add(capability.NoProgress)
+
+		var req bytes.Buffer
+		s.Require().NoError(upreq.Encode(&req))
+		s.Require().NoError((&packp.UploadHaves{Done: true}).Encode(&req))
+
+		var out bytes.Buffer
+		err := UploadPack(context.Background(), st,
+			io.NopCloser(&req), ioutil.WriteNopCloser(&out),
+			&UploadPackRequest{StatelessRPC: true})
+		return out.String(), err
+	}
+
+	out, err := serve(packp.FilterBlobNone())
+	s.ErrorIs(err, ErrFilterNotSupported)
+	s.NotContains(out, "PACK", "a filtered request must not be answered with a pack")
+
+	out, err = serve("")
+	s.Require().NoError(err)
+	s.Contains(out, "PACK", "the filter capability alone must not be refused")
 }
 
 type ReceivePackServeSuite struct {

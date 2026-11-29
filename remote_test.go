@@ -21,11 +21,13 @@ import (
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/go-git/go-billy/v6/util"
 	fixtures "github.com/go-git/go-git-fixtures/v6"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
@@ -323,6 +325,31 @@ func (s *RemoteSuite) TestFetchTagRefSpecDoesNotClobberExistingTag() {
 	})
 
 	err := r.Fetch(&FetchOptions{
+		RefSpecs: []config.RefSpec{
+			config.RefSpec("refs/tags/*:refs/tags/*"),
+		},
+	})
+	s.ErrorIs(err, ErrForceNeeded)
+
+	got, err := sto.Reference("refs/tags/v1.0.0")
+	s.Require().NoError(err)
+	s.Equal(pinned.Hash(), got.Hash())
+}
+
+func (s *RemoteSuite) TestFetchTagRefSpecWithNoTagsDoesNotClobberExistingTag() {
+	sto := memory.NewStorage()
+
+	pinned := plumbing.NewReferenceFromStrings("refs/tags/v1.0.0", "918c48b83bd081e863dbe1b80f8998f058cd8294")
+	s.Require().NoError(sto.SetReference(pinned))
+
+	r := NewRemote(sto, &config.RemoteConfig{
+		URLs: []string{s.GetBasicLocalRepositoryURL()},
+	})
+
+	// NoTags only turns off tag following; the explicit tag refspec is
+	// still refused, as git fetch --no-tags refuses it.
+	err := r.Fetch(&FetchOptions{
+		Tags: NoTags,
 		RefSpecs: []config.RefSpec{
 			config.RefSpec("refs/tags/*:refs/tags/*"),
 		},
@@ -875,6 +902,19 @@ func (s *RemoteSuite) TestPushTags() {
 		"refs/tags/blob-tag":        "fe6cb94756faa81e5ed9240f9191b833db5f40ae",
 		"refs/tags/tree-tag":        "152175bf7e5580299fa1f0ba41ef6474cc043b70",
 	})
+}
+
+func TestCheckTagUpdateZeroOldID(t *testing.T) {
+	t.Parallel()
+
+	for _, f := range []formatcfg.ObjectFormat{formatcfg.SHA1, formatcfg.SHA256} {
+		cmd := &packp.Command{
+			Name: plumbing.NewTagReferenceName("v1.0.0"),
+			Old:  plumbing.ZeroID(f),
+			New:  plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"),
+		}
+		require.NoError(t, checkTagUpdate(cmd), f.String())
+	}
 }
 
 func (s *RemoteSuite) TestPushTagsByOID() {
@@ -2365,6 +2405,45 @@ func TestFetchFastForwardForCustomRef(t *testing.T) {
 	}
 }
 
+// TestFetchNonFastForwardRejectedForEveryTagMode checks that a rejected
+// non-fast-forward update fails the fetch whatever the tag mode, as git
+// fetch --no-tags does.
+func (s *RemoteSuite) TestFetchNonFastForwardRejectedForEveryTagMode() {
+	for _, mode := range []struct {
+		name string
+		tags plumbing.TagMode
+	}{{"default", plumbing.InvalidTagMode}, {"all", plumbing.AllTags}, {"none", plumbing.NoTags}} {
+		s.Run(mode.name, func() {
+			url := s.T().TempDir()
+			upstream, err := PlainInit(url, true)
+			s.Require().NoError(err)
+			defer func() { _ = upstream.Close() }()
+
+			tree := writeEmptyTree(s.T(), upstream)
+			base := writeCommitToRef(s.T(), upstream, "refs/heads/master", tree, time.Unix(1, 0))
+			old := writeCommitToRef(s.T(), upstream, "refs/heads/master", tree, time.Unix(2, 0))
+			s.Require().NoError(upstream.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.Master)))
+
+			sto := memory.NewStorage()
+			r := NewRemote(sto, &config.RemoteConfig{Name: DefaultRemoteName, URLs: []string{url}})
+			refspec := config.RefSpec("refs/heads/master:refs/remotes/origin/master")
+			s.Require().NoError(r.Fetch(&FetchOptions{Tags: mode.tags, RefSpecs: []config.RefSpec{refspec}}))
+
+			// Force-push upstream: replace old with a sibling of it.
+			s.Require().NoError(upstream.Storer.SetReference(plumbing.NewHashReference(plumbing.Master, base)))
+			rewritten := writeCommitToRef(s.T(), upstream, "refs/heads/master", tree, time.Unix(3, 0))
+			s.Require().NotEqual(old, rewritten)
+
+			err = r.Fetch(&FetchOptions{Tags: mode.tags, RefSpecs: []config.RefSpec{refspec}})
+			s.ErrorIs(err, ErrForceNeeded)
+
+			ref, err := sto.Reference("refs/remotes/origin/master")
+			s.Require().NoError(err)
+			s.Equal(old, ref.Hash())
+		})
+	}
+}
+
 func writeEmptyTree(t *testing.T, repo *Repository) plumbing.Hash {
 	t.Helper()
 
@@ -2736,6 +2815,48 @@ func (s *RemoteSuite) TestPushPreservesValidWildcardSources() {
 			ref, err := dst.Storer.Reference(tc.destination)
 			s.Require().NoError(err)
 			s.Require().Equal(head.Hash(), ref.Hash())
+		})
+	}
+}
+
+func TestFetchShallowSHA256(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range []protocol.Version{protocol.V1, protocol.V2} {
+		t.Run(v.String(), func(t *testing.T) {
+			t.Parallel()
+
+			remoteURL := t.TempDir()
+			remote, err := PlainInit(remoteURL, false, WithObjectFormat(formatcfg.SHA256))
+			require.NoError(t, err)
+			_ = CommitNewFile(t, remote, "File1")
+			head := CommitNewFile(t, remote, "File2")
+
+			repo, err := PlainInit(t.TempDir(), false, WithObjectFormat(formatcfg.SHA256))
+			require.NoError(t, err)
+			cfg, err := repo.Config()
+			require.NoError(t, err)
+			cfg.Protocol.Version = v
+			require.NoError(t, repo.SetConfig(cfg))
+			_, err = repo.CreateRemote(&config.RemoteConfig{Name: DefaultRemoteName, URLs: []string{remoteURL}})
+			require.NoError(t, err)
+
+			// A decode error in the v1 negotiation deadlocks the in-process
+			// transport, and cancelling the context does not end it, so
+			// bound the wait here rather than hang until the test binary
+			// times out.
+			done := make(chan error, 1)
+			go func() { done <- repo.Fetch(&FetchOptions{Depth: 1}) }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(time.Minute):
+				t.Fatal("shallow fetch did not complete")
+			}
+
+			shallows, err := repo.Storer.Shallow()
+			require.NoError(t, err)
+			require.Equal(t, []plumbing.Hash{head}, shallows)
 		})
 	}
 }

@@ -748,6 +748,42 @@ func TestPlainCloneContext_EmptyRemoteDoesNotCleanup(t *testing.T) {
 	assert.Equal(t, "origin", reopenedRemotes[0].Config().Name)
 }
 
+// A single-branch clone of a missing branch narrows ls-refs to HEAD, which
+// the remote still advertises with an object id. That is a missing branch,
+// not an empty remote, so AllowEmptyRepo must not turn it into a success.
+func TestPlainCloneContext_SingleBranchMissingRefIsNotEmpty(t *testing.T) {
+	t.Parallel()
+
+	src := t.TempDir()
+	repo, err := PlainInit(src, false)
+	require.NoError(t, err)
+	defer func() { _ = repo.Close() }()
+	wt, err := repo.Worktree()
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(src, "a.txt"), []byte("hi"), 0o600))
+	_, err = wt.Add("a.txt")
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@example.com", When: time.Now()}
+	_, err = wt.Commit("init", &CommitOptions{Author: sig, Committer: sig})
+	require.NoError(t, err)
+
+	for _, allowEmpty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("AllowEmptyRepo=%t", allowEmpty), func(t *testing.T) {
+			t.Parallel()
+			cloned, err := PlainCloneContext(context.Background(), t.TempDir(), &CloneOptions{
+				URL:            "file://" + src,
+				ReferenceName:  plumbing.NewBranchReferenceName("no-such-branch"),
+				SingleBranch:   true,
+				AllowEmptyRepo: allowEmpty,
+			})
+			if cloned != nil {
+				t.Cleanup(func() { _ = cloned.Close() })
+			}
+			require.ErrorIs(t, err, ErrRemoteRefNotFound)
+		})
+	}
+}
+
 // TestPlainCloneContext_DetachedHeadSource is a regression test for a bug
 // where PlainCloneContext returns plumbing.ErrReferenceNotFound when the
 // source repository has a detached HEAD.
@@ -4040,6 +4076,39 @@ func (s *RepositorySuite) TestResolveRevisionAnnotated() {
 	}
 }
 
+type noIterStorer struct {
+	storage.Storer
+}
+
+func (noIterStorer) IterEncodedObjects(plumbing.ObjectType) (storer.EncodedObjectIter, error) {
+	return nil, errors.New("object iteration disabled")
+}
+
+func TestResolveRevisionSHA256(t *testing.T) {
+	t.Parallel()
+
+	f := fixtures.ByTag(".git").ByObjectFormat("sha256").One()
+	dotgit, err := f.DotGit()
+	require.NoError(t, err)
+	r, err := Open(filesystem.NewStorage(dotgit, cache.NewObjectLRUDefault()), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+
+	head, err := r.Head()
+	require.NoError(t, err)
+	full := head.Hash().String()
+	require.Len(t, full, formatcfg.SHA256HexSize)
+
+	h, err := r.ResolveRevision(plumbing.Revision(full[:formatcfg.SHA1HexSize]))
+	require.NoError(t, err, "40-hex prefix of a SHA-256 id")
+	assert.Equal(t, head.Hash(), *h)
+
+	r.Storer = noIterStorer{r.Storer}
+	h, err = r.ResolveRevision(plumbing.Revision(full))
+	require.NoError(t, err, "full SHA-256 id without object iteration")
+	assert.Equal(t, head.Hash(), *h)
+}
+
 func (s *RepositorySuite) TestResolveRevisionWithErrors() {
 	url := s.GetLocalRepositoryURL(
 		fixtures.ByURL("https://github.com/git-fixtures/basic.git").One(),
@@ -4156,6 +4225,44 @@ func (s *RepositorySuite) TestRepackObjectsKeepsPackWithoutIndex() {
 	s.Require().NoError(r.RepackObjects(&RepackConfig{}))
 	_, err = fs.Lstat(orphanPath)
 	s.Require().NoError(err)
+}
+
+// The loose-objects task packs every loose object into loose-<hash>.pack,
+// including blobs only the index reaches. RepackObjects packs only what the
+// refs reach, whereas `git repack` also passes --indexed-objects and --reflog
+// (builtin/repack.c), so the loose- pack is the only copy of a staged blob.
+func TestRepackObjectsKeepsStagedBlobInLooseObjectsPack(t *testing.T) {
+	t.Parallel()
+	requireGitBinary(t)
+	if !gitAtLeast(t, 2, 30, 0) {
+		t.Skip("git maintenance gained the loose-objects task in 2.30")
+	}
+
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "committed"), []byte("committed\n"), 0o644))
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "first")
+	git(t, dir, "gc", "-q")
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "staged"), []byte("staged\n"), 0o644))
+	git(t, dir, "add", "staged")
+	git(t, dir, "maintenance", "run", "--task=loose-objects")
+	git(t, dir, "maintenance", "run", "--task=loose-objects")
+
+	staged := strings.TrimSpace(git(t, dir, "rev-parse", ":staged"))
+	_, err := os.Stat(filepath.Join(dir, ".git", "objects", staged[:2], staged[2:]))
+	require.ErrorIs(t, err, os.ErrNotExist, "the staged blob must live only in the loose-objects pack")
+
+	repo, err := PlainOpen(dir)
+	require.NoError(t, err)
+	defer func() { _ = repo.Close() }()
+
+	require.NoError(t, repo.RepackObjects(&RepackConfig{}))
+
+	_, err = repo.BlobObject(plumbing.NewHash(staged))
+	require.NoError(t, err)
+	git(t, dir, "cat-file", "-e", staged)
 }
 
 func ExecuteOnPath(t *testing.T, path string, cmds ...string) error {
@@ -4372,7 +4479,7 @@ func TestCreateTagSignerSelection(t *testing.T) { //nolint:paralleltest // modif
 		{
 			name:       "error if tag.signGpg=true and no plugin registered",
 			tagSignGpg: config.OptBoolTrue,
-			wantErr:    "cannot auto-sign tag: disable tag.gpgSign or register an ObjectSigner plugin",
+			wantErr:    "no object signer available: tag.gpgSign is enabled, disable it, pass a Signer or register an ObjectSigner plugin",
 		},
 		{
 			name:           "CreateTagOptions.Signer takes precedence over plugin",

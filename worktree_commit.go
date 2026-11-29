@@ -181,7 +181,7 @@ func (w *Worktree) CherryPick(commitOpts *CommitOptions, ortStrategyOption OrtMe
 				// worktree write needs the full path so it lands at the
 				// right location and is validated by the wrapper.
 				to.Name = change.To.Name
-				if err := w.checkoutFile(cfg, fs, to); err != nil {
+				if _, err := w.checkoutFile(cfg, fs, to); err != nil {
 					return err
 				}
 				if _, err := w.Add(to.Name); err != nil {
@@ -262,7 +262,7 @@ func (w *Worktree) buildCommitObject(msg string, opts *CommitOptions, tree plumb
 			// Use Has before Get so the key is not frozen when no plugin is
 			// registered, allowing callers to register one later.
 			if !plugin.Has(plugin.ObjectSigner()) {
-				return plumbing.ZeroHash, fmt.Errorf("cannot auto-sign commit: disable commit.gpgSign or register an ObjectSigner plugin")
+				return plumbing.ZeroHash, fmt.Errorf("%w: commit.gpgSign is enabled, disable it, pass a Signer or register an ObjectSigner plugin", ErrNoObjectSigner)
 			}
 
 			signer, err = plugin.Get(plugin.ObjectSigner())

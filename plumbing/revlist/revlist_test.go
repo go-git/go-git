@@ -126,6 +126,81 @@ func (s *RevListSuite) TestRevListObjects_DelegatesToObjectWalker() {
 	s.Equal(expected, got)
 }
 
+// shallowDelegatedObjectStorer walks objects with shallows itself.
+type shallowDelegatedObjectStorer struct {
+	delegatedObjectStorer
+	shallows []plumbing.Hash
+}
+
+func (s *shallowDelegatedObjectStorer) RevListObjectsWithShallows(wants, haves, shallows []plumbing.Hash) ([]plumbing.Hash, error) {
+	s.shallows = append([]plumbing.Hash(nil), shallows...)
+	return s.RevListObjects(wants, haves)
+}
+
+func (s *RevListSuite) TestObjectsWithShallows_DelegatesToShallowObjectWalker() {
+	want := plumbing.NewHash(initialCommit)
+	shallow := plumbing.NewHash(secondCommit)
+	expected := []plumbing.Hash{plumbing.NewHash(someCommit)}
+
+	sto := &shallowDelegatedObjectStorer{delegatedObjectStorer: delegatedObjectStorer{
+		EncodedObjectStorer: memory.NewStorage(),
+		result:              expected,
+	}}
+
+	got, err := ObjectsWithShallows(sto, []plumbing.Hash{want}, nil, []plumbing.Hash{shallow})
+	s.Require().NoError(err)
+	s.Equal([]plumbing.Hash{shallow}, sto.shallows)
+	s.Equal(expected, got)
+}
+
+// A storer that walks objects but cannot bound the walk at shallows is not
+// asked to: its walk would include the history below them.
+func (s *RevListSuite) TestObjectsWithShallows_BoundsTheBuiltInWalk() {
+	sto := &delegatedObjectStorer{EncodedObjectStorer: s.Storer}
+	head := plumbing.NewHash(someCommit)
+	c, err := object.GetCommit(s.Storer, head)
+	s.Require().NoError(err)
+	s.Require().NotEmpty(c.ParentHashes)
+
+	got, err := ObjectsWithShallows(sto, []plumbing.Hash{head}, nil, []plumbing.Hash{head})
+	s.Require().NoError(err)
+	s.False(sto.called, "RevListObjects cannot see the shallows")
+	s.Contains(got, head)
+	s.NotContains(got, c.ParentHashes[0])
+}
+
+func (s *RevListSuite) TestObjectsWithShallows_UnionsWithTheStorersOwnShallows() {
+	sto := memory.NewStorage()
+	t := s.T()
+
+	chain := make([]plumbing.Hash, 0, 4)
+	trees := make([]plumbing.Hash, 0, 4)
+	var parents []plumbing.Hash
+	for i := range 4 {
+		blob := testMakeBlob(t, sto, fmt.Sprintf("revision %d\n", i))
+		tree := testMakeTree(t, sto, []object.TreeEntry{
+			{Name: "file", Mode: filemode.Regular, Hash: blob},
+		})
+		commit := testMakeCommit(t, sto, tree, parents...)
+		chain = append(chain, commit)
+		trees = append(trees, tree)
+		parents = []plumbing.Hash{commit}
+	}
+	tip, middle, own := chain[3], chain[2], chain[1]
+	s.Require().NoError(sto.SetShallow([]plumbing.Hash{own}))
+
+	got, err := ObjectsWithShallows(sto, []plumbing.Hash{tip}, nil, []plumbing.Hash{tip})
+	s.Require().NoError(err)
+	s.Contains(got, tip)
+	s.NotContains(got, middle, "the extra shallow bounds the walk at the tip")
+
+	got, err = ObjectsWithShallows(sto, []plumbing.Hash{tip, middle}, nil, []plumbing.Hash{tip})
+	s.Require().NoError(err)
+	s.Contains(got, own)
+	s.Contains(got, trees[1])
+	s.NotContains(got, chain[0], "the storer's own shallow commit still bounds the walk")
+}
+
 // ---
 // | |\
 // | | * b8e471f Creating changelog
@@ -334,7 +409,7 @@ func (s *RevListSuite) TestRevListObjectsTreeWant() {
 
 var commitCounter int
 
-func testMakeTree(t *testing.T, s storer.EncodedObjectStorer, entries []object.TreeEntry) plumbing.Hash {
+func testMakeTree(t testing.TB, s storer.EncodedObjectStorer, entries []object.TreeEntry) plumbing.Hash {
 	t.Helper()
 	tree := &object.Tree{Entries: entries}
 	obj := s.NewEncodedObject()
@@ -352,7 +427,7 @@ func testMakeCommit(t *testing.T, s storer.EncodedObjectStorer, treeHash plumbin
 	return testMakeCommitAt(t, s, treeHash, when, parents...)
 }
 
-func testMakeCommitAt(t *testing.T, s storer.EncodedObjectStorer, treeHash plumbing.Hash, when time.Time, parents ...plumbing.Hash) plumbing.Hash {
+func testMakeCommitAt(t testing.TB, s storer.EncodedObjectStorer, treeHash plumbing.Hash, when time.Time, parents ...plumbing.Hash) plumbing.Hash {
 	t.Helper()
 	c := &object.Commit{
 		Author:       object.Signature{Name: "Test", Email: "t@t.com", When: when},
@@ -1199,7 +1274,55 @@ func BenchmarkObjects(b *testing.B) {
 	}
 }
 
-func testMakeBlob(t *testing.T, s storer.EncodedObjectStorer, content string) plumbing.Hash {
+// BenchmarkObjectsWideHistory walks a history in which width branches
+// are merged into the line that the want and the have both build on,
+// while the have also merges a commit older than all of them. The
+// branches are painted from both sides before the walk reaches that
+// commit, so about width stale commits are queued at every step.
+func BenchmarkObjectsWideHistory(b *testing.B) {
+	const depth = 10
+	for _, width := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("width=%d", width), func(b *testing.B) {
+			s := memory.NewStorage()
+			var sec int64
+			next := func() time.Time {
+				sec++
+				return time.Unix(sec, 0)
+			}
+
+			tree := testMakeTree(b, s, nil)
+			root := testMakeCommitAt(b, s, tree, next())
+			old := testMakeCommitAt(b, s, tree, next(), root)
+
+			tips := make([]plumbing.Hash, width)
+			for i := range tips {
+				tips[i] = root
+			}
+			for range depth {
+				for i := range tips {
+					tips[i] = testMakeCommitAt(b, s, tree, next(), tips[i])
+				}
+			}
+			merged := tips[0]
+			for _, tip := range tips[1:] {
+				merged = testMakeCommitAt(b, s, tree, next(), merged, tip)
+			}
+
+			have := testMakeCommitAt(b, s, tree, next(), merged, old)
+			want := testMakeCommitAt(b, s, testMakeTree(b, s, []object.TreeEntry{
+				{Name: "new", Mode: filemode.Regular, Hash: testMakeBlob(b, s, "new\n")},
+			}), next(), merged)
+
+			for b.Loop() {
+				if _, err := Objects(s, []plumbing.Hash{want}, []plumbing.Hash{have}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func testMakeBlob(t testing.TB, s storer.EncodedObjectStorer, content string) plumbing.Hash {
 	t.Helper()
 	obj := s.NewEncodedObject()
 	obj.SetType(plumbing.BlobObject)
@@ -1339,4 +1462,103 @@ func (s *RevListSuite) TestRevListObjects_ControlCharacterInHaves() {
 	got, err := Objects(sto, []plumbing.Hash{head}, []plumbing.Hash{old})
 	s.Require().NoError(err)
 	s.ElementsMatch([]plumbing.Hash{head, current, liveBlob}, got)
+}
+
+// A commit painted by the wants alone turns stale once the haves reach it,
+// whether it is still queued at that point or was already popped (possible
+// under clock skew). Either way the walk must keep going until it reaches
+// the older want-only commit Y.
+//
+//	W (want, T=10) ──→ X, Y (T=1)
+//	H (have, T=8)  ──→ X
+func (s *RevListSuite) TestRevListObjects_WantCommitPaintedByHavesLater() {
+	at := func(sec int) time.Time { return time.Date(2024, 1, 1, 0, 0, sec, 0, time.UTC) }
+
+	for _, tc := range []struct {
+		name  string
+		xTime time.Time
+	}{
+		{name: "while queued", xTime: at(5)},
+		{name: "after popped", xTime: at(20)},
+	} {
+		s.Run(tc.name, func() {
+			dotgit, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(s.T().TempDir))
+			s.Require().NoError(err)
+			sto := filesystem.NewStorage(dotgit, cache.NewObjectLRUDefault())
+			defer func() { _ = sto.Close() }()
+			t := s.T()
+
+			shared := testMakeBlob(t, sto, "shared\n")
+			older := testMakeBlob(t, sto, "older\n")
+			haveOnly := testMakeBlob(t, sto, "have\n")
+			wantOnly := testMakeBlob(t, sto, "want\n")
+
+			xTree := testMakeTree(t, sto, []object.TreeEntry{
+				{Name: "shared", Mode: filemode.Regular, Hash: shared},
+			})
+			x := testMakeCommitAt(t, sto, xTree, tc.xTime)
+
+			yTree := testMakeTree(t, sto, []object.TreeEntry{
+				{Name: "older", Mode: filemode.Regular, Hash: older},
+			})
+			y := testMakeCommitAt(t, sto, yTree, at(1))
+
+			haveTree := testMakeTree(t, sto, []object.TreeEntry{
+				{Name: "have", Mode: filemode.Regular, Hash: haveOnly},
+				{Name: "shared", Mode: filemode.Regular, Hash: shared},
+			})
+			have := testMakeCommitAt(t, sto, haveTree, at(8), x)
+
+			wantTree := testMakeTree(t, sto, []object.TreeEntry{
+				{Name: "older", Mode: filemode.Regular, Hash: older},
+				{Name: "shared", Mode: filemode.Regular, Hash: shared},
+				{Name: "want", Mode: filemode.Regular, Hash: wantOnly},
+			})
+			want := testMakeCommitAt(t, sto, wantTree, at(10), x, y)
+
+			got, err := Objects(sto, []plumbing.Hash{want}, []plumbing.Hash{have})
+			s.Require().NoError(err)
+
+			gotSet := make(map[plumbing.Hash]bool, len(got))
+			for _, h := range got {
+				gotSet[h] = true
+			}
+
+			s.True(gotSet[y], "older want-only commit must be included")
+			s.False(gotSet[x], "commit reachable from haves must not be included")
+			s.Equal(gitRevListObjects(t, dotgit.Root(), want, have), gotSet,
+				"Objects output must match git rev-list --objects")
+		})
+	}
+}
+
+func (s *RevListSuite) TestObjectsWithShallows_ShallowCommitReachableFromHavesIsExcluded() {
+	sto := memory.NewStorage()
+	t := s.T()
+
+	blob := testMakeBlob(t, sto, "base\n")
+	baseTree := testMakeTree(t, sto, []object.TreeEntry{{Name: "file", Mode: filemode.Regular, Hash: blob}})
+	base := testMakeCommit(t, sto, baseTree)
+	next := testMakeCommit(t, sto, baseTree, base)
+
+	got, err := ObjectsWithShallows(sto, []plumbing.Hash{next}, []plumbing.Hash{base}, []plumbing.Hash{base})
+	s.Require().NoError(err)
+	s.Equal([]plumbing.Hash{next}, got)
+}
+
+func (s *RevListSuite) TestObjectsWithShallows_ShallowBoundsTheWalkFromHaves() {
+	sto := memory.NewStorage()
+	t := s.T()
+
+	blob := testMakeBlob(t, sto, "base\n")
+	tree := testMakeTree(t, sto, []object.TreeEntry{{Name: "file", Mode: filemode.Regular, Hash: blob}})
+	base := testMakeCommit(t, sto, tree)
+	shallow := testMakeCommit(t, sto, tree, base)
+	have := testMakeCommit(t, sto, tree, shallow)
+	want := testMakeCommit(t, sto, tree, base)
+
+	got, err := ObjectsWithShallows(sto, []plumbing.Hash{want}, []plumbing.Hash{have}, []plumbing.Hash{shallow})
+	s.Require().NoError(err)
+	s.Contains(got, want)
+	s.Contains(got, base, "the client lacks the history below its shallow commit")
 }

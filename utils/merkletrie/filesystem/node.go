@@ -22,14 +22,15 @@ import (
 	"github.com/go-git/go-git/v6/utils/sync"
 )
 
-var ignore = map[string]bool{
-	".git": true,
-}
-
 // Options contains configuration for the filesystem node.
 type Options struct {
 	// AutoCRLF converts CRLF line endings in text files into LF line endings.
 	AutoCRLF bool
+
+	// ObjectFormat is the object format the hashes of the files are
+	// computed in, which must be the index's for them to compare equal.
+	// SHA-1 is used when it is unset.
+	ObjectFormat format.ObjectFormat
 
 	// Index is used to enable the metadata-first comparison optimization while
 	// correctly handling the "racy git" condition. If no index is provided,
@@ -52,6 +53,13 @@ type Options struct {
 	// Requires Index to be set: without an index there is no way to identify
 	// tracked entries, so the scope is treated as a no-op.
 	IgnoreScope *gitignore.Scope
+
+	// IgnoreCase skips the repository directory in any case, such as
+	// .GIT, as Git does under core.ignorecase, where on a
+	// case-insensitive filesystem such a name may be that directory.
+	// Without it only .git is skipped, and a .GIT is walked like any
+	// other entry, as Git lists it.
+	IgnoreCase bool
 }
 
 // The node represents a file or a directory in a billy.Filesystem. It
@@ -224,7 +232,9 @@ func (n *node) calculateChildren() error {
 	}
 
 	for _, file := range files {
-		if _, ok := ignore[file.Name()]; ok {
+		// The repository's own directory is skipped, compared as Git's
+		// fspathcmp does: in any case under core.ignorecase.
+		if n.isGitDir(file.Name()) {
 			continue
 		}
 
@@ -249,6 +259,14 @@ func (n *node) calculateChildren() error {
 	}
 
 	return nil
+}
+
+// isGitDir reports whether a listed name is the repository's own directory.
+func (n *node) isGitDir(name string) bool {
+	if n.options != nil && n.options.IgnoreCase {
+		return strings.EqualFold(name, ".git")
+	}
+	return name == ".git"
 }
 
 // resolveScope derives this directory's ignore scope from the listing just
@@ -425,6 +443,14 @@ func (n *node) metadataMatches(entry *index.Entry) bool {
 	return true
 }
 
+// objectFormat returns the object format n's hash is computed in.
+func (n *node) objectFormat() format.ObjectFormat {
+	if n.options == nil || n.options.ObjectFormat == format.UnsetObjectFormat {
+		return format.SHA1
+	}
+	return n.options.ObjectFormat
+}
+
 func (n *node) doCalculateHashForRegular() plumbing.Hash {
 	f, err := n.fs.Open(n.path)
 	if err != nil {
@@ -432,7 +458,7 @@ func (n *node) doCalculateHashForRegular() plumbing.Hash {
 	}
 	defer func() { _ = f.Close() }()
 
-	h := plumbing.NewHasher(format.SHA1, plumbing.BlobObject, n.size)
+	h := plumbing.NewHasher(n.objectFormat(), plumbing.BlobObject, n.size)
 	var dst io.Writer = h
 
 	if n.options != nil && n.options.AutoCRLF {
@@ -467,7 +493,7 @@ func (n *node) doCalculateHashForSymlink() plumbing.Hash {
 		return plumbing.ZeroHash
 	}
 
-	h := plumbing.NewHasher(format.SHA1, plumbing.BlobObject, n.size)
+	h := plumbing.NewHasher(n.objectFormat(), plumbing.BlobObject, n.size)
 	if _, err := h.Write([]byte(target)); err != nil {
 		return plumbing.ZeroHash
 	}

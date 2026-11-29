@@ -132,30 +132,6 @@ func TestUploadPackV2FetchShallowDeepen(t *testing.T) {
 		"shallow-info must precede the packfile section")
 }
 
-func TestObjectsToUploadShallowBounded(t *testing.T) {
-	t.Parallel()
-	st := basicV2Storage(t)
-	head, err := storer.ResolveReference(st, plumbing.HEAD)
-	require.NoError(t, err)
-	c, err := object.GetCommit(st, head.Hash())
-	require.NoError(t, err)
-	require.NotEmpty(t, c.ParentHashes, "HEAD must have a parent for this test")
-	parent := c.ParentHashes[0]
-
-	full, err := objectsToUpload(st, []plumbing.Hash{head.Hash()}, nil)
-	require.NoError(t, err)
-	require.Contains(t, full, parent, "unbounded pack should include the parent commit")
-
-	bounded, err := objectsToUpload(
-		&shallowBoundaryStorer{Storer: st, boundary: []plumbing.Hash{head.Hash()}},
-		[]plumbing.Hash{head.Hash()}, nil,
-	)
-	require.NoError(t, err)
-	require.Contains(t, bounded, head.Hash(), "shallow boundary commit must be included")
-	require.NotContains(t, bounded, parent, "depth-1 pack must exclude the boundary's parent")
-	require.Less(t, len(bounded), len(full), "shallow pack must be smaller than the full pack")
-}
-
 func TestUploadPackV2FetchNoDeepenNoShallowInfo(t *testing.T) {
 	t.Parallel()
 	st := basicV2Storage(t)
@@ -313,27 +289,52 @@ func TestUploadPackV2FetchReadyWithCommonHave(t *testing.T) {
 
 func TestUploadPackV2FetchCommonButNotReady(t *testing.T) {
 	t.Parallel()
-	st := basicV2Storage(t)
-	head, err := storer.ResolveReference(st, plumbing.HEAD)
-	require.NoError(t, err)
-	c, err := object.GetCommit(st, head.Hash())
-	require.NoError(t, err)
-	require.NotEmpty(t, c.ParentHashes, "HEAD must have a parent for this test")
-	parent := c.ParentHashes[0]
+	r := mergeHistory(t)
+	r.commit("Z")
 
-	// want an ancestor, have its descendant (HEAD). HEAD is a known object so it
-	// is ACK'd, but it is not an ancestor of the want, so no want is anchored:
-	// the server must withhold "ready" and end with a flush (no packfile),
-	// mirroring upstream ok_to_give_up.
-	out := serveUploadPackV2Test(t, st, v2Request(t, "fetch", nil, []string{
-		"want " + parent.String(),
-		"have " + head.Hash().String(),
+	// Z is known, so it is ACK'd, but it shares no history with the want: no
+	// want reaches a common commit, so the server withholds "ready" and ends
+	// with a flush (no packfile), mirroring upstream ok_to_give_up.
+	out := serveUploadPackV2Test(t, r.st, v2Request(t, "fetch", nil, []string{
+		"want " + r.commits["Y"].String(),
+		"have " + r.commits["Z"].String(),
 	}))
 
-	require.Contains(t, out, "acknowledgments")
-	require.Contains(t, out, "ACK "+head.Hash().String())
+	require.Contains(t, out, "ACK "+r.commits["Z"].String())
 	require.NotContains(t, out, "ready")
 	require.NotContains(t, out, "packfile")
+}
+
+func TestUploadPackV2FetchAcknowledgesOnlyHavesNotImpliedByEarlierOnes(t *testing.T) {
+	t.Parallel()
+	r := mergeHistory(t)
+
+	out := serveUploadPackV2Test(t, r.st, v2Request(t, "fetch", nil, []string{
+		"want " + r.commits["D"].String(),
+		"have " + r.commits["C"].String(),
+		"have " + r.commits["C"].String(),
+		"have " + r.commits["B"].String(),
+	}))
+
+	require.Equal(t, 1, strings.Count(out, "ACK "+r.commits["C"].String()))
+	require.NotContains(t, out, "ACK "+r.commits["B"].String())
+	require.Contains(t, out, "ready")
+}
+
+func TestUploadPackV2FetchReadyWhenHaveIsChildOfWant(t *testing.T) {
+	t.Parallel()
+	r := mergeHistory(t)
+
+	// A client that has D has its parent M, so a want of M is anchored and the
+	// server is ready (upstream marks the parents of common commits).
+	out := serveUploadPackV2Test(t, r.st, v2Request(t, "fetch", nil, []string{
+		"want " + r.commits["M"].String(),
+		"have " + r.commits["D"].String(),
+	}))
+
+	require.Contains(t, out, "ACK "+r.commits["D"].String())
+	require.Contains(t, out, "ready")
+	require.Contains(t, out, "packfile")
 }
 
 func TestUploadPackV2FetchNoWantsEmitsNothing(t *testing.T) {
@@ -343,6 +344,59 @@ func TestUploadPackV2FetchNoWantsEmitsNothing(t *testing.T) {
 	// No want lines: upstream emits no response at all (no stray flush).
 	out := serveUploadPackV2Test(t, st, v2Request(t, "fetch", nil, []string{"have " + plumbing.ZeroHash.String()}))
 	require.Empty(t, out)
+}
+
+// fetch=filter is not advertised, so a filter argument is refused, as
+// upload-pack refuses it with uploadpack.allowFilter unset. So is any
+// argument the server does not know, and nothing before the flush-pkt
+// may end the arguments early and hide one.
+func TestUploadPackV2FetchRejectsUnadvertisedArgs(t *testing.T) {
+	t.Parallel()
+	st := basicV2Storage(t)
+	head, err := storer.ResolveReference(st, plumbing.HEAD)
+	require.NoError(t, err)
+	want := "want " + head.Hash().String()
+
+	for _, tc := range []struct {
+		name string
+		args []string // "<delim>" writes a delim-pkt
+		err  error
+		msg  string
+	}{
+		{name: "filter", args: []string{want, "filter blob:none", "done"}, err: ErrFilterNotSupported},
+		{name: "unknown argument", args: []string{want, "sideband-all", "done"}, msg: "unexpected line"},
+		{name: "filter after empty line", args: []string{want, "done", "", "filter blob:none"}, msg: "unexpected line"},
+		{name: "filter after delim-pkt", args: []string{want, "done", "<delim>", "filter blob:none"}, msg: "expected flush"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var req bytes.Buffer
+			_, err := pktline.WriteString(&req, "command=fetch\n")
+			require.NoError(t, err)
+			require.NoError(t, pktline.WriteDelim(&req))
+			for _, a := range tc.args {
+				if a == "<delim>" {
+					require.NoError(t, pktline.WriteDelim(&req))
+					continue
+				}
+				_, err := pktline.Writef(&req, "%s\n", a)
+				require.NoError(t, err)
+			}
+			require.NoError(t, pktline.WriteFlush(&req))
+
+			var out bytes.Buffer
+			err = UploadPack(context.TODO(), st, io.NopCloser(&req), ioutil.WriteNopCloser(&out), &UploadPackRequest{
+				GitProtocol:  "version=2",
+				StatelessRPC: true,
+			})
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			} else {
+				require.ErrorContains(t, err, tc.msg)
+			}
+			require.Empty(t, out.String(), "a refused request must not be answered")
+		})
+	}
 }
 
 func TestUploadPackV2LsRefsHeadResolvedOID(t *testing.T) {

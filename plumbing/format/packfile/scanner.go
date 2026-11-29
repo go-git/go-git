@@ -40,6 +40,13 @@ var (
 	// packfile never produces more data than the declared size; exceeding it
 	// indicates a structurally invalid entry.
 	ErrInflatedSizeMismatch = errors.New("packfile: inflated object exceeds declared size")
+	// ErrInflatedSizeShort is the converse: the object inflated to fewer
+	// bytes than its header declared. Canonical Git enforces the same
+	// equality in get_data (builtin/index-pack.c), whose inflate loop only
+	// breaks on `stream.total_out == size && ret == Z_STREAM_END`. The
+	// declared size is what the object id is computed over, so a short
+	// stream would otherwise be indexed under an id that does not hash it.
+	ErrInflatedSizeShort = errors.New("inflated object size mismatch")
 )
 
 // boundedWriter passes writes through to w up to limit bytes total, then
@@ -342,8 +349,14 @@ func (r *Scanner) inflateContent(contentOffset int64, writer io.Writer, declared
 	}
 	defer gogitsync.PutZlibReader(zr)
 
-	_, err = ioutil.CopyBufferPool(bounded, zr)
-	return err
+	n, err := ioutil.CopyBufferPool(bounded, zr)
+	if err != nil {
+		return err
+	}
+	if n != declaredSize {
+		return ErrInflatedSizeShort
+	}
+	return nil
 }
 
 // scan goes through the next stateFn.
@@ -430,6 +443,75 @@ func packObjectsQty(r *Scanner) (stateFn, error) {
 	return nil, nil
 }
 
+// readObjectHeader reads the header of the object entry at offset, the
+// reader's current position: its type, size and, for a delta, its base. It
+// leaves the reader at the start of the entry's compressed content.
+func (r *Scanner) readObjectHeader(offset int64) (ObjectHeader, error) {
+	b := []byte{0}
+	_, err := r.Read(b)
+	if err != nil {
+		return ObjectHeader{}, err
+	}
+
+	typ := packutil.ObjectType(b[0])
+	if !typ.Valid() {
+		return ObjectHeader{}, fmt.Errorf("%w: invalid object type: %v", ErrMalformedPackfile, b[0])
+	}
+
+	size, err := packutil.VariableLengthSize(b[0], r)
+	if err != nil {
+		if errors.Is(err, packutil.ErrLengthOverflow) {
+			return ObjectHeader{}, fmt.Errorf("%w: %w", ErrMalformedPackfile, err)
+		}
+		return ObjectHeader{}, err
+	}
+
+	oh := ObjectHeader{
+		Offset:   offset,
+		Type:     typ,
+		diskType: typ,
+		Size:     int64(size),
+	}
+
+	switch oh.Type {
+	case plumbing.OFSDeltaObject, plumbing.REFDeltaObject:
+		oh.Hash.ResetBySize(r.objectIDSize)
+
+		// For delta objects, we need to skip the base reference
+		if oh.Type == plumbing.OFSDeltaObject {
+			no, err := binary.ReadVariableWidthInt(r.scannerReader)
+			if err != nil {
+				return ObjectHeader{}, err
+			}
+			if err := ValidateOFSDeltaBase(oh.Offset, no); err != nil {
+				return ObjectHeader{}, err
+			}
+			oh.OffsetReference = oh.Offset - no
+		} else {
+			oh.Reference.ResetBySize(r.objectIDSize)
+			_, err := oh.Reference.ReadFrom(r.scannerReader)
+			if err != nil {
+				return ObjectHeader{}, err
+			}
+		}
+	}
+
+	return oh, nil
+}
+
+// objectHeaderAt reads the header of the object entry at offset without
+// reading its content, so the content is neither inflated nor hashed. The
+// header's Hash, ContentOffset and Crc32 are not set.
+func (r *Scanner) objectHeaderAt(offset int64) (ObjectHeader, error) {
+	if err := r.SeekFromStart(offset); err != nil {
+		return ObjectHeader{}, err
+	}
+	if err := r.Flush(); err != nil {
+		return ObjectHeader{}, err
+	}
+	return r.readObjectHeader(offset)
+}
+
 // objectEntry handles the object entries within a packfile. This is generally
 // split between object headers and their contents.
 //
@@ -450,53 +532,9 @@ func objectEntry(r *Scanner) (stateFn, error) {
 	}
 	r.crc.Reset()
 
-	b := []byte{0}
-	_, err := r.Read(b)
+	oh, err := r.readObjectHeader(offset)
 	if err != nil {
 		return nil, err
-	}
-
-	typ := packutil.ObjectType(b[0])
-	if !typ.Valid() {
-		return nil, fmt.Errorf("%w: invalid object type: %v", ErrMalformedPackfile, b[0])
-	}
-
-	size, err := packutil.VariableLengthSize(b[0], r)
-	if err != nil {
-		if errors.Is(err, packutil.ErrLengthOverflow) {
-			return nil, fmt.Errorf("%w: %w", ErrMalformedPackfile, err)
-		}
-		return nil, err
-	}
-
-	oh := ObjectHeader{
-		Offset:   offset,
-		Type:     typ,
-		diskType: typ,
-		Size:     int64(size),
-	}
-
-	switch oh.Type {
-	case plumbing.OFSDeltaObject, plumbing.REFDeltaObject:
-		oh.Hash.ResetBySize(r.objectIDSize)
-
-		// For delta objects, we need to skip the base reference
-		if oh.Type == plumbing.OFSDeltaObject {
-			no, err := binary.ReadVariableWidthInt(r.scannerReader)
-			if err != nil {
-				return nil, err
-			}
-			if err := ValidateOFSDeltaBase(oh.Offset, no); err != nil {
-				return nil, err
-			}
-			oh.OffsetReference = oh.Offset - no
-		} else {
-			oh.Reference.ResetBySize(r.objectIDSize)
-			_, err := oh.Reference.ReadFrom(r.scannerReader)
-			if err != nil {
-				return nil, err
-			}
-		}
 	}
 
 	oh.ContentOffset = r.offset
@@ -537,9 +575,12 @@ func objectEntry(r *Scanner) (stateFn, error) {
 	// the resolved object.
 	mw = &boundedWriter{w: mw, limit: oh.Size}
 
-	_, err = ioutil.CopyBufferPool(mw, zr)
+	n, err := ioutil.CopyBufferPool(mw, zr)
 	if err != nil {
 		return nil, err
+	}
+	if n != oh.Size {
+		return nil, fmt.Errorf("%w: %w", ErrMalformedPackfile, ErrInflatedSizeShort)
 	}
 
 	if err := r.Flush(); err != nil {

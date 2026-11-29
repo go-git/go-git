@@ -100,6 +100,16 @@ func (fs *RepositoryFilesystem) Remove(filename string) error {
 	return fs.mapToRepositoryFsByPath(filename).Remove(filename)
 }
 
+// Chmod changes the mode of a file in the appropriate filesystem. It returns
+// [billy.ErrNotSupported] when that filesystem cannot change modes.
+func (fs *RepositoryFilesystem) Chmod(name string, mode os.FileMode) error {
+	c, ok := fs.mapToRepositoryFsByPath(name).(billy.Chmod)
+	if !ok {
+		return billy.ErrNotSupported
+	}
+	return c.Chmod(name, mode)
+}
+
 // Join joins path elements using the dot-git filesystem.
 func (fs *RepositoryFilesystem) Join(elem ...string) string {
 	return fs.dotGitFs.Join(elem...)
@@ -138,6 +148,12 @@ func (fs *RepositoryFilesystem) Readlink(link string) (string, error) {
 // Chroot returns a new filesystem rooted at the given path.
 func (fs *RepositoryFilesystem) Chroot(path string) (billy.Filesystem, error) {
 	return fs.mapToRepositoryFsByPath(path).Chroot(path)
+}
+
+// CommonFilesystem returns the filesystem of the common directory, or nil
+// when there is none, as for a repository that is not a linked worktree.
+func (fs *RepositoryFilesystem) CommonFilesystem() billy.Filesystem {
+	return fs.commonDotGitFs
 }
 
 // Root returns the root path of the dot-git filesystem.

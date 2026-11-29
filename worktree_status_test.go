@@ -1,11 +1,14 @@
 package git
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-git/go-billy/v6/memfs"
 	"github.com/go-git/go-billy/v6/osfs"
@@ -15,7 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/internal/test/gitenv"
+	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
+	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/storage/filesystem"
 )
@@ -326,5 +332,184 @@ func TestStatusMatchesReferenceGitForIgnoreLayouts(t *testing.T) {
 
 			assert.Equal(t, want, got, "untracked set must match reference git")
 		})
+	}
+}
+
+// `git maintenance run --task=loose-objects` packs loose objects into
+// `loose-<hash>.pack` rather than `pack-<hash>.pack`. Its first run keeps the
+// loose copies; the second deletes them, since they are now packed. A later
+// commit that only touches the root leaves the subtree reachable solely
+// through that pack.
+func TestStatusReadsSubtreeStoredOnlyInLooseObjectsPack(t *testing.T) {
+	t.Parallel()
+	requireGitBinary(t)
+	if !gitAtLeast(t, 2, 30, 0) {
+		t.Skip("git maintenance gained the loose-objects task in 2.30")
+	}
+
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "sub"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "sub", "file"), []byte("sub\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "root"), []byte("one\n"), 0o644))
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "first")
+
+	git(t, dir, "maintenance", "run", "--task=loose-objects")
+	git(t, dir, "maintenance", "run", "--task=loose-objects")
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "root"), []byte("two\n"), 0o644))
+	git(t, dir, "commit", "-q", "-am", "second")
+
+	subtree := strings.TrimSpace(git(t, dir, "rev-parse", "HEAD:sub"))
+	_, err := os.Stat(filepath.Join(dir, ".git", "objects", subtree[:2], subtree[2:]))
+	require.ErrorIs(t, err, os.ErrNotExist, "the subtree must live only in the loose-objects pack")
+	packs, err := filepath.Glob(filepath.Join(dir, ".git", "objects", "pack", "pack-*"))
+	require.NoError(t, err)
+	require.Empty(t, packs)
+
+	repo, err := PlainOpen(dir)
+	require.NoError(t, err)
+	defer func() { _ = repo.Close() }()
+
+	wt, err := repo.Worktree()
+	require.NoError(t, err)
+
+	st, err := wt.Status()
+	require.NoError(t, err)
+	assert.True(t, st.IsClean(), "status: %v", st)
+}
+
+// A file whose metadata no longer matches its index entry is hashed to
+// compare it with the entry, in the repository's object format: an
+// unchanged file in a SHA-256 repository is not reported as modified.
+func TestStatusHashesFilesInTheObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	for _, f := range []formatcfg.ObjectFormat{formatcfg.SHA1, formatcfg.SHA256} {
+		t.Run(f.String(), func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			r, err := PlainInit(dir, false, WithObjectFormat(f))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = r.Close() })
+			w, err := r.Worktree()
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "a"), []byte("a\n"), 0o644))
+			_, err = w.Add("a")
+			require.NoError(t, err)
+			_, err = w.Commit("a", &CommitOptions{Author: defaultSignature()})
+			require.NoError(t, err)
+
+			later := time.Now().Add(time.Hour)
+			require.NoError(t, os.Chtimes(filepath.Join(dir, "a"), later, later))
+			st, err := w.Status()
+			require.NoError(t, err)
+			require.True(t, st.IsClean(), "status: %v", st)
+		})
+	}
+}
+
+// beforeSetIndexStorer runs a hook when the index is stored, which a reset
+// does last.
+type beforeSetIndexStorer struct {
+	*filesystem.Storage
+	hook func()
+}
+
+func (s *beforeSetIndexStorer) SetIndex(idx *index.Index) error {
+	if s.hook != nil {
+		s.hook()
+	}
+	return s.Storage.SetIndex(idx)
+}
+
+func TestCheckoutCreateDoesNotOverwriteBranchCreatedDuringReset(t *testing.T) {
+	t.Parallel()
+	requireGitBinary(t)
+
+	dir := t.TempDir()
+	git(t, dir, "init", "-q")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "f"), []byte("1\n"), 0o644))
+	git(t, dir, "add", ".")
+	git(t, dir, "commit", "-q", "-m", "c1")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "f"), []byte("2\n"), 0o644))
+	git(t, dir, "commit", "-q", "-am", "c2")
+	c1 := plumbing.NewHash(strings.TrimSpace(git(t, dir, "rev-parse", "HEAD~1")))
+	c2 := plumbing.NewHash(strings.TrimSpace(git(t, dir, "rev-parse", "HEAD")))
+
+	st := &beforeSetIndexStorer{Storage: filesystem.NewStorage(osfs.New(filepath.Join(dir, ".git")), cache.NewObjectLRUDefault())}
+	r, err := Open(st, osfs.New(dir))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+
+	branch := plumbing.NewBranchReferenceName("feature")
+	st.hook = func() {
+		require.NoError(t, st.SetReference(plumbing.NewHashReference(branch, c2)))
+	}
+
+	err = w.Checkout(&CheckoutOptions{Hash: c1, Branch: branch, Create: true})
+	require.ErrorContains(t, err, "already exists")
+
+	ref, err := r.Reference(branch, true)
+	require.NoError(t, err)
+	assert.Equal(t, c2, ref.Hash())
+}
+
+// TestGitReportsFilteredUntrackedNames documents what reference git
+// does with the names go-git's path gate filters out. Git lists every
+// one of them as untracked and `clean -fdx` removes them, under all
+// four combinations of core.protectNTFS and core.protectHFS — the
+// settings gate what may enter the index, not what Status reports.
+// core.ignorecase is off here, so .GIT and sub/.GIT are listed too;
+// under it both Git and go-git skip them as .git.
+// TestWorktreeOperationsSurviveDotGitDisguises pins go-git's side.
+func TestGitReportsFilteredUntrackedNames(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS != "linux" {
+		t.Skip("literal POSIX names")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required")
+	}
+
+	names := []string{
+		"git~1", ".GIT", ".git ", ".git.", ".git::$DATA", "GIT~1 ",
+		".git\u200c", "sub/.GIT", "sub/git~1", "sub/.git\u200c",
+	}
+
+	for _, name := range names {
+		for _, directory := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%q/directory=%t", name, directory), func(t *testing.T) {
+				t.Parallel()
+
+				dir := t.TempDir()
+				gitRun(t, dir, "init", "-q")
+
+				p := name
+				if directory {
+					p += "/inner.txt"
+				}
+				require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, p), []byte("payload"), 0o644))
+
+				for _, ntfs := range []bool{false, true} {
+					for _, hfs := range []bool{false, true} {
+						gitRun(t, dir, "config", "core.protectNTFS", fmt.Sprint(ntfs))
+						gitRun(t, dir, "config", "core.protectHFS", fmt.Sprint(hfs))
+						require.NotEmpty(t, gitRun(t, dir, "clean", "-fdxn"))
+						reported := gitRun(t, dir, "status", "--porcelain", "-z", "--untracked-files=all")
+						require.Equal(t, "?? "+p+"\x00", reported)
+					}
+				}
+
+				require.Contains(t, gitRun(t, dir, "clean", "-fdx"), "Removing")
+				_, err := os.Stat(filepath.Join(dir, p))
+				require.ErrorIs(t, err, os.ErrNotExist)
+			})
+		}
 	}
 }

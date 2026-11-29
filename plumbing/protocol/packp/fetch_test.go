@@ -168,6 +168,66 @@ func TestFetchArgsDecodeFromWire(t *testing.T) {
 		assert.True(t, got.OFSDelta)
 		assert.Equal(t, Filter("blob:none"), got.Filter)
 	})
+
+	t.Run("wait-for-done", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		pktline.Writef(&buf, "want 6ecf0ef2c2dffb796033e5a02219af86ec6584e5\n")
+		pktline.WriteString(&buf, "wait-for-done\n")
+		pktline.WriteFlush(&buf)
+
+		got := &FetchArgs{}
+		require.NoError(t, got.Decode(&buf))
+		assert.True(t, got.WaitForDone)
+	})
+
+	// upload-pack dies on an argument it does not know or has not
+	// advertised, rather than answer a request it did not understand.
+	for _, arg := range []string{
+		"want-ref refs/heads/main",
+		"sideband-all",
+		"packfile-uris https",
+		"thin-pack-please",
+	} {
+		t.Run("unexpected "+arg, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			pktline.Writef(&buf, "want 6ecf0ef2c2dffb796033e5a02219af86ec6584e5\n")
+			pktline.Writef(&buf, "%s\n", arg)
+			pktline.WriteString(&buf, "done\n")
+			pktline.WriteFlush(&buf)
+
+			got := &FetchArgs{}
+			err := got.Decode(&buf)
+			require.ErrorContains(t, err, "unexpected line")
+			assert.ErrorContains(t, err, arg)
+		})
+	}
+
+	// Only a flush-pkt ends the arguments. Anything else that stopped
+	// Decode early would hide the lines after it.
+	for _, tc := range []struct {
+		name string
+		sep  func(io.Writer) error
+		err  string
+	}{
+		{"empty line", func(w io.Writer) error { _, err := pktline.WriteString(w, "\n"); return err }, "unexpected line"},
+		{"blank line", func(w io.Writer) error { _, err := pktline.WriteString(w, "   \n"); return err }, "unexpected line"},
+		{"empty pkt-line", func(w io.Writer) error { _, err := w.Write([]byte("0004")); return err }, "unexpected line"},
+		{"delim-pkt", pktline.WriteDelim, "expected flush"},
+	} {
+		t.Run("filter after "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			pktline.Writef(&buf, "want 6ecf0ef2c2dffb796033e5a02219af86ec6584e5\n")
+			require.NoError(t, tc.sep(&buf))
+			pktline.WriteString(&buf, "filter blob:none\n")
+			pktline.WriteFlush(&buf)
+
+			got := &FetchArgs{}
+			require.ErrorContains(t, got.Decode(&buf), tc.err)
+		})
+	}
 }
 
 func TestFetchOutputDecode(t *testing.T) {
@@ -404,6 +464,23 @@ func TestFetchOutputEncode(t *testing.T) {
 		require.Error(t, resp.Encode(&bytes.Buffer{}))
 	})
 
+	t.Run("empty shallow-info round trip", func(t *testing.T) {
+		t.Parallel()
+		resp := &FetchOutput{ShallowInfo: &ShallowInfo{}, Packfile: true}
+
+		var buf bytes.Buffer
+		require.NoError(t, resp.Encode(&buf))
+		require.Contains(t, buf.String(), "shallow-info\n0001")
+		pktline.WriteFlush(&buf)
+
+		got := &FetchOutput{}
+		require.NoError(t, got.Decode(&buf))
+		require.NotNil(t, got.ShallowInfo)
+		assert.Empty(t, got.ShallowInfo.Shallows)
+		assert.Empty(t, got.ShallowInfo.Unshallows)
+		assert.True(t, got.Packfile)
+	})
+
 	t.Run("full response round trip", func(t *testing.T) {
 		t.Parallel()
 		resp := &FetchOutput{
@@ -430,6 +507,10 @@ func TestFetchOutputEncode(t *testing.T) {
 
 		var buf bytes.Buffer
 		require.NoError(t, resp.Encode(&buf))
+		// Like git's send_shallow and send_unshallow, no trailing newline.
+		require.Contains(t, buf.String(),
+			"0034shallow 1111111111111111111111111111111111111111"+
+				"0036unshallow 2222222222222222222222222222222222222222")
 		pktline.WriteFlush(&buf)
 
 		got := &FetchOutput{}
@@ -520,4 +601,15 @@ func TestFetchArgsRoundTrip(t *testing.T) {
 		assert.Equal(t, req.Filter, got.Filter)
 		assert.Equal(t, req.WaitForDone, got.WaitForDone)
 	})
+}
+
+func TestFetchArgsDecodeRejectsEOFBeforeFlush(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	pktline.Writef(&buf, "want 6ecf0ef2c2dffb796033e5a02219af86ec6584e5\n")
+	pktline.WriteString(&buf, "done\n")
+
+	got := &FetchArgs{}
+	require.ErrorContains(t, got.Decode(&buf), "expected flush after fetch arguments")
 }

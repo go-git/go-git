@@ -1,20 +1,26 @@
 package object
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
+	"os/exec"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/go-git/go-billy/v6/osfs"
 	fixtures "github.com/go-git/go-git-fixtures/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/go-git/go-git/v6/internal/pathutil"
+	"github.com/go-git/go-git/v6/internal/test/gitenv"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
@@ -1804,6 +1810,14 @@ func TestTreeDecodeRejectsMalformedEntries(t *testing.T) {
 			name: "trailing partial entry",
 			body: append(encodeRawTreeEntries(rawTreeEntry{"100644", "foo", hash}), []byte("100644 trailing")...),
 		},
+		{
+			name: "long mode without terminator",
+			body: []byte(strings.Repeat("0", 5000)),
+		},
+		{
+			name: "long mode with non-octal byte",
+			body: encodeRawTreeEntries(rawTreeEntry{strings.Repeat("0", 5000) + "9", "foo", hash}),
+		},
 	}
 
 	for _, tc := range cases {
@@ -1817,26 +1831,212 @@ func TestTreeDecodeRejectsMalformedEntries(t *testing.T) {
 	}
 }
 
+func TestTreeDecodeLongModes(t *testing.T) {
+	t.Parallel()
+
+	hash := bytes.Repeat([]byte{0xAA}, 20)
+
+	cases := []struct {
+		name string
+		mode string
+		want filemode.FileMode
+	}{
+		{name: "zero-padded", mode: "00000000000100644", want: filemode.Regular},
+		{name: "wider than 32 bits", mode: "1000000100644", want: filemode.Regular},
+		{name: "wider than 64 bits", mode: "77777777777777777777100755", want: filemode.Executable},
+		{name: "fills read buffer", mode: strings.Repeat("0", 4090) + "100644", want: filemode.Regular},
+		{name: "exceeds read buffer", mode: strings.Repeat("0", 5000) + "100644", want: filemode.Regular},
+		{name: "exceeds read buffer executable", mode: strings.Repeat("0", 5000) + "100755", want: filemode.Executable},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tree, err := decodeRawTree(t, encodeRawTreeEntries(rawTreeEntry{tc.mode, "a", hash}))
+			require.NoError(t, err)
+			require.Len(t, tree.Entries, 1)
+			assert.Equal(t, tc.want, tree.Entries[0].Mode)
+			assert.Equal(t, "a", tree.Entries[0].Name)
+		})
+	}
+}
+
 func TestTreeDecodeCanonicalizesModes(t *testing.T) {
 	t.Parallel()
 
 	hash := bytes.Repeat([]byte{0xAA}, 20)
-	body := encodeRawTreeEntries(
-		rawTreeEntry{"100664", "regular", hash},
-		rawTreeEntry{"100111", "executable", hash},
-		rawTreeEntry{"120777", "symlink", hash},
-		rawTreeEntry{"040755", "directory", hash},
-		rawTreeEntry{"42", "submodule", hash},
-	)
+	entries := []struct {
+		mode string
+		name string
+		want filemode.FileMode
+	}{
+		{"100664", "a-regular", filemode.Regular},
+		{"100111", "b-executable", filemode.Executable},
+		{"120777", "c-symlink", filemode.Symlink},
+		{"040755", "d-directory", filemode.Dir},
+		{"42", "e-submodule", filemode.Submodule},
+		{"100011", "f-group-other-execute", filemode.Regular},
+		{"100100", "g-owner-execute", filemode.Executable},
+		{"300644", "h-high-bits", filemode.Regular},
+		{"160777", "i-gitlink-bits", filemode.Submodule},
+		{"0", "j-zero", filemode.Submodule},
+	}
 
-	tree, err := decodeRawTree(t, body)
+	raw := make([]rawTreeEntry, 0, len(entries))
+	for _, e := range entries {
+		raw = append(raw, rawTreeEntry{e.mode, e.name, hash})
+	}
+
+	tree, err := decodeRawTree(t, encodeRawTreeEntries(raw...))
 	require.NoError(t, err)
-	require.Len(t, tree.Entries, 5)
-	assert.Equal(t, filemode.Regular, tree.Entries[0].Mode)
-	assert.Equal(t, filemode.Executable, tree.Entries[1].Mode)
-	assert.Equal(t, filemode.Symlink, tree.Entries[2].Mode)
-	assert.Equal(t, filemode.Dir, tree.Entries[3].Mode)
-	assert.Equal(t, filemode.Submodule, tree.Entries[4].Mode)
+	require.Len(t, tree.Entries, len(entries))
+	for i, e := range entries {
+		assert.Equal(t, e.name, tree.Entries[i].Name)
+		assert.Equal(t, e.want, tree.Entries[i].Mode, "mode %s", e.mode)
+	}
+}
+
+// gitCanonMode mirrors how Git reads a tree entry mode: parse_mode
+// accumulates in an unsigned int and stores a uint16_t, then canon_mode
+// keeps the file type and the owner execute bit. It is written
+// independently of readTreeEntryMode and FileMode.Canonical so that
+// each checks the other.
+func gitCanonMode(s string) filemode.FileMode {
+	var acc uint32
+	for _, c := range []byte(s) {
+		acc = acc<<3 + uint32(c-'0')
+	}
+	m := uint16(acc)
+
+	switch m & 0o170000 {
+	case 0o100000:
+		if m&0o100 != 0 {
+			return 0o100755
+		}
+		return 0o100644
+	case 0o120000:
+		return 0o120000
+	case 0o040000:
+		return 0o040000
+	default:
+		return 0o160000
+	}
+}
+
+func TestReadTreeEntryModeCanonicalMatchesGit(t *testing.T) {
+	t.Parallel()
+
+	for _, input := range []string{
+		"100644", "100011", "1000000100644", "77777777777777777777100644",
+		"37777777777", "40000000000", "0", "120777", "160777", "300644",
+		"177777", "777777777777",
+	} {
+		t.Run(input, func(t *testing.T) {
+			t.Parallel()
+
+			mode, err := readTreeEntryMode(bufio.NewReader(strings.NewReader(input + " ")))
+			require.NoError(t, err)
+			assert.Equal(t, gitCanonMode(input), mode.Canonical())
+		})
+	}
+}
+
+func TestTreeDecodeEncodeCanonicalModes(t *testing.T) {
+	t.Parallel()
+
+	hash := bytes.Repeat([]byte{0xAA}, 20)
+	tree, err := decodeRawTree(t, encodeRawTreeEntries(
+		rawTreeEntry{"100011", "a", hash},
+		rawTreeEntry{"100664", "b", hash},
+		rawTreeEntry{"160777", "c", hash},
+	))
+	require.NoError(t, err)
+
+	obj := &plumbing.MemoryObject{}
+	require.NoError(t, tree.Encode(obj))
+
+	var got Tree
+	require.NoError(t, got.Decode(obj))
+	require.Len(t, got.Entries, 3)
+	assert.Equal(t, filemode.Regular, got.Entries[0].Mode)
+	assert.Equal(t, filemode.Regular, got.Entries[1].Mode)
+	assert.Equal(t, filemode.Submodule, got.Entries[2].Mode)
+}
+
+// TestTreeDecodeModesMatchGit writes trees whose entry modes Git
+// canonicalises and checks that Decode reads each mode as git ls-tree
+// prints it.
+func TestTreeDecodeModesMatchGit(t *testing.T) {
+	t.Parallel()
+
+	if testing.Short() {
+		t.Skip("oracle disabled: -short")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("oracle disabled: git not found: %v", err)
+	}
+
+	dir := t.TempDir()
+	runGit := func(t *testing.T, stdin []byte, args ...string) string {
+		t.Helper()
+
+		cmd := gitenv.CommandContext(t.Context(), "git", args...)
+		cmd.Dir = dir
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		out, err := cmd.Output()
+		require.NoError(t, err, "git %s", strings.Join(args, " "))
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit(t, nil, "init", "-q", "--bare", ".")
+	blob, err := hex.DecodeString(runGit(t, []byte("hello\n"), "hash-object", "-w", "--stdin"))
+	require.NoError(t, err)
+
+	sto := filesystem.NewStorage(osfs.New(dir), cache.NewObjectLRUDefault())
+	// t.Cleanup rather than defer: the parallel subtests below run
+	// after this function returns.
+	t.Cleanup(func() { _ = sto.Close() })
+
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{"00000000000100644", "00000000000100644"},
+		{"1000000100644", "1000000100644"},
+		{"long", strings.Repeat("0", 5000) + "100644"},
+		{"100011", "100011"},
+		{"100001", "100001"},
+		{"100010", "100010"},
+		{"100664", "100664"},
+		{"300644", "300644"},
+		{"100100", "100100"},
+		{"100755", "100755"},
+		{"120777", "120777"},
+		{"160777", "160777"},
+		{"0", "0"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			body := encodeRawTreeEntries(rawTreeEntry{tc.mode, "a", blob})
+			id := runGit(t, body, "hash-object", "--literally", "-t", "tree", "-w", "--stdin")
+
+			fields := strings.Fields(runGit(t, nil, "ls-tree", id))
+			require.NotEmpty(t, fields)
+			want, err := filemode.New(fields[0])
+			require.NoError(t, err)
+
+			tree, err := GetTree(sto, plumbing.NewHash(id))
+			require.NoError(t, err)
+			require.Len(t, tree.Entries, 1)
+			assert.Equal(t, want, tree.Entries[0].Mode)
+		})
+	}
 }
 
 func TestTreeDecodeEmptyClearsExistingEntries(t *testing.T) {
@@ -2339,7 +2539,7 @@ func TestTreeValidateRejectsFsckRules(t *testing.T) {
 			wantIs: ErrDuplicateEntry,
 		},
 		{
-			// canonicalTreeMode maps the non-canonical 0100664 down
+			// FileMode.Canonical maps the non-canonical 0100664 down
 			// to the canonical Regular mode at Decode, so Validate
 			// sees a well-formed entry and accepts it. The rule is
 			// kept in the table to document that the canonicalising
@@ -2429,7 +2629,7 @@ func TestTreeValidateEmptyName(t *testing.T) {
 
 // TestTreeValidateBadInMemoryMode pins the bad-mode rule against
 // programmatically-constructed entries. Wire-decoded modes go through
-// canonicalTreeMode and always land on a valid value, so this rule is
+// FileMode.Canonical and always land on a valid value, so this rule is
 // only reachable when a caller sets a non-canonical Mode by hand.
 func TestTreeValidateBadInMemoryMode(t *testing.T) {
 	t.Parallel()
@@ -2464,4 +2664,559 @@ func TestTreeValidateReportsAllRules(t *testing.T) {
 	assert.ErrorIs(t, verr, ErrInvalidTree)
 	assert.ErrorIs(t, verr, pathutil.ErrInvalidPath)
 	assert.Contains(t, verr.Error(), "null hash")
+}
+
+// treeWithBrokenSubtree stores a tree shaped like
+//
+//	a.txt
+//	top/
+//	  mid/        (subtree object replaced by brokenTree, or absent if nil)
+//	  after.txt
+//	z.txt
+//
+// and returns it with the hash the top/mid entry points to.
+func treeWithBrokenSubtree(t *testing.T, brokenTree []byte) (*Tree, plumbing.Hash) {
+	t.Helper()
+
+	store := memory.NewStorage()
+	blob := func(content string) plumbing.Hash {
+		return storeTestObject(t, store, plumbing.BlobObject, []byte(content))
+	}
+
+	var mid plumbing.Hash
+	if brokenTree == nil {
+		mid = storeTestTree(t, store, []TreeEntry{{Name: "inner.txt", Mode: filemode.Regular, Hash: blob("inner")}})
+		delete(store.Objects, mid)
+		delete(store.Trees, mid)
+	} else {
+		mid = storeTestObject(t, store, plumbing.TreeObject, brokenTree)
+	}
+
+	top := storeTestTree(t, store, []TreeEntry{
+		{Name: "after.txt", Mode: filemode.Regular, Hash: blob("after")},
+		{Name: "mid", Mode: filemode.Dir, Hash: mid},
+	})
+	root := storeTestTree(t, store, []TreeEntry{
+		{Name: "a.txt", Mode: filemode.Regular, Hash: blob("a")},
+		{Name: "top", Mode: filemode.Dir, Hash: top},
+		{Name: "z.txt", Mode: filemode.Regular, Hash: blob("z")},
+	})
+
+	tree, err := GetTree(store, root)
+	require.NoError(t, err)
+	return tree, mid
+}
+
+type walkStep struct {
+	name string
+	err  error
+}
+
+// walkAll collects every step of w, failing the test if the walk does not
+// reach io.EOF within maxSteps.
+func walkAll(t *testing.T, w *TreeWalker, maxSteps int) []walkStep {
+	t.Helper()
+
+	var steps []walkStep
+	for range maxSteps {
+		name, _, err := w.Next()
+		if err == io.EOF {
+			return steps
+		}
+		steps = append(steps, walkStep{name, err})
+	}
+	require.FailNow(t, "walk did not end", "no io.EOF after %d steps: %v", maxSteps, steps)
+	return nil
+}
+
+// A recursive walk must not report an unreadable subtree as the end of the
+// tree: `git ls-tree -r` fails in that case, with "Could not read <hash>" for
+// a missing subtree and "too-short tree object" for the malformed one here.
+func TestTreeWalkerNextUnreadableSubtree(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		brokenTree []byte
+		cause      error
+	}{
+		{"missing", nil, plumbing.ErrObjectNotFound},
+		{"malformed", []byte("100644 no-terminator"), ErrMalformedTree},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tree, mid := treeWithBrokenSubtree(t, tc.brokenTree)
+			walker := NewTreeWalker(tree, true, nil)
+			defer walker.Close()
+
+			steps := walkAll(t, walker, 10)
+			require.Len(t, steps, 5)
+			for i, want := range []string{"a.txt", "top", "top/after.txt", "top/mid", "z.txt"} {
+				assert.Equal(t, want, steps[i].name)
+			}
+
+			failed := steps[3]
+			require.ErrorIs(t, failed.err, tc.cause)
+			assert.EqualError(t, failed.err, fmt.Sprintf("reading tree %s for %q: %s", mid, "top/mid", errors.Unwrap(failed.err)))
+			for _, s := range []walkStep{steps[0], steps[1], steps[2], steps[4]} {
+				assert.NoError(t, s.err, s.name)
+			}
+		})
+	}
+}
+
+func TestTreeFilesForEachMissingSubtree(t *testing.T) {
+	t.Parallel()
+
+	tree, mid := treeWithBrokenSubtree(t, nil)
+
+	var seen []string
+	err := tree.Files().ForEach(func(f *File) error {
+		seen = append(seen, f.Name)
+		return nil
+	})
+	require.ErrorIs(t, err, plumbing.ErrObjectNotFound)
+	assert.ErrorContains(t, err, mid.String())
+	assert.Equal(t, []string{"a.txt", "top/after.txt"}, seen)
+}
+
+// `git ls-tree` without -r lists a subtree entry without reading it, so a
+// missing subtree does not affect a non-recursive walk.
+func TestTreeWalkerNextNonRecursiveMissingSubtree(t *testing.T) {
+	t.Parallel()
+
+	tree, _ := treeWithBrokenSubtree(t, nil)
+	top, err := tree.Tree("top")
+	require.NoError(t, err)
+
+	walker := NewTreeWalker(top, false, nil)
+	defer walker.Close()
+
+	assert.Equal(t, []walkStep{{"after.txt", nil}, {"mid", nil}}, walkAll(t, walker, 10))
+}
+
+func TestTreeFindEntryMatchesWalkerErrors(t *testing.T) {
+	t.Parallel()
+
+	const missingObjectID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	tests := []struct {
+		name       string
+		objectType plumbing.ObjectType
+		content    string
+		missing    bool
+		wantIs     error
+		wantNot    error
+	}{
+		{
+			name:       "wrong object type",
+			objectType: plumbing.BlobObject,
+			content:    "payload\n",
+			wantIs:     ErrInvalidTree,
+			wantNot:    plumbing.ErrObjectNotFound,
+		},
+		{
+			name:    "missing subtree",
+			missing: true,
+			wantIs:  plumbing.ErrObjectNotFound,
+			wantNot: ErrInvalidTree,
+		},
+		{
+			name:       "malformed subtree",
+			objectType: plumbing.TreeObject,
+			content:    "100644 foo\x00short",
+			wantIs:     ErrMalformedTree,
+			wantNot:    ErrInvalidTree,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			st := memory.NewStorage()
+			hash := plumbing.NewHash(missingObjectID)
+			if !tc.missing {
+				hash = storeTestObject(t, st, tc.objectType, []byte(tc.content))
+			}
+			root := storeTestTree(t, st, []TreeEntry{
+				{Name: "sub", Mode: filemode.Dir, Hash: hash},
+			})
+
+			tree, err := GetTree(st, root)
+			require.NoError(t, err)
+
+			_, findErr := tree.FindEntry("sub/x")
+			require.ErrorIs(t, findErr, tc.wantIs)
+			assert.NotErrorIs(t, findErr, tc.wantNot)
+			assert.Contains(t, findErr.Error(), `entry "sub"`)
+
+			walker := NewTreeWalker(tree, true, nil)
+			defer walker.Close()
+
+			_, _, walkErr := walker.Next()
+			require.ErrorIs(t, walkErr, tc.wantIs)
+			assert.NotErrorIs(t, walkErr, tc.wantNot)
+		})
+	}
+}
+
+func TestTreeFindEntryRefusesNonDirectoryDescent(t *testing.T) {
+	t.Parallel()
+
+	const (
+		entryName  = "evil"
+		lookupPath = entryName + "/foo"
+	)
+
+	st := memory.NewStorage()
+	payload := storeTestObject(t, st, plumbing.BlobObject, []byte("payload\n"))
+	subtree := storeTestTree(t, st, []TreeEntry{
+		{Name: "foo", Mode: filemode.Regular, Hash: payload},
+	})
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: entryName, Mode: filemode.Symlink, Hash: subtree},
+	})
+
+	tree, err := GetTree(st, root)
+	require.NoError(t, err)
+
+	_, err = tree.FindEntry(lookupPath)
+	assert.ErrorIs(t, err, ErrDirectoryNotFound)
+
+	_, err = tree.File(lookupPath)
+	assert.ErrorIs(t, err, ErrFileNotFound)
+
+	_, err = tree.Size(lookupPath)
+	assert.ErrorIs(t, err, ErrEntryNotFound)
+
+	leaf, err := tree.FindEntry(entryName)
+	require.NoError(t, err)
+	assert.Equal(t, filemode.Symlink, leaf.Mode)
+	assert.Equal(t, subtree, leaf.Hash)
+
+	got, err := tree.Tree(entryName)
+	require.NoError(t, err)
+	assert.Len(t, got.Entries, 1)
+}
+
+func TestTreeFindEntryDescendsIntoDirectories(t *testing.T) {
+	t.Parallel()
+
+	st := memory.NewStorage()
+	payload := storeTestObject(t, st, plumbing.BlobObject, []byte("payload\n"))
+	leaf := storeTestTree(t, st, []TreeEntry{
+		{Name: "foo", Mode: filemode.Regular, Hash: payload},
+	})
+	mid := storeTestTree(t, st, []TreeEntry{
+		{Name: "bar", Mode: filemode.Dir, Hash: leaf},
+	})
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "baz", Mode: filemode.Dir, Hash: mid},
+	})
+
+	tree, err := GetTree(st, root)
+	require.NoError(t, err)
+
+	// Exercise both uncached and cached lookup.
+	for range 2 {
+		entry, err := tree.FindEntry("baz/bar/foo")
+		require.NoError(t, err)
+		assert.Equal(t, filemode.Regular, entry.Mode)
+		assert.Equal(t, payload, entry.Hash)
+	}
+}
+
+func TestTreeFindEntryCacheDoesNotBypassModeCheck(t *testing.T) {
+	t.Parallel()
+
+	st := memory.NewStorage()
+	payload := storeTestObject(t, st, plumbing.BlobObject, []byte("payload\n"))
+	shared := storeTestTree(t, st, []TreeEntry{
+		{Name: "foo", Mode: filemode.Regular, Hash: payload},
+	})
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "dir", Mode: filemode.Dir, Hash: shared},
+		{Name: "evil", Mode: filemode.Symlink, Hash: shared},
+	})
+
+	tree, err := GetTree(st, root)
+	require.NoError(t, err)
+
+	entry, err := tree.FindEntry("dir/foo")
+	require.NoError(t, err)
+	assert.Equal(t, payload, entry.Hash)
+
+	_, err = tree.FindEntry("evil/foo")
+	assert.ErrorIs(t, err, ErrDirectoryNotFound)
+}
+
+func TestTreeFindEntryRefusesSubmoduleDescent(t *testing.T) {
+	t.Parallel()
+
+	st := memory.NewStorage()
+	payload := storeTestObject(t, st, plumbing.BlobObject, []byte("payload\n"))
+	subtree := storeTestTree(t, st, []TreeEntry{
+		{Name: "foo", Mode: filemode.Regular, Hash: payload},
+	})
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "sub", Mode: filemode.Submodule, Hash: subtree},
+	})
+
+	tree, err := GetTree(st, root)
+	require.NoError(t, err)
+
+	_, err = tree.FindEntry("sub/foo")
+	assert.ErrorIs(t, err, ErrDirectoryNotFound)
+}
+
+func TestTreeFilesSurfacesSlashBearingEntryName(t *testing.T) {
+	t.Parallel()
+
+	const (
+		entryName        = "evil"
+		slashBearingName = entryName + "/shadow"
+	)
+
+	st := memory.NewStorage()
+	link := storeTestObject(t, st, plumbing.BlobObject, []byte("/victim"))
+	payload := storeTestObject(t, st, plumbing.BlobObject, []byte("payload\n"))
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: entryName, Mode: filemode.Symlink, Hash: link},
+		{Name: slashBearingName, Mode: filemode.Regular, Hash: payload},
+	})
+
+	tree, err := GetTree(st, root)
+	require.NoError(t, err)
+
+	var names []string
+	require.NoError(t, tree.Files().ForEach(func(f *File) error {
+		names = append(names, f.Name)
+		return nil
+	}))
+	assert.Equal(t, []string{entryName, slashBearingName}, names)
+
+	assert.ErrorIs(t, tree.Validate(), ErrInvalidTree)
+}
+
+func TestTreeWalkerRestoresParentPathAfterSlashBearingDirectory(t *testing.T) {
+	t.Parallel()
+
+	st := memory.NewStorage()
+	blob := storeTestObject(t, st, plumbing.BlobObject, []byte("payload\n"))
+	leaf := storeTestTree(t, st, []TreeEntry{{Name: "child", Mode: filemode.Regular, Hash: blob}})
+	empty := storeTestTree(t, st, nil)
+	subtree := storeTestTree(t, st, []TreeEntry{
+		{Name: "c/d", Mode: filemode.Dir, Hash: leaf},
+		{Name: "empty/dir", Mode: filemode.Dir, Hash: empty},
+		{Name: "z", Mode: filemode.Regular, Hash: blob},
+	})
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "a/b", Mode: filemode.Dir, Hash: subtree},
+		{Name: "z", Mode: filemode.Regular, Hash: blob},
+	})
+
+	tree, err := GetTree(st, root)
+	require.NoError(t, err)
+
+	walker := NewTreeWalker(tree, true, nil)
+	defer walker.Close()
+
+	wantNames := []string{
+		"a/b",
+		"a/b/c/d",
+		"a/b/c/d/child",
+		"a/b/empty/dir",
+		"a/b/z",
+		"z",
+	}
+	for _, want := range wantNames {
+		name, _, err := walker.Next()
+		require.NoError(t, err)
+		assert.Equal(t, want, name)
+	}
+
+	_, _, err = walker.Next()
+	require.ErrorIs(t, err, io.EOF)
+
+	var names []string
+	require.NoError(t, tree.Files().ForEach(func(f *File) error {
+		names = append(names, f.Name)
+		return nil
+	}))
+	assert.Equal(t, []string{"a/b/c/d/child", "a/b/z", "z"}, names)
+}
+
+func TestTreeWalkerNextRejectsDirEntryPointingAtBlob(t *testing.T) {
+	t.Parallel()
+
+	st := memory.NewStorage()
+	blob := storeTestObject(t, st, plumbing.BlobObject, []byte("payload\n"))
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "evil", Mode: filemode.Dir, Hash: blob},
+		{Name: "later", Mode: filemode.Regular, Hash: blob},
+	})
+
+	tree, err := GetTree(st, root)
+	require.NoError(t, err)
+
+	w := NewTreeWalker(tree, true, nil)
+	defer w.Close()
+
+	_, _, err = w.Next()
+	require.ErrorIs(t, err, ErrInvalidTree)
+	assert.NotErrorIs(t, err, io.EOF)
+	assert.Contains(t, err.Error(), "blob")
+}
+
+type unreadableStorer struct {
+	storer.EncodedObjectStorer
+	err error
+}
+
+func (s unreadableStorer) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	if t == plumbing.AnyObject {
+		return nil, s.err
+	}
+	return s.EncodedObjectStorer.EncodedObject(t, h)
+}
+
+func TestSubtreeReadersPreserveDecoderError(t *testing.T) {
+	t.Parallel()
+
+	st := memory.NewStorage()
+	truncated := storeTestObject(t, st, plumbing.TreeObject, []byte("100644 foo\x00short"))
+	root := storeTestTree(t, st, []TreeEntry{{Name: "sub", Mode: filemode.Dir, Hash: truncated}})
+	probeErr := errors.New("untyped lookup failed")
+	tree, err := GetTree(unreadableStorer{EncodedObjectStorer: st, err: probeErr}, root)
+	require.NoError(t, err)
+
+	_, findErr := tree.FindEntry("sub/x")
+
+	walker := NewTreeWalker(tree, true, nil)
+	defer walker.Close()
+
+	_, _, walkErr := walker.Next()
+
+	for _, err := range []error{findErr, walkErr} {
+		assert.ErrorIs(t, err, ErrMalformedTree)
+		assert.NotErrorIs(t, err, probeErr)
+		assert.NotErrorIs(t, err, io.EOF)
+		assert.Contains(t, err.Error(), `entry "sub"`)
+	}
+}
+
+func TestTreeWalkerNextReportsUnreadableStore(t *testing.T) {
+	t.Parallel()
+
+	const missingObjectID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	st := memory.NewStorage()
+	absent := plumbing.NewHash(missingObjectID)
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "gone", Mode: filemode.Dir, Hash: absent},
+	})
+
+	damaged := errors.New("pack is damaged")
+	tree, err := GetTree(unreadableStorer{EncodedObjectStorer: st, err: damaged}, root)
+	require.NoError(t, err)
+
+	w := NewTreeWalker(tree, true, nil)
+	defer w.Close()
+
+	_, _, err = w.Next()
+	require.ErrorIs(t, err, damaged)
+	assert.NotErrorIs(t, err, io.EOF)
+}
+
+func TestTreeWalkerNextKeepsEOFOutOfTheChain(t *testing.T) {
+	t.Parallel()
+
+	const missingObjectID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	st := memory.NewStorage()
+	blob := storeTestObject(t, st, plumbing.BlobObject, []byte("payload\n"))
+	absent := plumbing.NewHash(missingObjectID)
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "gone", Mode: filemode.Dir, Hash: absent},
+		{Name: "later", Mode: filemode.Regular, Hash: blob},
+	})
+
+	tree, err := GetTree(unreadableStorer{EncodedObjectStorer: st, err: io.EOF}, root)
+	require.NoError(t, err)
+
+	w := NewTreeWalker(tree, true, nil)
+	defer w.Close()
+
+	name, _, err := w.Next()
+	require.Error(t, err)
+	assert.Equal(t, "gone", name)
+	assert.NotErrorIs(t, err, io.EOF)
+	assert.NotErrorIs(t, err, plumbing.ErrObjectNotFound)
+	assert.NotErrorIs(t, err, ErrInvalidTree)
+	assert.Contains(t, err.Error(), "EOF")
+}
+
+func TestTreeWalkerNextKeepsCausesJoinedWithEOF(t *testing.T) {
+	t.Parallel()
+
+	const missingObjectID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	st := memory.NewStorage()
+	absent := plumbing.NewHash(missingObjectID)
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "gone", Mode: filemode.Dir, Hash: absent},
+	})
+
+	// An alternate object directory that cannot be read reports both errors,
+	// as storage/filesystem does when no alternate holds the object.
+	joined := errors.Join(io.EOF, plumbing.ErrObjectNotFound)
+	tree, err := GetTree(unreadableStorer{EncodedObjectStorer: st, err: joined}, root)
+	require.NoError(t, err)
+
+	w := NewTreeWalker(tree, true, nil)
+	defer w.Close()
+
+	_, _, err = w.Next()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, plumbing.ErrObjectNotFound)
+	assert.NotErrorIs(t, err, io.EOF)
+	assert.Contains(t, err.Error(), "EOF")
+	assert.Contains(t, err.Error(), `entry "gone"`)
+}
+
+type promisorStorer struct {
+	storer.EncodedObjectStorer
+}
+
+func (promisorStorer) PromisorObjectPacks() ([]plumbing.Hash, error) {
+	const promisorPackID = "cccccccccccccccccccccccccccccccccccccccc"
+
+	return []plumbing.Hash{plumbing.NewHash(promisorPackID)}, nil
+}
+
+func TestTreeWalkerNextReportsAbsentSubtreeInPartialClone(t *testing.T) {
+	t.Parallel()
+
+	const missingObjectID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+	st := memory.NewStorage()
+	absent := plumbing.NewHash(missingObjectID)
+	root := storeTestTree(t, st, []TreeEntry{
+		{Name: "gone", Mode: filemode.Dir, Hash: absent},
+	})
+
+	tree, err := GetTree(promisorStorer{EncodedObjectStorer: st}, root)
+	require.NoError(t, err)
+
+	w := NewTreeWalker(tree, true, nil)
+	defer w.Close()
+
+	_, _, err = w.Next()
+	require.ErrorIs(t, err, plumbing.ErrObjectNotFound)
+	assert.NotErrorIs(t, err, io.EOF)
+	assert.NotErrorIs(t, err, ErrInvalidTree)
 }
