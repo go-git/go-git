@@ -21,6 +21,7 @@ import (
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/go-git/go-billy/v6/util"
 	fixtures "github.com/go-git/go-git-fixtures/v6"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
@@ -2859,4 +2860,51 @@ func TestFetchShallowSHA256(t *testing.T) {
 			require.Equal(t, []plumbing.Hash{head}, shallows)
 		})
 	}
+}
+
+// Push commands must spell the zero id in the repository's object format.
+// Git's receive-pack on a sha256 repository rejects a 40-hex zero id with
+// "protocol error: expected old/new/ref".
+func TestPushCommandsUseZeroIDOfObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	repo, err := Init(memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)),
+		WithWorkTree(memfs.New()), WithObjectFormat(formatcfg.SHA256))
+	require.NoError(t, err)
+	wt, err := repo.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "a", Email: "a@example.com", When: time.Unix(0, 0)}
+	commit, err := wt.Commit("c", &CommitOptions{Author: sig, Committer: sig, AllowEmptyCommits: true})
+	require.NoError(t, err)
+	tag, err := repo.CreateTag("v1", commit, &CreateTagOptions{Tagger: sig, Message: "v1"})
+	require.NoError(t, err)
+
+	localRefs := []*plumbing.Reference{
+		plumbing.NewHashReference("refs/heads/master", commit),
+		tag,
+	}
+	remoteRefs := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	require.NoError(t, remoteRefs.SetReference(plumbing.NewHashReference("refs/heads/gone", commit)))
+
+	r := NewRemote(repo.Storer, &config.RemoteConfig{Name: DefaultRemoteName, URLs: []string{"file:///unused"}})
+	var cmds []*packp.Command
+	refspecs := []config.RefSpec{
+		"refs/heads/master:refs/heads/master",
+		config.RefSpec(commit.String() + ":refs/heads/by-id"),
+	}
+	require.NoError(t, r.addReferencesToUpdate(refspecs, localRefs, remoteRefs, &cmds, false, nil))
+	require.NoError(t, r.addReachableTags(localRefs, remoteRefs, &cmds))
+	deletes := []config.RefSpec{":refs/heads/gone"}
+	require.NoError(t, r.addReferencesToUpdate(deletes, localRefs, remoteRefs, &cmds, false, nil))
+
+	zero := plumbing.ZeroID(formatcfg.SHA256)
+	got := map[plumbing.ReferenceName]*packp.Command{}
+	for _, cmd := range cmds {
+		got[cmd.Name] = cmd
+	}
+	require.Len(t, got, 4)
+	assert.Equal(t, zero, got["refs/heads/master"].Old)
+	assert.Equal(t, zero, got["refs/heads/by-id"].Old)
+	assert.Equal(t, zero, got["refs/tags/v1"].Old)
+	assert.Equal(t, zero, got["refs/heads/gone"].New)
 }
