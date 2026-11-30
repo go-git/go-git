@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 )
@@ -23,7 +24,7 @@ func TestBuildUpdateRequestsWithReportStatus(t *testing.T) {
 		},
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	upreq := buildUpdateRequests(caps, config.SHA1, req)
 	assert.True(t, upreq.Capabilities.Supports(capability.ReportStatus))
 	require.Len(t, upreq.Commands, 1)
 	assert.Equal(t, plumbing.ReferenceName("refs/heads/master"), upreq.Commands[0].Name)
@@ -39,7 +40,7 @@ func TestBuildUpdateRequestsWithoutReportStatus(t *testing.T) {
 		},
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	upreq := buildUpdateRequests(caps, config.SHA1, req)
 	assert.False(t, upreq.Capabilities.Supports(capability.ReportStatus))
 }
 
@@ -55,7 +56,7 @@ func TestBuildUpdateRequestsWithProgress(t *testing.T) {
 		Progress: &mockWriter{},
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	upreq := buildUpdateRequests(caps, config.SHA1, req)
 	assert.True(t, upreq.Capabilities.Supports(capability.Sideband64k))
 	assert.False(t, upreq.Capabilities.Supports(capability.Sideband))
 }
@@ -72,7 +73,7 @@ func TestBuildUpdateRequestsWithProgressFallback(t *testing.T) {
 		Progress: &mockWriter{},
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	upreq := buildUpdateRequests(caps, config.SHA1, req)
 	assert.False(t, upreq.Capabilities.Supports(capability.Sideband64k))
 	assert.True(t, upreq.Capabilities.Supports(capability.Sideband))
 }
@@ -90,7 +91,7 @@ func TestBuildUpdateRequestsWithQuiet(t *testing.T) {
 		Quiet: true,
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	upreq := buildUpdateRequests(caps, config.SHA1, req)
 	assert.True(t, upreq.Capabilities.Supports(capability.Quiet))
 }
 
@@ -106,7 +107,7 @@ func TestBuildUpdateRequestsWithAtomic(t *testing.T) {
 		Atomic: true,
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	upreq := buildUpdateRequests(caps, config.SHA1, req)
 	assert.True(t, upreq.Capabilities.Supports(capability.Atomic))
 }
 
@@ -121,7 +122,7 @@ func TestBuildUpdateRequestsWithAtomicNotSupported(t *testing.T) {
 		Atomic: true,
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	upreq := buildUpdateRequests(caps, config.SHA1, req)
 	assert.False(t, upreq.Capabilities.Supports(capability.Atomic))
 }
 
@@ -136,7 +137,7 @@ func TestBuildUpdateRequestsWithAgent(t *testing.T) {
 		},
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	upreq := buildUpdateRequests(caps, config.SHA1, req)
 	assert.True(t, upreq.Capabilities.Supports(capability.Agent))
 }
 

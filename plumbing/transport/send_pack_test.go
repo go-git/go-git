@@ -9,10 +9,14 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
+	"github.com/go-git/go-git/v6/storage/memory"
 )
 
 func TestSendPackWithReportStatus(t *testing.T) {
@@ -238,4 +242,105 @@ type errorReader struct {
 
 func (r *errorReader) Read(_ []byte) (int, error) {
 	return 0, r.err
+}
+
+func TestSendPackObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	sha256Hash := plumbing.NewHash(strings.Repeat("01", 32))
+	newRequest := func() *PushRequest {
+		return &PushRequest{
+			Commands: []*packp.Command{
+				{Name: "refs/heads/master", Old: plumbing.ZeroHash, New: sha256Hash},
+			},
+			Packfile: io.NopCloser(&bytes.Buffer{}),
+		}
+	}
+	advertising := func(formats ...string) capability.List {
+		var caps capability.List
+		for _, f := range formats {
+			caps.Add(capability.ObjectFormat, f)
+		}
+		return caps
+	}
+
+	t.Run("sha256 repository echoes the advertised object-format", func(t *testing.T) {
+		t.Parallel()
+		st := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+		writer := newMockWriteCloser(nil)
+
+		err := SendPack(context.Background(), st, advertising("sha256"), writer, io.NopCloser(&bytes.Buffer{}), newRequest())
+		require.NoError(t, err)
+		assert.Contains(t, writer.writeBuf.String(), "object-format=sha256")
+	})
+
+	t.Run("any advertised value may match", func(t *testing.T) {
+		t.Parallel()
+		st := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+		writer := newMockWriteCloser(nil)
+
+		err := SendPack(context.Background(), st, advertising("sha1", "sha256"), writer, io.NopCloser(&bytes.Buffer{}), newRequest())
+		require.NoError(t, err)
+		assert.Contains(t, writer.writeBuf.String(), "object-format=sha256")
+	})
+
+	t.Run("sha256 repository is rejected by a sha1 server", func(t *testing.T) {
+		t.Parallel()
+		st := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+		writer := newMockWriteCloser(nil)
+
+		err := SendPack(context.Background(), st, advertising("sha1"), writer, io.NopCloser(&bytes.Buffer{}), newRequest())
+		require.ErrorContains(t, err, "does not support this repository's hash algorithm")
+		assert.Empty(t, writer.writeBuf.Bytes())
+	})
+
+	t.Run("storer without config pushes as sha1", func(t *testing.T) {
+		t.Parallel()
+		st := nilConfigStorer{memory.NewStorage()}
+		writer := newMockWriteCloser(nil)
+		req := &PushRequest{
+			Commands: []*packp.Command{
+				{Name: "refs/heads/master", Old: plumbing.ZeroHash, New: plumbing.NewHash(strings.Repeat("01", 20))},
+			},
+			Packfile: io.NopCloser(&bytes.Buffer{}),
+		}
+
+		err := SendPack(context.Background(), st, advertising("sha1"), writer, io.NopCloser(&bytes.Buffer{}), req)
+		require.NoError(t, err)
+		assert.Contains(t, writer.writeBuf.String(), "object-format=sha1")
+	})
+
+	// A server that advertises no object-format only speaks sha1.
+	t.Run("sha256 repository is rejected without an advertisement", func(t *testing.T) {
+		t.Parallel()
+		st := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+		writer := newMockWriteCloser(nil)
+
+		err := SendPack(context.Background(), st, capability.List{}, writer, io.NopCloser(&bytes.Buffer{}), newRequest())
+		require.ErrorContains(t, err, "does not support this repository's hash algorithm")
+		assert.Empty(t, writer.writeBuf.Bytes())
+	})
+
+	t.Run("sha1 repository omits object-format without an advertisement", func(t *testing.T) {
+		t.Parallel()
+		writer := newMockWriteCloser(nil)
+		req := &PushRequest{
+			Commands: []*packp.Command{
+				{Name: "refs/heads/master", Old: plumbing.ZeroHash, New: plumbing.NewHash("0123456789012345678901234567890123456789")},
+			},
+			Packfile: io.NopCloser(&bytes.Buffer{}),
+		}
+
+		err := SendPack(context.Background(), memory.NewStorage(), capability.List{}, writer, io.NopCloser(&bytes.Buffer{}), req)
+		require.NoError(t, err)
+		assert.NotContains(t, writer.writeBuf.String(), "object-format")
+	})
+}
+
+type nilConfigStorer struct {
+	*memory.Storage
+}
+
+func (nilConfigStorer) Config() (*config.Config, error) {
+	return nil, nil
 }

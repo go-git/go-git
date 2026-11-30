@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
+	"github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp/sideband"
@@ -16,7 +18,7 @@ import (
 // SendPack sends a packfile to a remote server.
 func SendPack(
 	ctx context.Context,
-	_ storage.Storer,
+	st storage.Storer,
 	caps capability.List,
 	writer io.WriteCloser,
 	reader io.ReadCloser,
@@ -40,7 +42,12 @@ func SendPack(
 		return fmt.Errorf("packfile is required for push request with new objects")
 	}
 
-	upreq := buildUpdateRequests(caps, req)
+	format, err := pushObjectFormat(st, caps)
+	if err != nil {
+		return err
+	}
+
+	upreq := buildUpdateRequests(caps, format, req)
 	if err := upreq.Encode(writer); err != nil {
 		return err
 	}
@@ -121,7 +128,33 @@ func SendPack(
 	return reportError
 }
 
-func buildUpdateRequests(caps capability.List, req *PushRequest) *packp.UpdateRequests {
+// pushObjectFormat returns the repository's object format after checking that
+// the server accepts it, as Git's send-pack does before sending any command.
+// A server that advertises no object-format only speaks sha1. Any of the
+// advertised values may match.
+func pushObjectFormat(st storage.Storer, caps capability.List) (config.ObjectFormat, error) {
+	format := config.SHA1
+	if st != nil {
+		cfg, err := st.Config()
+		if err != nil {
+			return config.UnsetObjectFormat, fmt.Errorf("reading object format: %w", err)
+		}
+		if cfg != nil && cfg.Extensions.ObjectFormat != config.UnsetObjectFormat {
+			format = cfg.Extensions.ObjectFormat
+		}
+	}
+
+	advertised := caps.Get(capability.ObjectFormat)
+	if !caps.Supports(capability.ObjectFormat) {
+		advertised = []string{config.SHA1.String()}
+	}
+	if !slices.Contains(advertised, format.String()) {
+		return config.UnsetObjectFormat, fmt.Errorf("the receiving end does not support this repository's hash algorithm %q", format)
+	}
+	return format, nil
+}
+
+func buildUpdateRequests(caps capability.List, format config.ObjectFormat, req *PushRequest) *packp.UpdateRequests {
 	upreq := &packp.UpdateRequests{}
 
 	if caps.Supports(capability.ReportStatus) {
@@ -142,6 +175,9 @@ func buildUpdateRequests(caps capability.List, req *PushRequest) *packp.UpdateRe
 	}
 	if len(req.Options) > 0 && caps.Supports(capability.PushOptions) {
 		upreq.Capabilities.Set(capability.PushOptions)
+	}
+	if caps.Supports(capability.ObjectFormat) {
+		upreq.Capabilities.Set(capability.ObjectFormat, format.String())
 	}
 	if caps.Supports(capability.Agent) {
 		upreq.Capabilities.Set(capability.Agent, capability.DefaultAgent())
