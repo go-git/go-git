@@ -92,7 +92,7 @@ func (c *CommandRequest) Decode(r io.Reader) error {
 	c.Command = string(line[len(prefix):])
 
 	// Read capabilities until delim-pkt.
-	length, err = DecodeListV2(r, &c.Capabilities)
+	length, err = decodeListV2(r, &c.Capabilities, false)
 	if err != nil {
 		return err
 	}

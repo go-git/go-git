@@ -34,8 +34,16 @@ func EncodeListV2(w io.Writer, l *capability.List) error {
 // reads pkt-lines until flush-pkt, delim-pkt, or EOF, appending each parsed
 // capability to the list. It returns the terminating packet length
 // (pktline.Flush, pktline.Delim, or pktline.ResponseEnd) so the caller knows
-// what terminated the capability list.
+// what terminated the capability list. Values are split on spaces, as in a
+// server's advertisement such as fetch=shallow filter.
 func DecodeListV2(r io.Reader, l *capability.List) (int, error) {
+	return decodeListV2(r, l, true)
+}
+
+// decodeListV2 implements DecodeListV2. With split false, each value is kept
+// whole, even when empty, as Git's serve.c reads a command request's
+// capability lines.
+func decodeListV2(r io.Reader, l *capability.List, split bool) (int, error) {
 	for {
 		length, line, err := pktline.ReadLine(r)
 		if err != nil {
@@ -55,14 +63,17 @@ func DecodeListV2(r io.Reader, l *capability.List) (int, error) {
 		}
 
 		key, value, hasValue := strings.Cut(string(line), "=")
-		if hasValue {
+		switch {
+		case !hasValue:
+			l.Add(key)
+		case !split:
+			l.Add(key, value)
+		default:
 			for v := range strings.SplitSeq(value, " ") {
 				if v != "" {
 					l.Add(key, v)
 				}
 			}
-		} else {
-			l.Add(key)
 		}
 	}
 }
