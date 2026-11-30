@@ -14,6 +14,7 @@ import (
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/reference"
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/object"
@@ -498,6 +499,10 @@ func serveUploadPackV2(ctx context.Context, st storage.Storer, rd *bufio.Reader,
 
 		if err := req.Decode(rd); err != nil {
 			return fmt.Errorf("decoding %s request: %w", cmd, err)
+		}
+
+		if err := checkCommandObjectFormat(req.Capabilities, objectFormat(st)); err != nil {
+			return err
 		}
 
 		switch cmd {
@@ -1601,4 +1606,25 @@ func peelToCommit(st storage.Storer, h plumbing.Hash) (*object.Commit, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// checkCommandObjectFormat refuses a v2 command whose object-format differs
+// from the repository's. Per gitprotocol-v2(5), a client that sends none uses
+// SHA-1, and the format it sends must be one the server supports.
+func checkCommandObjectFormat(caps capability.List, repo formatcfg.ObjectFormat) error {
+	client := formatcfg.SHA1
+	if caps.Supports(capability.ObjectFormat) {
+		v := caps.Get(capability.ObjectFormat)
+		if len(v) == 0 {
+			return errors.New("object-format requires a value")
+		}
+		client = formatcfg.ObjectFormat(v[0])
+		if client != formatcfg.SHA1 && client != formatcfg.SHA256 {
+			return fmt.Errorf("object format %q is not supported", v[0])
+		}
+	}
+	if client != repo {
+		return fmt.Errorf("client object format %q does not match repository object format %q", client, repo)
+	}
+	return nil
 }
