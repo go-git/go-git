@@ -3,7 +3,7 @@ package convert
 import (
 	"io"
 
-	"github.com/go-git/go-git/v6/utils/sync"
+	"github.com/go-git/go-git/v6/internal/sync"
 )
 
 // Stat holds statistics about the content being analyzed.
