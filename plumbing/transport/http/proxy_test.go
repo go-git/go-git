@@ -6,10 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"strings"
 	"sync/atomic"
 
-	"github.com/elazarl/goproxy"
 	fixtures "github.com/go-git/go-git-fixtures/v4"
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/http/internal/test"
@@ -28,9 +26,7 @@ var proxiedRequests int32
 
 func (s *ProxySuite) TestAdvertisedReferences(c *C) {
 	s.u.SetUpTest(c)
-	proxy := goproxy.NewProxyHttpServer()
-	proxy.Verbose = true
-	setupHTTPProxy(proxy, &proxiedRequests)
+	proxy := test.NewTestProxy(&proxiedRequests)
 	httpListener, err := net.Listen("tcp", ":0")
 	c.Assert(err, IsNil)
 	defer httpListener.Close()
@@ -63,7 +59,6 @@ func (s *ProxySuite) TestAdvertisedReferences(c *C) {
 	c.Assert(proxyUsed, Equals, true)
 
 	atomic.StoreInt32(&proxiedRequests, 0)
-	test.SetupHTTPSProxy(proxy, &proxiedRequests)
 	httpsListener, err := net.Listen("tcp", ":0")
 	c.Assert(err, IsNil)
 	defer httpsListener.Close()
@@ -99,21 +94,4 @@ func (s *ProxySuite) TestAdvertisedReferences(c *C) {
 	c.Assert(info, NotNil)
 	proxyUsed = atomic.LoadInt32(&proxiedRequests) > 0
 	c.Assert(proxyUsed, Equals, true)
-}
-
-func setupHTTPProxy(proxy *goproxy.ProxyHttpServer, proxiedRequests *int32) {
-	// The request is being forwarded to the local test git server in this handler.
-	var proxyHandler goproxy.FuncReqHandler = func(req *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
-		if strings.Contains(req.Host, "localhost") {
-			user, pass, _ := test.ParseBasicAuth(req.Header.Get("Proxy-Authorization"))
-			if user != "user" || pass != "pass" {
-				return req, goproxy.NewResponse(req, goproxy.ContentTypeText, http.StatusUnauthorized, "")
-			}
-			atomic.AddInt32(proxiedRequests, 1)
-			return req, nil
-		}
-		// Reject if it isn't our request.
-		return req, goproxy.NewResponse(req, goproxy.ContentTypeText, http.StatusForbidden, "")
-	}
-	proxy.OnRequest().Do(proxyHandler)
 }

@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/elazarl/goproxy"
-
 	"github.com/go-git/go-git/v5/plumbing/transport"
 	"github.com/go-git/go-git/v5/plumbing/transport/http"
 
@@ -31,9 +29,7 @@ var proxiedRequests int32
 // Its located in a separate package because golang caches the value
 // of proxy env vars leading to misleading/unexpected test results.
 func (s *ProxySuite) TestAdvertisedReferences(c *C) {
-	proxy := goproxy.NewProxyHttpServer()
-	proxy.Verbose = true
-	SetupHTTPSProxy(proxy, &proxiedRequests)
+	proxy := NewTestProxy(&proxiedRequests)
 	httpsListener, err := net.Listen("tcp", ":0")
 	c.Assert(err, IsNil)
 	defer httpsListener.Close()
