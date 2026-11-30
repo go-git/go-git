@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/storer"
@@ -373,5 +375,26 @@ func TestAdvertisementsSkipFilesystemSymlinkLoops(t *testing.T) {
 	for _, out := range []string{v0.String(), v2.String()} {
 		assert.Contains(t, out, "refs/heads/main")
 		assert.NotContains(t, out, "refs/heads/alias")
+	}
+}
+
+func TestAdvertiseRefsObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	for _, service := range []string{UploadPackService, ReceivePackService} {
+		t.Run(service, func(t *testing.T) {
+			t.Parallel()
+			st := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+
+			var buf bytes.Buffer
+			require.NoError(t, AdvertiseRefs(
+				context.Background(), st, ioutil.WriteNopCloser(&buf),
+				service, false, protocol.V0,
+			))
+
+			out := buf.String()
+			assert.Contains(t, out, strings.Repeat("0", 64)+" capabilities^{}\x00")
+			assert.Contains(t, out, "object-format=sha256")
+		})
 	}
 }

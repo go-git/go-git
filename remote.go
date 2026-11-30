@@ -335,7 +335,11 @@ func (r *Remote) addReachableTags(localRefs []*plumbing.Reference, remoteRefs st
 			}
 
 			if isAncestor, err := tagCommit.IsAncestor(c); err == nil && isAncestor {
-				*cmds = append(*cmds, &packp.Command{Name: tag.Name(), New: tag.Hash()})
+				*cmds = append(*cmds, &packp.Command{
+					Name: tag.Name(),
+					Old:  plumbing.ZeroID(tag.Hash().Format()),
+					New:  tag.Hash(),
+				})
 			}
 		}
 	}
@@ -937,7 +941,7 @@ func (r *Remote) deleteReferences(rs config.RefSpec,
 		cmd := &packp.Command{
 			Name: ref.Name(),
 			Old:  ref.Hash(),
-			New:  plumbing.ZeroHash,
+			New:  plumbing.ZeroID(ref.Hash().Format()),
 		}
 		*cmds = append(*cmds, cmd)
 		return nil
@@ -954,7 +958,7 @@ func (r *Remote) addObject(rs config.RefSpec,
 
 	cmd := &packp.Command{
 		Name: rs.Dst(""),
-		Old:  plumbing.ZeroHash,
+		Old:  plumbing.ZeroID(localObject.Format()),
 		New:  localObject,
 	}
 	remoteRef, err := remoteRefs.Reference(cmd.Name)
@@ -998,7 +1002,7 @@ func (r *Remote) addReferenceIfRefSpecMatches(rs config.RefSpec,
 
 	cmd := &packp.Command{
 		Name: rs.Dst(localRef.Name()),
-		Old:  plumbing.ZeroHash,
+		Old:  plumbing.ZeroID(localRef.Hash().Format()),
 		New:  localRef.Hash(),
 	}
 

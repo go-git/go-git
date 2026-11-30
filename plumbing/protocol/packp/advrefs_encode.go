@@ -7,8 +7,10 @@ import (
 	"strings"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
+	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 )
 
 // Encode writes the AdvRefs encoding to a writer.
@@ -33,9 +35,14 @@ func (a *AdvRefs) Encode(w io.Writer) error {
 	// Write first line: hash SP refname NUL capabilities
 	caps := a.Capabilities.String()
 	if firstName == "" {
-		// No refs: zero-id capabilities^{}
+		// No refs: zero-id capabilities^{}. The zero id is spelled in the
+		// advertised object format, which clients use to parse the line.
+		var format config.ObjectFormat
+		if v := a.Capabilities.Get(capability.ObjectFormat); len(v) > 0 {
+			format = config.ObjectFormat(v[0])
+		}
 		firstLine := fmt.Sprintf("%s %s\x00%s\n",
-			plumbing.ZeroHash.String(), "capabilities^{}", caps)
+			plumbing.ZeroID(format).String(), "capabilities^{}", caps)
 		if _, err := pktline.WriteString(w, firstLine); err != nil {
 			return err
 		}

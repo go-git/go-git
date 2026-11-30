@@ -80,8 +80,8 @@ func AdvertiseRefs(
 		ar.Capabilities.Set(capability.Sideband)
 		ar.Capabilities.Set(capability.NoProgress)
 		ar.Capabilities.Set(capability.Shallow)
-		ar.Capabilities.Set(capability.ObjectFormat, objectFormat(st).String())
 	}
+	ar.Capabilities.Set(capability.ObjectFormat, objectFormat(st).String())
 
 	// Set references
 	if err := addReferences(st, ar, !forPush); err != nil {
