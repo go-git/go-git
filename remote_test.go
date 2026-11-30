@@ -2908,3 +2908,36 @@ func TestPushCommandsUseZeroIDOfObjectFormat(t *testing.T) {
 	assert.Equal(t, zero, got["refs/tags/v1"].Old)
 	assert.Equal(t, zero, got["refs/heads/gone"].New)
 }
+
+func TestPushSHA256ToFileRemote(t *testing.T) {
+	t.Parallel()
+
+	remotePath := t.TempDir()
+	_, err := PlainInit(remotePath, true, WithObjectFormat(formatcfg.SHA256))
+	require.NoError(t, err)
+
+	repo, err := Init(memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)),
+		WithWorkTree(memfs.New()), WithObjectFormat(formatcfg.SHA256))
+	require.NoError(t, err)
+	_, err = repo.CreateRemote(&config.RemoteConfig{Name: DefaultRemoteName, URLs: []string{"file://" + remotePath}})
+	require.NoError(t, err)
+
+	wt, err := repo.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "a", Email: "a@example.com", When: time.Unix(0, 0)}
+	refspecs := []config.RefSpec{"refs/heads/master:refs/heads/master"}
+
+	// The first push goes to an empty remote, whose advertisement carries
+	// only the capabilities^{} line. The second updates an existing ref.
+	for range 2 {
+		commit, err := wt.Commit("c", &CommitOptions{Author: sig, Committer: sig, AllowEmptyCommits: true})
+		require.NoError(t, err)
+		require.NoError(t, repo.Push(&PushOptions{RefSpecs: refspecs}))
+
+		remote, err := PlainOpen(remotePath)
+		require.NoError(t, err)
+		ref, err := remote.Reference("refs/heads/master", false)
+		require.NoError(t, err)
+		assert.Equal(t, commit, ref.Hash())
+	}
+}
