@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-git/go-git/v6/internal/pathutil"
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
@@ -166,6 +167,10 @@ func ReceivePack(
 
 	updreq := &packp.UpdateRequests{}
 	if err := updreq.Decode(rd); err != nil {
+		return err
+	}
+
+	if err := checkUpdateRequestsFormat(st, updreq); err != nil {
 		return err
 	}
 
@@ -585,4 +590,44 @@ func updateReferences(st storage.Storer, req *packp.UpdateRequests, cmdStatus ma
 			setStatus(cmdStatus, firstErr, cmd.Name, err)
 		}
 	}
+}
+
+// checkUpdateRequestsFormat refuses a request whose object format differs from
+// the repository's. A client that sends no object-format uses SHA-1, as
+// gitprotocol-capabilities(5) specifies. An id of the other length is a
+// malformed command, not an update or a delete.
+//
+// Git reads object-format from the first command line, so a request with no
+// commands is not checked.
+func checkUpdateRequestsFormat(st storage.Storer, req *packp.UpdateRequests) error {
+	if len(req.Commands) == 0 {
+		return nil
+	}
+
+	repo, err := repositoryObjectFormat(st)
+	if err != nil {
+		return err
+	}
+
+	client := formatcfg.SHA1
+	if req.Capabilities.Supports(capability.ObjectFormat) {
+		v := req.Capabilities.Get(capability.ObjectFormat)
+		if len(v) == 0 {
+			return fmt.Errorf("%w: object-format requires a value", ErrObjectFormatMismatch)
+		}
+		client = formatcfg.ObjectFormat(v[0])
+	}
+	if client != repo {
+		return fmt.Errorf("%w: client %q, repository %q", ErrObjectFormatMismatch, client, repo)
+	}
+
+	for _, cmd := range req.Commands {
+		for _, id := range []plumbing.ObjectID{cmd.Old, cmd.New} {
+			if id.Format() != repo {
+				return fmt.Errorf("%w: %s id for %s in a %s repository", ErrObjectFormatMismatch, id.Format(), cmd.Name, repo)
+			}
+		}
+	}
+
+	return nil
 }
