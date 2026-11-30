@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -431,26 +429,7 @@ func TestGetShallowCommitsFollowsMergesAlongShortestPaths(t *testing.T) {
 // and is reported in the skip message.
 func requireGitAtLeast(t testing.TB, wantMajor, wantMinor int, reason string) {
 	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git CLI not found in PATH")
-	}
-	out, err := gitenv.Command("git", "version").Output()
-	if err != nil {
-		t.Skipf("cannot run git version: %v", err)
-	}
-	fields := strings.Fields(string(out)) // e.g. "git version 2.39.2"
-	if len(fields) < 3 {
-		t.Skipf("cannot parse git version %q", out)
-	}
-	parts := strings.SplitN(fields[2], ".", 3)
-	major, errMajor := strconv.Atoi(parts[0])
-	minor := 0
-	if len(parts) > 1 {
-		minor, _ = strconv.Atoi(parts[1])
-	}
-	if errMajor != nil || major < wantMajor || (major == wantMajor && minor < wantMinor) {
-		t.Skipf("git %s predates %s (need >= %d.%d)", fields[2], reason, wantMajor, wantMinor)
-	}
+	gitenv.RequireAtLeast(t, wantMajor, wantMinor, reason)
 }
 
 func TestUploadPackV2DeepenBeyondHistoryMatchesCanonicalShallowInfo(t *testing.T) {
