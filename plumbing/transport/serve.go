@@ -25,6 +25,11 @@ var ErrUpdateReference = errors.New("failed to update ref")
 // to touch: one that is not under refs/, or one whose name is malformed.
 var ErrFunnyRefname = errors.New("funny refname")
 
+// ErrObjectFormatMismatch is returned when a request uses an object format
+// other than the repository's, either in its object-format capability or in
+// the length of an object id it sends.
+var ErrObjectFormatMismatch = errors.New("object format mismatch")
+
 // ErrDuplicateRefname is reported for every command of a push whose command
 // list updates one reference more than once.
 var ErrDuplicateRefname = errors.New("multiple updates for ref not allowed")
@@ -163,17 +168,32 @@ func serverV2Capabilities(st storage.Storer) capability.List {
 	return caps
 }
 
-// objectFormat returns the repository's configured object format, defaulting to
-// the package default when the config is missing or unset.
+// objectFormat returns the repository's object format for an advertisement,
+// defaulting to the package default when the config cannot be read.
 func objectFormat(st storage.Storer) config.ObjectFormat {
-	cfg, err := st.Config()
-	if err != nil || cfg == nil {
+	f, err := repositoryObjectFormat(st)
+	if err != nil {
 		return config.DefaultObjectFormat
+	}
+	return f
+}
+
+// repositoryObjectFormat returns the repository's object format. It defaults
+// to the package default only when the config was read and leaves the format
+// unset. A request guard must not guess the format of a repository whose
+// config it cannot read.
+func repositoryObjectFormat(st storage.Storer) (config.ObjectFormat, error) {
+	cfg, err := st.Config()
+	if err != nil {
+		return config.UnsetObjectFormat, fmt.Errorf("reading repository object format: %w", err)
+	}
+	if cfg == nil {
+		return config.UnsetObjectFormat, errors.New("reading repository object format: missing config")
 	}
 	if cfg.Extensions.ObjectFormat == config.UnsetObjectFormat {
-		return config.DefaultObjectFormat
+		return config.DefaultObjectFormat, nil
 	}
-	return cfg.Extensions.ObjectFormat
+	return cfg.Extensions.ObjectFormat, nil
 }
 
 // advertisable reports whether a reference name may be put on the wire.
