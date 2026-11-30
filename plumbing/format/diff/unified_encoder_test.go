@@ -1000,6 +1000,149 @@ index 0adddcde4fd38042c354518351820eb06c417c82..d39ae38aad7ba9447b5e7998b2e4714f
 		" T\n" +
 		color.Red + "-U" + color.Reset + "\n" +
 		" V\n",
+}, {
+	patch: testPatch{
+		filePatches: []testFilePatch{{
+			from: &testFile{
+				mode: filemode.Regular,
+				path: "main.c",
+				seed: "int main(int argc, char *argv[])\n{\n  return EXIT_SUCCESS;\n}\n",
+			},
+			to: &testFile{
+				mode: filemode.Regular,
+				path: "main.c",
+				seed: "int main(int argc, char *argv[])\n{\n        // hello\n  return EXIT_SUCCESS;\n}\n",
+			},
+			chunks: []testChunk{{
+				content: "int main(int argc, char *argv[])\n{\n",
+				op:      Equal,
+			}, {
+				content: "        // hello\n",
+				op:      Add,
+			}, {
+				content: "  return EXIT_SUCCESS;\n}\n",
+				op:      Equal,
+			}},
+		}},
+	},
+	desc:    "hunk header names the enclosing function, not the line above",
+	context: 0,
+	diff: `diff --git a/main.c b/main.c
+index f52641048bff3af77a28cca09457191a5dae1287..e35d226c0edc979155a0b749508bfbc03696b8e2 100644
+--- a/main.c
++++ b/main.c
+@@ -2,0 +3 @@ int main(int argc, char *argv[])
++        // hello
+`,
+}, {
+	patch: testPatch{
+		filePatches: []testFilePatch{{
+			from: &testFile{
+				mode: filemode.Regular,
+				path: "b.c",
+				seed: "func first(void)\n{\n    a = 1;\n    b = 2;\n    c = 3;\n    d = 4;\n    e = 5;\n}\n",
+			},
+			to: &testFile{
+				mode: filemode.Regular,
+				path: "b.c",
+				seed: "func first(void)\n{\n    a = 1;\n    // one\n    b = 2;\n    c = 3;\n    d = 4;\n    e = 5;\n    // two\n}\n",
+			},
+			chunks: []testChunk{{
+				content: "func first(void)\n{\n    a = 1;\n",
+				op:      Equal,
+			}, {
+				content: "    // one\n",
+				op:      Add,
+			}, {
+				content: "    b = 2;\n    c = 3;\n    d = 4;\n    e = 5;\n",
+				op:      Equal,
+			}, {
+				content: "    // two\n",
+				op:      Add,
+			}, {
+				content: "}\n",
+				op:      Equal,
+			}},
+		}},
+	},
+	desc:    "later hunks keep the function found before the previous hunk",
+	context: 0,
+	diff: `diff --git a/b.c b/b.c
+index f106577b2f9ff274b4bd5d6f6c7fad01418a75bb..f2063e04ab0a6d6396929e4dbc2b287cad89ee64 100644
+--- a/b.c
++++ b/b.c
+@@ -3,0 +4 @@ func first(void)
++    // one
+@@ -7,0 +9 @@ func first(void)
++    // two
+`,
+}, {
+	patch: testPatch{
+		filePatches: []testFilePatch{{
+			from: &testFile{
+				mode: filemode.Regular,
+				path: "c.c",
+				seed: "func trailing(void)   \n{\n    x = 1;\n}\n",
+			},
+			to: &testFile{
+				mode: filemode.Regular,
+				path: "c.c",
+				seed: "func trailing(void)   \n{\n    x = 1;\n    // z\n}\n",
+			},
+			chunks: []testChunk{{
+				content: "func trailing(void)   \n{\n    x = 1;\n",
+				op:      Equal,
+			}, {
+				content: "    // z\n",
+				op:      Add,
+			}, {
+				content: "}\n",
+				op:      Equal,
+			}},
+		}},
+	},
+	desc:    "function line loses its trailing whitespace",
+	context: 0,
+	diff: `diff --git a/c.c b/c.c
+index a581cc7c239643f1106dac49520c93cda9dfe3d3..62ae37e9a34e6623b86d4ceeee6c96e7b29c7aa9 100644
+--- a/c.c
++++ b/c.c
+@@ -3,0 +4 @@ func trailing(void)
++    // z
+`,
+}, {
+	patch: testPatch{
+		filePatches: []testFilePatch{{
+			from: &testFile{
+				mode: filemode.Regular,
+				path: "d.c",
+				seed: "func " + strings.Repeat("a", 100) + "(void)\n{\n    x = 1;\n}\n",
+			},
+			to: &testFile{
+				mode: filemode.Regular,
+				path: "d.c",
+				seed: "func " + strings.Repeat("a", 100) + "(void)\n{\n    x = 1;\n    // z\n}\n",
+			},
+			chunks: []testChunk{{
+				content: "func " + strings.Repeat("a", 100) + "(void)\n{\n    x = 1;\n",
+				op:      Equal,
+			}, {
+				content: "    // z\n",
+				op:      Add,
+			}, {
+				content: "}\n",
+				op:      Equal,
+			}},
+		}},
+	},
+	desc:    "function line is truncated to the width git uses",
+	context: 0,
+	diff: "diff --git a/d.c b/d.c\n" +
+		"index 69d94b680b84e3c00d86a5abf9e39a34c2186c6f..fb32a42b21acf4a341e885bc845f1f8aa7bd8bb2 100644\n" +
+		"--- a/d.c\n" +
+		"+++ b/d.c\n" +
+		"@@ -3,0 +4 @@ func " + strings.Repeat("a", 75) + "\n" +
+		"+    // z\n",
 }}
 
 type testPatch struct {

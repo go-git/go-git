@@ -179,6 +179,7 @@ type hunksGenerator struct {
 	current                     *hunk
 	hunks                       []*hunk
 	beforeContext, afterContext []string
+	lastFuncName                string
 }
 
 func newHunksGenerator(chunks []Chunk, ctxLines int) *hunksGenerator {
@@ -231,12 +232,18 @@ func (g *hunksGenerator) processHunk(i int, op Operation) {
 	var ctxPrefix string
 	linesBefore := len(g.beforeContext)
 	if linesBefore > g.ctxLines {
-		ctxPrefix = g.beforeContext[linesBefore-g.ctxLines-1]
+		ctxPrefix = funcName(g.beforeContext[:linesBefore-g.ctxLines])
+		if ctxPrefix == "" {
+			ctxPrefix = g.lastFuncName
+		} else {
+			g.lastFuncName = ctxPrefix
+		}
+
 		g.beforeContext = g.beforeContext[linesBefore-g.ctxLines:]
 		linesBefore = g.ctxLines
 	}
 
-	g.current = &hunk{ctxPrefix: strings.TrimSuffix(ctxPrefix, "\n")}
+	g.current = &hunk{ctxPrefix: ctxPrefix}
 	g.current.AddOp(Equal, g.beforeContext...)
 
 	switch op {
@@ -247,6 +254,41 @@ func (g *hunksGenerator) processHunk(i int, op Operation) {
 	}
 
 	g.beforeContext = nil
+}
+
+// gitFuncNameWidth is how many bytes of the function line Git keeps for a
+// hunk header, the size of `func_line.buf` in xdiff/xemit.c.
+const gitFuncNameWidth = 80
+
+// funcName returns the function context for a hunk header. Git walks the
+// lines preceding the hunk backwards and takes the first one that could
+// begin an identifier, so the header names the enclosing function rather
+// than whichever line happens to sit above the hunk. The test is on bytes,
+// matching `isalpha` in the C locale, so a line opening with a multibyte
+// letter is not a candidate for Git either. See `def_ff` and
+// `get_func_line` in xdiff/xemit.c.
+func funcName(lines []string) string {
+	for _, line := range slices.Backward(lines) {
+		line = strings.TrimSuffix(line, "\n")
+		if line == "" {
+			continue
+		}
+
+		c := line[0]
+		identifierStart := c == '_' || c == '$' ||
+			('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+		if !identifierStart {
+			continue
+		}
+
+		if len(line) > gitFuncNameWidth {
+			line = line[:gitFuncNameWidth]
+		}
+
+		return strings.TrimRight(line, " \t\v\f\r")
+	}
+
+	return ""
 }
 
 // addLineNumbers obtains the line numbers in a new chunk.
