@@ -3,19 +3,24 @@ package transport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	fixtures "github.com/go-git/go-git-fixtures/v6"
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
+	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/storage/filesystem"
+	"github.com/go-git/go-git/v6/storage/memory"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
@@ -344,4 +349,133 @@ func TestUploadPackV2FetchNotReadyContinuesNegotiation(t *testing.T) {
 	require.Contains(t, out, "NAK")
 	require.NotContains(t, out, "ready")
 	require.NotContains(t, out, "packfile")
+}
+
+func TestUploadPackV2ObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		repoFormat formatcfg.ObjectFormat
+		headers    []string
+		wantErr    string
+	}{
+		{name: "sha256 repository accepts sha256 client", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha256"}},
+		{name: "sha1 repository accepts client without object-format", repoFormat: formatcfg.SHA1},
+		{name: "last of several object-format lines is used", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha1", "object-format=sha256"}},
+		{name: "sha256 repository refuses client without object-format", repoFormat: formatcfg.SHA256, wantErr: `client "sha1", repository "sha256"`},
+		{name: "sha256 repository refuses sha1 client", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha1"}, wantErr: `client "sha1", repository "sha256"`},
+		{name: "sha1 repository refuses sha256 client", repoFormat: formatcfg.SHA1, headers: []string{"object-format=sha256"}, wantErr: `client "sha256", repository "sha1"`},
+		{name: "valueless object-format", repoFormat: formatcfg.SHA1, headers: []string{"object-format"}, wantErr: "object-format requires a value"},
+		{name: "empty object-format", repoFormat: formatcfg.SHA1, headers: []string{"object-format="}, wantErr: `object format "" is not supported`},
+		{name: "unknown object format", repoFormat: formatcfg.SHA1, headers: []string{"object-format=md5"}, wantErr: `object format "md5" is not supported`},
+		{name: "two formats on one object-format line", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha1 sha256"}, wantErr: `object format "sha1 sha256" is not supported`},
+	}
+
+	for _, tc := range tests {
+		for _, command := range []string{"ls-refs", "fetch"} {
+			t.Run(tc.name+"/"+command, func(t *testing.T) {
+				t.Parallel()
+
+				st := memory.NewStorage(memory.WithObjectFormat(tc.repoFormat))
+				head := storeEmptyCommit(t, st)
+				require.NoError(t, st.SetReference(plumbing.NewHashReference("refs/heads/main", head)))
+
+				var args []string
+				if command == "fetch" {
+					args = []string{"want " + head.String(), "done"}
+				}
+				var out bytes.Buffer
+				err := UploadPack(context.TODO(), st, v2Request(t, command, tc.headers, args), ioutil.WriteNopCloser(&out), &UploadPackRequest{
+					GitProtocol:  "version=2",
+					StatelessRPC: true,
+				})
+				if tc.wantErr != "" {
+					require.ErrorIs(t, err, ErrObjectFormatMismatch)
+					require.ErrorContains(t, err, tc.wantErr)
+					require.Empty(t, out.String())
+					return
+				}
+				require.NoError(t, err)
+				if command == "fetch" {
+					require.Contains(t, out.String(), "packfile\n")
+				} else {
+					require.Contains(t, out.String(), head.String()+" refs/heads/main\n")
+				}
+			})
+		}
+	}
+}
+
+func TestUploadPackV2FetchObjectIDFormat(t *testing.T) {
+	t.Parallel()
+
+	sha1ID := strings.Repeat("01", 20)
+	sha256ID := strings.Repeat("01", 32)
+
+	tests := []struct {
+		name       string
+		repoFormat formatcfg.ObjectFormat
+		header     string
+		arg        string
+		wantErr    string
+	}{
+		{name: "sha1 want in a sha256 repository", repoFormat: formatcfg.SHA256, header: "object-format=sha256", arg: "want " + sha1ID, wantErr: "sha1 id " + sha1ID + " in a sha256 repository"},
+		{name: "sha1 have in a sha256 repository", repoFormat: formatcfg.SHA256, header: "object-format=sha256", arg: "have " + sha1ID, wantErr: "sha1 id " + sha1ID + " in a sha256 repository"},
+		{name: "sha1 shallow in a sha256 repository", repoFormat: formatcfg.SHA256, header: "object-format=sha256", arg: "shallow " + sha1ID, wantErr: "sha1 id " + sha1ID + " in a sha256 repository"},
+		{name: "sha256 want in a sha1 repository", repoFormat: formatcfg.SHA1, header: "object-format=sha1", arg: "want " + sha256ID, wantErr: "sha256 id " + sha256ID + " in a sha1 repository"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			st := memory.NewStorage(memory.WithObjectFormat(tc.repoFormat))
+			head := storeEmptyCommit(t, st)
+			require.NoError(t, st.SetReference(plumbing.NewHashReference("refs/heads/main", head)))
+
+			var out bytes.Buffer
+			err := UploadPack(context.TODO(), st, v2Request(t, "fetch", []string{tc.header}, []string{"want " + head.String(), tc.arg, "done"}), ioutil.WriteNopCloser(&out), &UploadPackRequest{
+				GitProtocol:  "version=2",
+				StatelessRPC: true,
+			})
+
+			require.ErrorIs(t, err, ErrObjectFormatMismatch)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Empty(t, out.String())
+		})
+	}
+}
+
+func TestUploadPackV2RefusesUnreadableConfig(t *testing.T) {
+	t.Parallel()
+
+	mem := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	st := configErrorStorer{Storage: mem, err: errors.New("unreadable config")}
+
+	var out bytes.Buffer
+	err := UploadPack(context.TODO(), st, v2Request(t, "ls-refs", nil, nil), ioutil.WriteNopCloser(&out), &UploadPackRequest{
+		GitProtocol:  "version=2",
+		StatelessRPC: true,
+	})
+
+	require.ErrorContains(t, err, "unreadable config")
+	require.Empty(t, out.String())
+}
+
+// storeEmptyCommit stores a root commit with an empty tree in st's object
+// format and returns its hash.
+func storeEmptyCommit(t testing.TB, st *memory.Storage) plumbing.Hash {
+	t.Helper()
+	tree := st.NewEncodedObject()
+	require.NoError(t, (&object.Tree{}).Encode(tree))
+	treeHash, err := st.SetEncodedObject(tree)
+	require.NoError(t, err)
+
+	sig := object.Signature{Name: "t", Email: "t@t", When: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)}
+	commit := st.NewEncodedObject()
+	require.NoError(t, (&object.Commit{Author: sig, Committer: sig, Message: "root", TreeHash: treeHash}).Encode(commit))
+	h, err := st.SetEncodedObject(commit)
+	require.NoError(t, err)
+	return h
 }

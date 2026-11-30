@@ -114,6 +114,37 @@ func TestCommandRequestDecodeWithArgs(t *testing.T) {
 	assert.True(t, args.Done)
 }
 
+func TestCommandRequestDecodeKeepsCapabilityValuesWhole(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		line       string
+		wantValues []string
+	}{
+		{name: "valueless", line: "object-format", wantValues: nil},
+		{name: "empty value", line: "object-format=", wantValues: []string{""}},
+		{name: "value with spaces", line: "object-format=sha1 sha256", wantValues: []string{"sha1 sha256"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			pktline.WriteString(&buf, "command=ls-refs\n")
+			pktline.WriteString(&buf, tc.line+"\n")
+			pktline.WriteDelim(&buf)
+			pktline.WriteFlush(&buf)
+
+			cmd := &CommandRequest{}
+			require.NoError(t, cmd.Decode(&buf))
+			assert.True(t, cmd.Capabilities.Supports(capability.ObjectFormat))
+			assert.Equal(t, tc.wantValues, cmd.Capabilities.Get(capability.ObjectFormat))
+		})
+	}
+}
+
 func TestCommandRequestDecodeNoArgs(t *testing.T) {
 	t.Parallel()
 
