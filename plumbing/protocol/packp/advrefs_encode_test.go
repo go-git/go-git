@@ -45,6 +45,20 @@ func (s *AdvRefsEncodeSuite) TestZeroValue() {
 	testEncode(s, ar, expected)
 }
 
+// Git writes the zero id of the advertised object format, and clients
+// parse it with that format.
+func (s *AdvRefsEncodeSuite) TestNoRefsSHA256() {
+	ar := &AdvRefs{}
+	ar.Capabilities.Set(capability.ObjectFormat, "sha256")
+
+	expected := pktlines(s.T(),
+		strings.Repeat("0", 64)+" capabilities^{}\x00object-format=sha256\n",
+		"",
+	)
+
+	testEncode(s, ar, expected)
+}
+
 func (s *AdvRefsEncodeSuite) TestHead() {
 	hash := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
 	ar := &AdvRefs{
