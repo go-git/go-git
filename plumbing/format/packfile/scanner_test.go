@@ -1,6 +1,7 @@
 package packfile
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"crypto/sha1"
@@ -33,47 +34,76 @@ func TestScan(t *testing.T) {
 		entries := fixtureutil.ScannerEntries(f)
 		require.NotEmpty(t, entries)
 
-		var opts []ScannerOption
-		if f.ObjectFormat == "sha256" {
-			opts = append(opts, WithSHA256())
+		// Offsets, CRC-32s and the pack checksum are tracked from the bytes
+		// that enter the read buffer, while zlib consumes them directly.
+		// Buffers smaller than an object, larger than the whole pack, and
+		// refilled one byte at a time all have to give the same results.
+		readers := []struct {
+			name    string
+			bufSize int
+			wrap    func(io.Reader) io.Reader
+		}{
+			{name: "default buffer"},
+			{name: "small buffer", bufSize: 16},
+			{name: "large buffer", bufSize: 1 << 20},
+			{name: "not seekable", wrap: iotest.OneByteReader},
 		}
 
-		s := NewScanner(mustPackfile(t, f), opts...)
-		i := 0
+		for _, rc := range readers {
+			t.Run(rc.name, func(t *testing.T) {
+				t.Parallel()
 
-		for s.Scan() {
-			data := s.Data()
-			v := data.Value()
-
-			switch data.Section {
-			case HeaderSection:
-				gotHeader := v.(Header)
-				assert.Equal(t, 0, i, "wrong index")
-				assert.Equal(t, Version(2), gotHeader.Version)
-				assert.Equal(t, uint32(len(entries)), gotHeader.ObjectsQty)
-			case ObjectSection:
-				index := i - 1
-				oo := entries[index]
-
-				oh := v.(ObjectHeader)
-				assert.Equal(t, oo.Type, oh.Type, "type mismatch index: %d", index)
-				assert.Equal(t, oo.Offset, oh.Offset, "offset mismatch index: %d", index)
-				assert.Equal(t, oo.Size, oh.Size, "size mismatch index: %d", index)
-				assert.Equal(t, oo.Reference, oh.Reference, "reference mismatch index: %d", index)
-				assert.Equal(t, oo.OffsetReference, oh.OffsetReference, "offset reference mismatch index: %d", index)
-				if oo.Type != plumbing.OFSDeltaObject && oo.Type != plumbing.REFDeltaObject {
-					assert.Equal(t, oo.Hash.String(), oh.Hash.String(), "hash mismatch index: %d", index)
+				var opts []ScannerOption
+				if f.ObjectFormat == "sha256" {
+					opts = append(opts, WithSHA256())
 				}
-				assert.Equal(t, oo.CRC32, oh.Crc32, "crc mismatch index: %d", index)
-			case FooterSection:
-				checksum := v.(plumbing.Hash)
-				assert.Equal(t, f.PackfileHash, checksum.String(), "pack hash mismatch")
-			}
-			i++
-		}
+				if rc.bufSize > 0 {
+					opts = append(opts, WithBufioReader(bufio.NewReaderSize(nil, rc.bufSize)))
+				}
 
-		assert.NoError(t, s.Error())
-		assert.Equal(t, len(entries)+2, i)
+				var pack io.Reader = mustPackfile(t, f)
+				if rc.wrap != nil {
+					pack = rc.wrap(pack)
+				}
+
+				s := NewScanner(pack, opts...)
+				i := 0
+
+				for s.Scan() {
+					data := s.Data()
+					v := data.Value()
+
+					switch data.Section {
+					case HeaderSection:
+						gotHeader := v.(Header)
+						assert.Equal(t, 0, i, "wrong index")
+						assert.Equal(t, Version(2), gotHeader.Version)
+						assert.Equal(t, uint32(len(entries)), gotHeader.ObjectsQty)
+					case ObjectSection:
+						index := i - 1
+						oo := entries[index]
+
+						oh := v.(ObjectHeader)
+						assert.Equal(t, oo.Type, oh.Type, "type mismatch index: %d", index)
+						assert.Equal(t, oo.Offset, oh.Offset, "offset mismatch index: %d", index)
+						assert.Equal(t, oo.Size, oh.Size, "size mismatch index: %d", index)
+						assert.Equal(t, oo.Reference, oh.Reference, "reference mismatch index: %d", index)
+						assert.Equal(t, oo.OffsetReference, oh.OffsetReference, "offset reference mismatch index: %d", index)
+						if oo.Type != plumbing.OFSDeltaObject && oo.Type != plumbing.REFDeltaObject {
+							assert.Equal(t, oo.Hash.String(), oh.Hash.String(), "hash mismatch index: %d", index)
+						}
+						assert.Equal(t, oo.CRC32, oh.Crc32, "crc mismatch index: %d", index)
+					case FooterSection:
+						checksum := v.(plumbing.Hash)
+						assert.Equal(t, f.PackfileHash, checksum.String(), "pack hash mismatch")
+					}
+					i++
+				}
+
+				assert.NoError(t, s.Error())
+				assert.Equal(t, len(entries)+2, i)
+			})
+		}
 	})
 }
 
@@ -93,6 +123,31 @@ func TestScannerRejectsReservedObjectType(t *testing.T) {
 	require.ErrorContains(t, scanner.Error(), "invalid object type")
 }
 
+func TestScannerOffsetAfterWriteObject(t *testing.T) {
+	t.Parallel()
+
+	f := fixtures.Basic().One()
+	entries := fixtureutil.ScannerEntries(f)
+	require.GreaterOrEqual(t, len(entries), 2)
+
+	s := NewScanner(mustPackfile(t, f))
+	require.True(t, s.Scan())
+	require.Equal(t, HeaderSection, s.Data().Section)
+
+	require.True(t, s.Scan())
+	first := s.Data().Value().(ObjectHeader)
+	require.False(t, first.Type.IsDelta())
+
+	var content bytes.Buffer
+	require.NoError(t, s.WriteObject(&first, &content))
+	require.Equal(t, first.Size, int64(content.Len()))
+
+	require.True(t, s.Scan())
+	second := s.Data().Value().(ObjectHeader)
+	assert.Equal(t, entries[1].Offset, second.Offset)
+	assert.Equal(t, entries[1].CRC32, second.Crc32)
+}
+
 func BenchmarkScannerBasic(b *testing.B) {
 	f := mustPackfile(b, fixtures.Basic().One())
 	scanner := NewScanner(f)
@@ -107,6 +162,43 @@ func BenchmarkScannerBasic(b *testing.B) {
 		err := scanner.Error()
 		if err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkScannerFixturePacks(b *testing.B) {
+	packs := []struct {
+		name string
+		url  string
+	}{
+		{name: "go-git", url: "https://github.com/src-d/go-git.git"},
+		{name: "spinnaker", url: "https://github.com/spinnaker/spinnaker.git"},
+	}
+	bufferSizes := []struct {
+		name string
+		size int
+	}{
+		{name: "4KiB", size: 4 << 10},
+		{name: "1MiB", size: 1 << 20},
+	}
+
+	for _, pack := range packs {
+		data, err := io.ReadAll(mustPackfile(b, fixtures.ByURL(pack.url).ByTag("packfile").One()))
+		require.NoError(b, err)
+
+		for _, buffer := range bufferSizes {
+			b.Run(pack.name+"/"+buffer.name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					scanner := NewScanner(bytes.NewReader(data), WithBufioReader(bufio.NewReaderSize(nil, buffer.size)))
+					for scanner.Scan() {
+					}
+					if err := scanner.Error(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		}
 	}
 }
