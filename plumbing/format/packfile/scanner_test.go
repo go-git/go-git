@@ -166,6 +166,43 @@ func BenchmarkScannerBasic(b *testing.B) {
 	}
 }
 
+func BenchmarkScannerFixturePacks(b *testing.B) {
+	packs := []struct {
+		name string
+		url  string
+	}{
+		{name: "go-git", url: "https://github.com/src-d/go-git.git"},
+		{name: "spinnaker", url: "https://github.com/spinnaker/spinnaker.git"},
+	}
+	bufferSizes := []struct {
+		name string
+		size int
+	}{
+		{name: "4KiB", size: 4 << 10},
+		{name: "1MiB", size: 1 << 20},
+	}
+
+	for _, pack := range packs {
+		data, err := io.ReadAll(mustPackfile(b, fixtures.ByURL(pack.url).ByTag("packfile").One()))
+		require.NoError(b, err)
+
+		for _, buffer := range bufferSizes {
+			b.Run(pack.name+"/"+buffer.name, func(b *testing.B) {
+				b.SetBytes(int64(len(data)))
+				b.ReportAllocs()
+				for b.Loop() {
+					scanner := NewScanner(bytes.NewReader(data), WithBufioReader(bufio.NewReaderSize(nil, buffer.size)))
+					for scanner.Scan() {
+					}
+					if err := scanner.Error(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestPackHeaderSignature(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
