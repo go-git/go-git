@@ -13,7 +13,7 @@ require (
 	github.com/go-git/go-billy/v6 v6.0.0-beta.1
 	github.com/go-git/go-git-fixtures/v6 v6.0.0-alpha.1.0.20261119064959-a5796c55ab4e
 	github.com/kevinburke/ssh_config v1.6.0
-	github.com/pjbgf/sha1cd v0.7.0
+	github.com/pjbgf/sha1cd v0.8.0
 	github.com/sergi/go-diff v1.4.5
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/crypto v0.59.0
