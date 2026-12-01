@@ -343,7 +343,8 @@ func (r *Scanner) inflateContent(contentOffset int64, writer io.Writer, declared
 		return err
 	}
 
-	zr, err := gogitsync.GetZlibReader(r.scannerReader)
+	// See objectEntry for why zlib reads rbuf directly.
+	zr, err := gogitsync.GetZlibReader(r.scannerReader.rbuf)
 	if err != nil {
 		return fmt.Errorf("zlib reset error: %w", err)
 	}
@@ -356,7 +357,9 @@ func (r *Scanner) inflateContent(contentOffset int64, writer io.Writer, declared
 	if n != declaredSize {
 		return ErrInflatedSizeShort
 	}
-	return nil
+	// zlib read rbuf directly, so offset only catches up on a flush. A Scan
+	// that follows reads offset before it flushes.
+	return r.Flush()
 }
 
 // scan goes through the next stateFn.
@@ -539,7 +542,13 @@ func objectEntry(r *Scanner) (stateFn, error) {
 
 	oh.ContentOffset = r.offset
 
-	zr, err := gogitsync.GetZlibReader(r.scannerReader)
+	// zlib must read the *bufio.Reader itself, not scannerReader. flate
+	// decodes a *bufio.Reader without an interface call per byte, and
+	// klauspost/compress/flate only uses its specialised decoder for such
+	// concrete types. scannerReader still sees every consumed byte, because
+	// it captures them as they enter rbuf. Passing scannerReader here made
+	// BenchmarkScannerBasic about 15% slower.
+	zr, err := gogitsync.GetZlibReader(r.scannerReader.rbuf)
 	if err != nil {
 		return nil, fmt.Errorf("zlib reset error: %w", err)
 	}
