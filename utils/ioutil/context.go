@@ -97,6 +97,55 @@ func (w *ctxWriter) Write(buf []byte) (int, error) {
 	return total, nil
 }
 
+// ctxReadPeeker is a [ReadPeeker] whose reads and peeks respect a context.
+type ctxReadPeeker struct {
+	io.Reader
+	peeker Peeker
+	ctx    context.Context
+}
+
+// NewContextReadPeeker wraps a reader that can peek to make both respect the
+// given Context, as NewContextReader does for reads: a Peek that blocks
+// returns when the context is cancelled, with ctx.Err(). As there, the
+// underlying call is not cancelled and may stay blocked, so close the
+// connection whose context is up, and do not use the reader afterwards.
+func NewContextReadPeeker(ctx context.Context, r ReadPeeker) ReadPeeker {
+	return &ctxReadPeeker{Reader: NewContextReader(ctx, r), peeker: r, ctx: ctx}
+}
+
+// Peek implements [Peeker].
+func (r *ctxReadPeeker) Peek(n int) ([]byte, error) {
+	if r.ctx.Done() == nil {
+		return r.peeker.Peek(n)
+	}
+
+	type result struct {
+		data []byte
+		err  error
+	}
+	ret := make(chan result, 1)
+	go func() {
+		defer func() {
+			if v := recover(); v != nil {
+				ret <- result{nil, fmt.Errorf("underlying reader resulted in panic: %v", v)}
+			}
+		}()
+
+		data, err := r.peeker.Peek(n)
+		ret <- result{data, err}
+	}()
+
+	select {
+	case <-r.ctx.Done():
+		return nil, r.ctx.Err()
+	case res := <-ret:
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
+		return res.data, res.err
+	}
+}
+
 type ctxReader struct {
 	r   io.Reader
 	ctx context.Context

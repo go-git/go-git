@@ -1,10 +1,12 @@
 package ioutil
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -557,5 +559,61 @@ func BenchmarkContextWriter(b *testing.B) {
 
 		n, _ := ctxw.Write(data)
 		b.SetBytes(int64(n))
+	}
+}
+
+// blockedPeeker is a ReadPeeker whose Peek waits until release is closed.
+type blockedPeeker struct {
+	io.Reader
+	release chan struct{}
+}
+
+func (p *blockedPeeker) Peek(_ int) ([]byte, error) {
+	<-p.release
+	return nil, io.EOF
+}
+
+func TestContextReadPeekerPeekReturnsWhenContextIsCancelled(t *testing.T) {
+	t.Parallel()
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	ctx, cancel := context.WithCancel(context.Background())
+	r := NewContextReadPeeker(ctx, &blockedPeeker{Reader: bytes.NewReader(nil), release: release})
+
+	errs := make(chan error, 1)
+	go func() {
+		_, err := r.Peek(1)
+		errs <- err
+	}()
+	cancel()
+
+	select {
+	case err := <-errs:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Peek did not return after the context was cancelled")
+	}
+}
+
+func TestContextReadPeekerPassesDataThrough(t *testing.T) {
+	t.Parallel()
+
+	for name, ctx := range map[string]context.Context{
+		"background":  context.Background(),
+		"cancellable": t.Context(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := NewContextReadPeeker(ctx, bufio.NewReader(strings.NewReader("abcdef")))
+			peeked, err := r.Peek(3)
+			assert.NoError(t, err)
+			assert.Equal(t, "abc", string(peeked))
+
+			all, err := io.ReadAll(r)
+			assert.NoError(t, err)
+			assert.Equal(t, "abcdef", string(all))
+		})
 	}
 }
