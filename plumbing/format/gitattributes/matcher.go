@@ -1,5 +1,7 @@
 package gitattributes
 
+import "slices"
+
 // Matcher defines a global multi-pattern matcher for gitattributes patterns
 type Matcher interface {
 	// Match matches patterns in the order of priorities.
@@ -13,67 +15,111 @@ type MatcherOptions struct{}
 // increasing priority. That is the most generic settings files first, then the
 // content of the repo .gitattributes, then content of .gitattributes down the
 // path.
+//
+// The stack is used as it is given, without a copy, so it must not change
+// afterwards. The matcher itself does not change once built, so it can be
+// shared between goroutines.
 func NewMatcher(stack []MatchAttribute) Matcher {
-	m := &matcher{stack: stack}
-	m.init()
+	m := &matcher{
+		stack: stack,
+		macros: map[string][]Attribute{
+			"binary": {
+				attribute{name: "diff", state: attributeUnset},
+				attribute{name: "merge", state: attributeUnset},
+				attribute{name: "text", state: attributeUnset},
+			},
+		},
+	}
+
+	for _, line := range stack {
+		if line.Pattern == nil && line.Name != "" {
+			m.macros[line.Name] = line.Attributes
+		}
+	}
 
 	return m
 }
 
+// matcher holds the stack as it was given, which is not copied, so it must not
+// change while the matcher is in use, and the macro definitions in it, where a
+// definition given later replaces an earlier one.
 type matcher struct {
 	stack  []MatchAttribute
-	macros map[string]MatchAttribute
+	macros map[string][]Attribute
 }
 
-func (m *matcher) init() {
-	m.macros = make(map[string]MatchAttribute)
-
-	for _, attr := range m.stack {
-		if attr.Pattern == nil {
-			m.macros[attr.Name] = attr
-		}
+// Match returns the attributes of path, or only those named in attributes
+// when it is not empty, and whether any line applies to path. An attribute
+// that a line gives the state unspecified is returned as such, while one no
+// line names is left out.
+//
+// The statement of the highest priority decides an attribute: a later line
+// beats an earlier one, and a later attribute beats an earlier one on the same
+// line. A macro that is set stands in place of the attributes it expands to,
+// which lose to anything of higher priority, so the lines are walked from the
+// highest priority down and each name is decided by the first statement that
+// names it.
+//
+// The attributes still to be read are kept on a stack of slices, the
+// definition of a macro being pushed where the macro is met, so the depth of
+// macros inside macros costs heap, one slice header for each name decided,
+// and no call stack. A name is decided before its macro is expanded, which
+// ends cycles between macros.
+func (m *matcher) Match(path, attributes []string) (map[string]Attribute, bool) {
+	decided := make(map[string]Attribute, len(attributes)+4)
+	matched := false
+	undecided := func(name string) bool {
+		_, ok := decided[name]
+		return !ok
 	}
-}
+	var pending [][]Attribute
 
-// Match matches path against the patterns in gitattributes files and returns
-// the attributes associated with the path.
-//
-// Specific attributes can be specified otherwise all attributes are returned.
-//
-// Matched is true if any path was matched to a rule, even if the results map
-// is empty.
-func (m *matcher) Match(path, attributes []string) (results map[string]Attribute, matched bool) {
-	results = make(map[string]Attribute, len(attributes))
-
-	n := len(m.stack)
-	for i := n - 1; i >= 0; i-- {
-		if len(attributes) > 0 && len(attributes) == len(results) {
-			return results, matched
-		}
-
-		pattern := m.stack[i].Pattern
-		if pattern == nil {
+	for i := len(m.stack) - 1; i >= 0; i-- {
+		line := &m.stack[i]
+		if line.Pattern == nil || !line.Pattern.Match(path) {
 			continue
 		}
 
-		if match := pattern.Match(path); match {
-			matched = true
-			for _, attr := range m.stack[i].Attributes {
-				if attr.IsSet() {
-					m.expandMacro(attr.Name(), results)
-				}
-				results[attr.Name()] = attr
+		matched = true
+		pending = append(pending[:0], line.Attributes)
+		for len(pending) > 0 {
+			top := &pending[len(pending)-1]
+			if len(*top) == 0 {
+				pending = pending[:len(pending)-1]
+				continue
+			}
+
+			attr := (*top)[len(*top)-1]
+			*top = (*top)[:len(*top)-1]
+			if attr == nil {
+				continue
+			}
+			name := attr.Name()
+			if _, ok := decided[name]; ok {
+				continue
+			}
+
+			decided[name] = attr
+			if definition := m.macros[name]; attr.IsSet() && len(definition) > 0 {
+				pending = append(pending, definition)
 			}
 		}
-	}
-	return results, matched
-}
 
-func (m *matcher) expandMacro(name string, results map[string]Attribute) bool {
-	if macro, ok := m.macros[name]; ok {
-		for _, attr := range macro.Attributes {
-			results[attr.Name()] = attr
+		if len(attributes) > 0 && !slices.ContainsFunc(attributes, undecided) {
+			break
 		}
 	}
-	return false
+
+	if len(attributes) == 0 {
+		return decided, matched
+	}
+
+	results := make(map[string]Attribute, len(attributes))
+	for _, name := range attributes {
+		if attr, ok := decided[name]; ok {
+			results[name] = attr
+		}
+	}
+
+	return results, matched
 }
