@@ -251,6 +251,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/go-git/go-git/v6/utils/merkletrie/noder"
 )
@@ -387,7 +388,7 @@ func diffNodesSameName(changes *Changes, ii *doubleIter) error {
 			return err
 		}
 	case status.bothAreFiles:
-		changes.Add(NewModify(from, to))
+		changes.Add(NewModify(slices.Clone(from), slices.Clone(to)))
 		if err = ii.nextBoth(); err != nil {
 			return err
 		}
