@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/go-git/go-git/v6/utils/merkletrie/noder"
 )
@@ -131,7 +132,7 @@ func (l *Changes) addRecursive(root noder.Path, ctor noderToChangeFn) error {
 
 	if !root.IsDir() {
 		if !root.Skip() {
-			l.Add(ctor(root))
+			l.Add(ctor(slices.Clone(root)))
 		}
 		return nil
 	}
@@ -143,7 +144,7 @@ func (l *Changes) addRecursive(root noder.Path, ctor noderToChangeFn) error {
 
 	var current noder.Path
 	for {
-		if current, err = i.Step(); err != nil {
+		if current, err = i.stepView(); err != nil {
 			if err == io.EOF {
 				break
 			}
@@ -152,7 +153,7 @@ func (l *Changes) addRecursive(root noder.Path, ctor noderToChangeFn) error {
 		if current.IsDir() || current.Skip() {
 			continue
 		}
-		l.Add(ctor(current))
+		l.Add(ctor(slices.Clone(current)))
 	}
 
 	return nil

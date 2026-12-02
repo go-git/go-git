@@ -1,8 +1,8 @@
 package merkletrie
 
 import (
-	"fmt"
 	"io"
+	"slices"
 
 	"github.com/go-git/go-git/v6/utils/merkletrie/internal/frame"
 	"github.com/go-git/go-git/v6/utils/merkletrie/noder"
@@ -61,6 +61,12 @@ type Iter struct {
 	// the iterator into absolute paths used by external applications.
 	// For relative iterator this will be nil.
 	base noder.Path
+	// path is the backing slice of the path to the current node: the
+	// base followed by the current node of every frame. It is kept in
+	// step with frameStack so that producing the path costs O(1) per
+	// advance instead of O(depth). It is owned by the iterator and is
+	// overwritten by the next advance; see view.
+	path noder.Path
 }
 
 // NewIter returns a new relative iterator using the provider noder as
@@ -80,6 +86,7 @@ func NewIterFromPath(p noder.Path) (*Iter, error) {
 func newIter(root noder.Noder, base noder.Path) (*Iter, error) {
 	ret := &Iter{
 		base: base,
+		path: slices.Clone(base),
 	}
 
 	if root == nil {
@@ -118,7 +125,7 @@ const (
 // returns nil and io.EOF.  In case of error, it will return nil and the
 // error.
 func (iter *Iter) Next() (noder.Path, error) {
-	return iter.advance(dontDescend)
+	return iter.owned(iter.advance(dontDescend))
 }
 
 // Step returns the path to the next node in the trie, descending deeper
@@ -126,17 +133,42 @@ func (iter *Iter) Next() (noder.Path, error) {
 // it returns nil and io.EOF.  In case of error, it will return nil and
 // the error.
 func (iter *Iter) Step() (noder.Path, error) {
+	return iter.owned(iter.advance(doDescend))
+}
+
+// owned turns the view returned by advance into a path the caller may
+// keep: the iterator reuses the view's backing array on the next
+// advance. The cost is one copy of the path per call, as before.
+func (iter *Iter) owned(p noder.Path, err error) (noder.Path, error) {
+	if err != nil {
+		return nil, err
+	}
+
+	return slices.Clone(p), nil
+}
+
+// nextView and stepView are Next and Step for callers inside this
+// package that do not keep the returned path past the following
+// advance of the same iterator, and copy it with slices.Clone when
+// they do. They allocate nothing per call.
+func (iter *Iter) nextView() (noder.Path, error) {
+	return iter.advance(dontDescend)
+}
+
+func (iter *Iter) stepView() (noder.Path, error) {
 	return iter.advance(doDescend)
 }
 
 // Advances the iterator in the desired direction: descend or
 // dontDescend.
 //
-// Returns the new current element and a nil error on success.  If there
-// are no more elements in the trie below the base, it returns nil, and
-// io.EOF.  Returns nil and an error in case of errors.
+// Returns a view of the new current element and a nil error on success.
+// The view shares the iterator's backing array and is only valid until
+// the next call.  If there are no more elements in the trie below the
+// base, it returns nil, and io.EOF.  Returns nil and an error in case
+// of errors.
 func (iter *Iter) advance(wantDescend bool) (noder.Path, error) {
-	current, err := iter.current()
+	current, err := iter.currentNoder()
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +176,7 @@ func (iter *Iter) advance(wantDescend bool) (noder.Path, error) {
 	// The first time we just return the current node.
 	if !iter.hasStarted {
 		iter.hasStarted = true
-		return current, nil
+		return iter.view()
 	}
 
 	// Advances means getting a next current node, either its first child or
@@ -172,33 +204,50 @@ func (iter *Iter) advance(wantDescend bool) (noder.Path, error) {
 		iter.drop()
 	}
 
-	return iter.current()
+	return iter.view()
 }
 
-// Returns the path to the current node, adding the base if there was
-// one, and a nil error.  If there were no noders left, it returns nil
-// and io.EOF.  If an error occurred, it returns nil and the error.
-func (iter *Iter) current() (noder.Path, error) {
-	if topFrame, ok := iter.top(); !ok {
-		return nil, io.EOF
-	} else if _, ok := topFrame.First(); !ok {
+// currentNoder returns the current node without its ancestors.  If there
+// were no noders left, it returns nil and io.EOF.
+func (iter *Iter) currentNoder() (noder.Noder, error) {
+	topFrame, ok := iter.top()
+	if !ok {
 		return nil, io.EOF
 	}
 
-	ret := make(noder.Path, 0, len(iter.base)+len(iter.frameStack))
-
-	// concat the base...
-	ret = append(ret, iter.base...)
-	// ... and the current node and all its ancestors
-	for i, f := range iter.frameStack {
-		t, ok := f.First()
-		if !ok {
-			panic(fmt.Sprintf("frame %d is empty", i))
-		}
-		ret = append(ret, t)
+	n, ok := topFrame.First()
+	if !ok {
+		return nil, io.EOF
 	}
 
-	return ret, nil
+	return n, nil
+}
+
+// view returns the path to the current node, adding the base if there
+// was one, and a nil error.  If there were no noders left, it returns
+// nil and io.EOF.
+//
+// Of the ancestors only the current node of the top frame can have
+// changed since the last call, as a frame is only advanced once all the
+// frames above it are gone, so the path is brought up to date by
+// resizing it to the depth of the stack and refreshing its last
+// element.  The result aliases the iterator's backing array: it is only
+// valid until the next advance.
+func (iter *Iter) view() (noder.Path, error) {
+	n, err := iter.currentNoder()
+	if err != nil {
+		return nil, err
+	}
+
+	depth := len(iter.base) + len(iter.frameStack)
+	if depth > len(iter.path) {
+		iter.path = append(iter.path, n)
+	} else {
+		iter.path = iter.path[:depth]
+		iter.path[depth-1] = n
+	}
+
+	return iter.path, nil
 }
 
 // removes the current node if any, and all the frames that become empty as a

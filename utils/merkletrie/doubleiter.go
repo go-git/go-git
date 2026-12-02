@@ -44,14 +44,14 @@ func newDoubleIter(from, to noder.Noder, hashEqual noder.Equal) (
 	if ii.from.iter, err = NewIter(from); err != nil {
 		return nil, fmt.Errorf("from: %w", err)
 	}
-	if ii.from.current, err = ii.from.iter.Next(); turnEOFIntoNil(err) != nil {
+	if ii.from.current, err = ii.from.iter.nextView(); turnEOFIntoNil(err) != nil {
 		return nil, fmt.Errorf("from: %w", err)
 	}
 
 	if ii.to.iter, err = NewIter(to); err != nil {
 		return nil, fmt.Errorf("to: %w", err)
 	}
-	if ii.to.current, err = ii.to.iter.Next(); turnEOFIntoNil(err) != nil {
+	if ii.to.current, err = ii.to.iter.nextView(); turnEOFIntoNil(err) != nil {
 		return nil, fmt.Errorf("to: %w", err)
 	}
 
@@ -83,24 +83,24 @@ func (d *doubleIter) nextBoth() error {
 // NextFrom makes d advance to the next noder in the "from" merkletrie,
 // skipping its contents if it is a directory.
 func (d *doubleIter) nextFrom() (err error) {
-	d.from.current, err = d.from.iter.Next()
+	d.from.current, err = d.from.iter.nextView()
 	return turnEOFIntoNil(err)
 }
 
 // NextTo makes d advance to the next noder in the "to" merkletrie,
 // skipping its contents if it is a directory.
 func (d *doubleIter) nextTo() (err error) {
-	d.to.current, err = d.to.iter.Next()
+	d.to.current, err = d.to.iter.nextView()
 	return turnEOFIntoNil(err)
 }
 
 // StepBoth makes d advance to the next noder in both merkletries,
 // getting deeper into directories if that is the case.
 func (d *doubleIter) stepBoth() (err error) {
-	if d.from.current, err = d.from.iter.Step(); turnEOFIntoNil(err) != nil {
+	if d.from.current, err = d.from.iter.stepView(); turnEOFIntoNil(err) != nil {
 		return err
 	}
-	if d.to.current, err = d.to.iter.Step(); turnEOFIntoNil(err) != nil {
+	if d.to.current, err = d.to.iter.stepView(); turnEOFIntoNil(err) != nil {
 		return err
 	}
 	return nil
