@@ -620,20 +620,21 @@ func PlainCloneContext(ctx context.Context, path string, o *CloneOptions) (*Repo
 	_, preErr := os.Stat(path)
 	dirPreexisted := !os.IsNotExist(preErr)
 
-	var initOptions []InitOption
-	if !o.AllowEmptyRepo {
-		initOptions = append(initOptions, withPartialInit())
-	}
-
-	r, err := PlainInit(path, isBare, initOptions...)
+	// The repository stays partially initialised until the remote has told
+	// us its object format, even when an empty remote is allowed.
+	r, err := PlainInit(path, isBare, withPartialInit())
 	if err != nil {
 		return nil, err
 	}
 
-	if err := r.clone(ctx, o); err != nil {
-		if o.AllowEmptyRepo && errors.Is(err, transport.ErrEmptyRemoteRepository) {
+	err = r.clone(ctx, o)
+	if o.AllowEmptyRepo && errors.Is(err, transport.ErrEmptyRemoteRepository) {
+		err = r.setWorktreeAndStoragePaths()
+		if err == nil {
 			return r, nil
 		}
+	}
+	if err != nil {
 		_ = r.Close()
 		if dirPreexisted {
 			// Restore the directory to its original empty state.

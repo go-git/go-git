@@ -531,6 +531,18 @@ func (r *Remote) fetch(ctx context.Context, o *FetchOptions) (sto storer.Referen
 	rRefs, err := sess.GetRemoteRefs(ctx, &transport.GetRemoteRefsOptions{
 		RefPrefixes: fetchRefPrefixes(o.RefSpecs, o.Tags),
 	})
+	if errors.Is(err, transport.ErrEmptyRemoteRepository) {
+		// An empty remote sends no pack, so the object format is never
+		// negotiated. During a clone (HEAD still at the placeholder) take it
+		// from the advertisement instead, as git clone does since 2.41, so an
+		// empty sha256 remote yields a sha256 clone.
+		head, herr := r.s.Reference(plumbing.HEAD)
+		if herr == nil && head.Target() == plumbing.Invalid {
+			if ferr := transport.ReconcileObjectFormatV2(r.s, *sess.Capabilities()); ferr != nil {
+				return nil, ferr
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
