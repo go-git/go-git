@@ -1072,6 +1072,146 @@ func (s *RemoteSuite) TestPushNoErrAlreadyUpToDate() {
 	s.ErrorIs(err, NoErrAlreadyUpToDate)
 }
 
+func (s *RemoteSuite) TestPushSourceRefSpecMatchingNothing() {
+	populatedServer, err := PlainClone(s.T().TempDir(), &CloneOptions{URL: s.GetBasicLocalRepositoryURL()})
+	s.Require().NoError(err)
+	defer func() { _ = populatedServer.Close() }()
+
+	emptyServer, err := PlainInit(s.T().TempDir(), true)
+	s.Require().NoError(err)
+	defer func() { _ = emptyServer.Close() }()
+
+	servers := map[string]*Repository{
+		"populated remote": populatedServer,
+		"empty remote":     emptyServer,
+	}
+
+	tests := []struct {
+		name     string
+		refSpecs []config.RefSpec
+		prune    bool
+		wantErr  error
+	}{
+		{
+			name:     "explicit source naming no ref or object",
+			refSpecs: []config.RefSpec{"refs/heads/nosuch:refs/heads/nosuch"},
+			wantErr:  ErrUnmatchedRefSpec,
+		},
+		{
+			name:     "forced explicit source naming no ref or object",
+			refSpecs: []config.RefSpec{"+refs/heads/nosuch:refs/heads/nosuch"},
+			wantErr:  ErrUnmatchedRefSpec,
+		},
+		{
+			name:     "explicit source naming no ref with prune",
+			refSpecs: []config.RefSpec{"refs/heads/nosuch:refs/heads/nosuch"},
+			prune:    true,
+			wantErr:  ErrUnmatchedRefSpec,
+		},
+		{
+			name: "unmatched explicit source after a matching one",
+			refSpecs: []config.RefSpec{
+				"refs/heads/master:refs/heads/copy",
+				"refs/heads/nosuch:refs/heads/nosuch",
+			},
+			wantErr: ErrUnmatchedRefSpec,
+		},
+		{
+			name: "unmatched explicit source before a delete",
+			refSpecs: []config.RefSpec{
+				"refs/heads/nosuch:refs/heads/nosuch",
+				":refs/heads/gone",
+			},
+			wantErr: ErrUnmatchedRefSpec,
+		},
+		{
+			name:     "wildcard source matching no ref",
+			refSpecs: []config.RefSpec{"refs/nosuch/*:refs/nosuch/*"},
+			wantErr:  NoErrAlreadyUpToDate,
+		},
+	}
+
+	for serverName, server := range servers {
+		for _, tt := range tests {
+			s.Run(serverName+"/"+tt.name, func() {
+				local, err := PlainClone(s.T().TempDir(), &CloneOptions{
+					URL:  s.GetBasicLocalRepositoryURL(),
+					Bare: true,
+				})
+				s.Require().NoError(err)
+				defer func() { _ = local.Close() }()
+
+				remote := NewRemote(local.Storer, &config.RemoteConfig{
+					Name: DefaultRemoteName,
+					URLs: []string{server.Storer.(*filesystem.Storage).Filesystem().Root()},
+				})
+
+				err = remote.Push(&PushOptions{RefSpecs: tt.refSpecs, Prune: tt.prune})
+				s.ErrorIs(err, tt.wantErr)
+
+				_, err = server.Reference("refs/heads/copy", true)
+				s.ErrorIs(err, plumbing.ErrReferenceNotFound)
+			})
+		}
+	}
+}
+
+func (s *RemoteSuite) TestPushUnmatchedRefSpecNamesSource() {
+	local, err := PlainClone(s.T().TempDir(), &CloneOptions{
+		URL:  s.GetBasicLocalRepositoryURL(),
+		Bare: true,
+	})
+	s.Require().NoError(err)
+	defer func() { _ = local.Close() }()
+
+	server, err := PlainInit(s.T().TempDir(), true)
+	s.Require().NoError(err)
+	defer func() { _ = server.Close() }()
+
+	remote := NewRemote(local.Storer, &config.RemoteConfig{
+		Name: DefaultRemoteName,
+		URLs: []string{server.Storer.(*filesystem.Storage).Filesystem().Root()},
+	})
+
+	err = remote.Push(&PushOptions{RefSpecs: []config.RefSpec{"refs/heads/nosuch:refs/heads/x"}})
+	s.ErrorContains(err, `"refs/heads/nosuch"`)
+}
+
+func (s *RemoteSuite) TestPushExplicitSourceRefSpecCases() {
+	local, err := PlainClone(s.T().TempDir(), &CloneOptions{
+		URL:  s.GetBasicLocalRepositoryURL(),
+		Bare: true,
+	})
+	s.Require().NoError(err)
+	defer func() { _ = local.Close() }()
+
+	head, err := local.Reference("refs/heads/master", true)
+	s.Require().NoError(err)
+
+	tests := []struct {
+		name    string
+		refSpec config.RefSpec
+	}{
+		{name: "local branch", refSpec: "refs/heads/master:refs/heads/new"},
+		{name: "object ID", refSpec: config.RefSpec(head.Hash().String() + ":refs/heads/new")},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			server, err := PlainInit(s.T().TempDir(), true)
+			s.Require().NoError(err)
+			defer func() { _ = server.Close() }()
+
+			remote := NewRemote(local.Storer, &config.RemoteConfig{
+				Name: DefaultRemoteName,
+				URLs: []string{server.Storer.(*filesystem.Storage).Filesystem().Root()},
+			})
+
+			s.NoError(remote.Push(&PushOptions{RefSpecs: []config.RefSpec{tt.refSpec}}))
+			AssertReferences(s.T(), server, map[string]string{"refs/heads/new": head.Hash().String()})
+		})
+	}
+}
+
 func (s *RemoteSuite) TestPushDeleteReference() {
 	fs, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(s.T().TempDir))
 	s.Require().NoError(err)
