@@ -436,14 +436,14 @@ func (p *Packfile) objectFromHeader(oh *ObjectHeader) (plumbing.EncodedObject, e
 		var fsObj *FSObject
 		if p.handle != nil {
 			fsObj = &FSObject{
-				hash:          oh.ID(),
-				offset:        oh.ContentOffset,
-				size:          oh.Size,
-				typ:           oh.Type,
-				index:         p.Index,
-				fs:            p.fs,
-				cache:         p.cache,
-				acquireRandom: p.openRandomReader,
+				hash:    oh.ID(),
+				offset:  oh.ContentOffset,
+				size:    oh.Size,
+				typ:     oh.Type,
+				index:   p.Index,
+				fs:      p.fs,
+				cache:   p.cache,
+				resolve: p.resolveHandle,
 			}
 		} else {
 			fsObj = NewFSObject(
