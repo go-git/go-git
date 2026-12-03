@@ -100,7 +100,7 @@ compatibility status with go-git.
 | `clean`         |             | ✅     |       |          |
 | `gc`            |             | ❌     |       |          |
 | `fsck`          |             | ❌     |       |          |
-| `reflog`        |             | ❌     |       |          |
+| `reflog`        |             | ⚠️ (partial)    | Read, append, and delete reflogs through `ReflogStorer`. Automatic logging is not supported. |          |
 | `filter-branch` |             | ❌     |       |          |
 | `instaweb`      |             | ❌     |       |          |
 | `archive`       |             | ❌     |       |          |
