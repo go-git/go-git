@@ -197,6 +197,8 @@ type Scanner struct {
 	rbuf *bufio.Reader
 
 	lowMemoryMode bool
+	// noChecksums skips the per-object CRC-32 and the pack checksum verification.
+	noChecksums bool
 }
 
 // NewScanner creates a new instance of Scanner.
@@ -218,7 +220,11 @@ func NewScanner(rs io.Reader, opts ...ScannerOption) *Scanner {
 		opt(r)
 	}
 
-	r.scannerReader = newScannerReader(rs, io.MultiWriter(crc, r.packhash), r.rbuf)
+	var hashes io.Writer
+	if !r.noChecksums {
+		hashes = io.MultiWriter(crc, r.packhash)
+	}
+	r.scannerReader = newScannerReader(rs, hashes, r.rbuf)
 
 	return r
 }
@@ -625,7 +631,7 @@ func packFooter(r *Scanner) (stateFn, error) {
 		return nil, fmt.Errorf("read pack checksum: %w", err)
 	}
 
-	if checksum.Compare(actual) != 0 {
+	if !r.noChecksums && checksum.Compare(actual) != 0 {
 		return nil, fmt.Errorf("%w: checksum mismatch: %q instead of %q",
 			ErrMalformedPackfile, hex.EncodeToString(actual), checksum)
 	}
