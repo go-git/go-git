@@ -11,10 +11,12 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/cache"
 	format "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/idxfile"
 	packutil "github.com/go-git/go-git/v6/plumbing/format/packfile/util"
@@ -338,4 +340,208 @@ func TestNewPackfile_ExternalResolverNotClosed(t *testing.T) {
 
 	// Second close is idempotent.
 	require.NoError(t, p.Close())
+}
+
+// entriesIndex is an index over the given entries, which may name objects by
+// IDs that differ from their content, like the index of an alternate that is
+// damaged or hostile.
+type entriesIndex struct {
+	entries []idxfile.Entry
+}
+
+func (idx *entriesIndex) find(h plumbing.Hash) (idxfile.Entry, bool) {
+	for _, e := range idx.entries {
+		if e.Hash.Equal(h) {
+			return e, true
+		}
+	}
+	return idxfile.Entry{}, false
+}
+
+func (idx *entriesIndex) Contains(h plumbing.Hash) (bool, error) {
+	_, ok := idx.find(h)
+	return ok, nil
+}
+
+func (idx *entriesIndex) MayContain(h plumbing.Hash) bool {
+	_, ok := idx.find(h)
+	return ok
+}
+
+func (idx *entriesIndex) FindOffset(h plumbing.Hash) (int64, error) {
+	if e, ok := idx.find(h); ok {
+		return int64(e.Offset), nil
+	}
+	return 0, plumbing.ErrObjectNotFound
+}
+
+func (idx *entriesIndex) FindCRC32(h plumbing.Hash) (uint32, error) {
+	if e, ok := idx.find(h); ok {
+		return e.CRC32, nil
+	}
+	return 0, plumbing.ErrObjectNotFound
+}
+
+func (idx *entriesIndex) FindHash(offset int64) (plumbing.Hash, error) {
+	for _, e := range idx.entries {
+		if e.Offset == uint64(offset) {
+			return e.Hash, nil
+		}
+	}
+	return plumbing.ZeroHash, plumbing.ErrObjectNotFound
+}
+
+func (idx *entriesIndex) Count() (int64, error) { return int64(len(idx.entries)), nil }
+
+func (idx *entriesIndex) Entries() (idxfile.EntryIter, error) {
+	return &entriesIter{entries: idx.entries}, nil
+}
+
+func (idx *entriesIndex) EntriesByOffset() (idxfile.EntryIter, error) {
+	return &entriesIter{entries: idx.entries}, nil
+}
+
+func (idx *entriesIndex) EntriesWithPrefix(prefix []byte) (idxfile.EntryIter, error) {
+	var matching []idxfile.Entry
+	for _, e := range idx.entries {
+		if e.Hash.HasPrefix(prefix) {
+			matching = append(matching, e)
+		}
+	}
+	return &entriesIter{entries: matching}, nil
+}
+
+func (idx *entriesIndex) Close() error { return nil }
+
+type entriesIter struct {
+	entries []idxfile.Entry
+}
+
+func (iter *entriesIter) Next() (*idxfile.Entry, error) {
+	if len(iter.entries) == 0 {
+		return nil, io.EOF
+	}
+	e := iter.entries[0]
+	iter.entries = iter.entries[1:]
+	return &e, nil
+}
+
+func (iter *entriesIter) Close() error {
+	iter.entries = nil
+	return nil
+}
+
+func newIndexedPackfile(t *testing.T, pack []byte, idx idxfile.Index, objectCache cache.Object) *Packfile {
+	t.Helper()
+
+	p := NewPackfile(writeTestPackFile(t, pack),
+		WithIdx(idx),
+		WithFs(osfs.New(t.TempDir())),
+		WithCache(objectCache),
+		WithLookupFromIndex(),
+	)
+	t.Cleanup(func() { _ = p.Close() })
+	return p
+}
+
+func TestLookupFromIndexNamesObjectByIndex(t *testing.T) {
+	t.Parallel()
+
+	pack, offsets := buildTestPack(t, testPackObject{typ: plumbing.BlobObject, content: []byte("indexed elsewhere")})
+	indexedAs := plumbing.NewHash("2222222222222222222222222222222222222222")
+	idx := &entriesIndex{entries: []idxfile.Entry{{Hash: indexedAs, Offset: uint64(offsets[0])}}}
+	p := newIndexedPackfile(t, pack, idx, cache.NewObjectLRUDefault())
+
+	obj, err := p.GetByOffset(offsets[0])
+	require.NoError(t, err)
+	require.Equal(t, indexedAs, obj.Hash())
+}
+
+func TestLookupFromIndexRejectsContentThatDiffersFromIDOnRead(t *testing.T) {
+	t.Parallel()
+
+	pack, offsets := buildTestPack(t, testPackObject{typ: plumbing.BlobObject, content: []byte("indexed elsewhere")})
+	indexedAs := plumbing.NewHash("2222222222222222222222222222222222222222")
+	idx := &entriesIndex{entries: []idxfile.Entry{{Hash: indexedAs, Offset: uint64(offsets[0])}}}
+	objectCache := cache.NewObjectLRUDefault()
+	p := newIndexedPackfile(t, pack, idx, objectCache)
+
+	obj, err := p.Get(indexedAs)
+	require.NoError(t, err)
+
+	r, err := obj.Reader()
+	require.NoError(t, err)
+	_, err = io.ReadAll(r)
+	require.NoError(t, r.Close())
+	require.ErrorIs(t, err, ErrMalformedPackfile)
+
+	_, cached := objectCache.Get(indexedAs)
+	require.False(t, cached, "content that does not match its ID must not be cached under it")
+}
+
+func TestLookupFromIndexCachesObjectOnceItsContentMatchesItsID(t *testing.T) {
+	t.Parallel()
+
+	content := []byte("indexed correctly")
+	pack, offsets := buildTestPack(t, testPackObject{typ: plumbing.BlobObject, content: content})
+	id := testObjectHash(plumbing.BlobObject, content)
+	idx := &entriesIndex{entries: []idxfile.Entry{{Hash: id, Offset: uint64(offsets[0])}}}
+	objectCache := cache.NewObjectLRUDefault()
+	p := newIndexedPackfile(t, pack, idx, objectCache)
+
+	obj, err := p.Get(id)
+	require.NoError(t, err)
+	_, cached := objectCache.Get(id)
+	require.False(t, cached, "an object is not cached before its content has been checked")
+
+	r, err := obj.Reader()
+	require.NoError(t, err)
+	got, err := io.ReadAll(r)
+	require.NoError(t, r.Close())
+	require.NoError(t, err)
+	require.Equal(t, content, got)
+
+	_, cached = objectCache.Get(id)
+	require.True(t, cached)
+}
+
+func TestLookupFromIndexDoesNotCacheDeltaBaseNamedByIndex(t *testing.T) {
+	t.Parallel()
+
+	base := []byte("base content")
+	target := []byte("target")
+	baseNamedByIndex := plumbing.NewHash("3333333333333333333333333333333333333333")
+	deltaID := plumbing.NewHash("4444444444444444444444444444444444444444")
+	pack, offsets := buildTestPack(t,
+		testPackObject{typ: plumbing.BlobObject, content: base},
+		testPackObject{
+			typ:       plumbing.REFDeltaObject,
+			content:   buildDelta(len(base), len(target), insertOp(target)),
+			reference: baseNamedByIndex,
+		},
+	)
+	idx := &entriesIndex{entries: []idxfile.Entry{
+		{Hash: baseNamedByIndex, Offset: uint64(offsets[0])},
+		{Hash: deltaID, Offset: uint64(offsets[1])},
+	}}
+	objectCache := cache.NewObjectLRUDefault()
+	p := newIndexedPackfile(t, pack, idx, objectCache)
+
+	obj, err := p.Get(deltaID)
+	require.NoError(t, err)
+	got, err := readAllContent(obj)
+	require.NoError(t, err)
+	require.Equal(t, target, got)
+
+	_, cached := objectCache.Get(baseNamedByIndex)
+	require.False(t, cached, "a delta base must not be cached under an ID that only the index gives it")
+}
+
+func readAllContent(obj plumbing.EncodedObject) ([]byte, error) {
+	r, err := obj.Reader()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
 }

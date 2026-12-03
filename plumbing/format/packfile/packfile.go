@@ -51,6 +51,10 @@ type Packfile struct {
 	m            sync.Mutex
 	objectIDSize int
 
+	// lookupFromIndex makes lookups read only an object's header. See
+	// [WithLookupFromIndex].
+	lookupFromIndex bool
+
 	once    sync.Once
 	onceErr error
 
@@ -86,7 +90,10 @@ func NewPackfile(
 	return p
 }
 
-// Get retrieves the encoded object in the packfile with the given hash.
+// Get retrieves the encoded object in the packfile with the given hash. A
+// damaged object is reported here, unless the Packfile was created with
+// [WithLookupFromIndex]: then the Hash of a non-delta object is the one the
+// index holds for it, and the content is checked against it when it is read.
 func (p *Packfile) Get(h plumbing.Hash) (plumbing.EncodedObject, error) {
 	if p.closed.Load() {
 		return nil, fs.ErrClosed
@@ -102,11 +109,12 @@ func (p *Packfile) Get(h plumbing.Hash) (plumbing.EncodedObject, error) {
 		return nil, fs.ErrClosed
 	}
 
-	return p.get(h)
+	return p.get(h, p.lookupFromIndex)
 }
 
 // GetByOffset retrieves the encoded object from the packfile at the given
-// offset.
+// offset. It reports a damaged object, or takes the Hash from the index and
+// leaves the check to the read, as [Packfile.Get] does.
 func (p *Packfile) GetByOffset(offset int64) (plumbing.EncodedObject, error) {
 	if p.closed.Load() {
 		return nil, fs.ErrClosed
@@ -122,7 +130,7 @@ func (p *Packfile) GetByOffset(offset int64) (plumbing.EncodedObject, error) {
 		return nil, fs.ErrClosed
 	}
 
-	return p.getByOffset(offset)
+	return p.getByOffset(offset, p.lookupFromIndex)
 }
 
 // ExternalBaseError is returned by [Packfile.GetTypeByOffset] when a delta
@@ -204,11 +212,16 @@ func (p *Packfile) GetSizeByOffset(offset int64) (size int64, err error) {
 // GetAll returns an iterator with all encoded objects in the packfile.
 // The iterator returned is not thread-safe, it should be used in the same
 // thread as the Packfile instance.
+//
+// The iterator stops with an error at a damaged object, unless the Packfile
+// was created with [WithLookupFromIndex]: then it returns every object, with
+// the Hash the index holds for it, and a damaged one fails when it is read.
 func (p *Packfile) GetAll() (storer.EncodedObjectIter, error) {
 	return p.GetByType(plumbing.AnyObject)
 }
 
-// GetByType returns all the objects of the given type.
+// GetByType returns all the objects of the given type. The iterator it returns
+// treats a damaged object as [Packfile.GetAll] does.
 func (p *Packfile) GetByType(typ plumbing.ObjectType) (storer.EncodedObjectIter, error) {
 	if p.closed.Load() {
 		return nil, fs.ErrClosed
@@ -264,7 +277,7 @@ func (p *Packfile) ID() (plumbing.Hash, error) {
 }
 
 // get is not threat-safe, and should only be called within packfile.go.
-func (p *Packfile) get(h plumbing.Hash) (plumbing.EncodedObject, error) {
+func (p *Packfile) get(h plumbing.Hash, indexed bool) (plumbing.EncodedObject, error) {
 	if obj, ok := p.cache.Get(h); ok {
 		return obj, nil
 	}
@@ -274,16 +287,16 @@ func (p *Packfile) get(h plumbing.Hash) (plumbing.EncodedObject, error) {
 		return nil, err
 	}
 
-	oh, err := p.headerFromOffset(offset)
+	oh, err := p.headerFromOffset(offset, h, indexed)
 	if err != nil {
 		return nil, err
 	}
 
-	return p.objectFromHeader(oh)
+	return p.objectFromHeader(oh, indexed)
 }
 
 // getByOffset is not threat-safe, and should only be called within packfile.go.
-func (p *Packfile) getByOffset(offset int64) (plumbing.EncodedObject, error) {
+func (p *Packfile) getByOffset(offset int64, indexed bool) (plumbing.EncodedObject, error) {
 	h, err := p.FindHash(offset)
 	if err != nil {
 		return nil, err
@@ -293,12 +306,12 @@ func (p *Packfile) getByOffset(offset int64) (plumbing.EncodedObject, error) {
 		return obj, nil
 	}
 
-	oh, err := p.headerFromOffset(offset)
+	oh, err := p.headerFromOffset(offset, h, indexed)
 	if err != nil {
 		return nil, err
 	}
 
-	return p.objectFromHeader(oh)
+	return p.objectFromHeader(oh, indexed)
 }
 
 func (p *Packfile) init() error {
@@ -378,20 +391,35 @@ func (p *Packfile) init() error {
 	return p.onceErr
 }
 
-func (p *Packfile) headerFromOffset(offset int64) (*ObjectHeader, error) {
-	err := p.scanner.SeekFromStart(offset)
+// headerFromOffset reads the object at offset. When indexed is false the
+// object is read in full, which sets the hash of a non-delta object from its
+// content. When indexed is true only its header is read, and id, the object's
+// hash from the index, names a non-delta object.
+func (p *Packfile) headerFromOffset(offset int64, id plumbing.Hash, indexed bool) (*ObjectHeader, error) {
+	if !indexed {
+		err := p.scanner.SeekFromStart(offset)
+		if err != nil {
+			return nil, err
+		}
+
+		if !p.scanner.Scan() {
+			if err := p.scanner.Error(); err != nil {
+				return nil, err
+			}
+			return nil, plumbing.ErrObjectNotFound
+		}
+
+		oh := p.scanner.Data().Value().(ObjectHeader)
+		return &oh, nil
+	}
+
+	oh, err := p.scanner.objectHeaderAt(offset)
 	if err != nil {
 		return nil, err
 	}
-
-	if !p.scanner.Scan() {
-		if err := p.scanner.Error(); err != nil {
-			return nil, err
-		}
-		return nil, plumbing.ErrObjectNotFound
+	if !oh.Type.IsDelta() {
+		oh.Hash = id
 	}
-
-	oh := p.scanner.Data().Value().(ObjectHeader)
 	return &oh, nil
 }
 
@@ -425,7 +453,7 @@ func (p *Packfile) Close() error {
 	return closer.Close()
 }
 
-func (p *Packfile) objectFromHeader(oh *ObjectHeader) (plumbing.EncodedObject, error) {
+func (p *Packfile) objectFromHeader(oh *ObjectHeader, indexed bool) (plumbing.EncodedObject, error) {
 	if oh == nil {
 		return nil, plumbing.ErrObjectNotFound
 	}
@@ -457,16 +485,21 @@ func (p *Packfile) objectFromHeader(oh *ObjectHeader) (plumbing.EncodedObject, e
 				p.file.Name(),
 				p.cache,
 			)
+			fsObj.verify = indexed
 		}
 
-		p.cache.Put(fsObj)
+		// An object named only by the index is cached once its content has
+		// been checked, by [FSObject.Reader].
+		if !indexed {
+			p.cache.Put(fsObj)
+		}
 		return fsObj, nil
 	}
 
-	return p.getMemoryObject(oh)
+	return p.getMemoryObject(oh, indexed)
 }
 
-func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, error) {
+func (p *Packfile) getMemoryObject(oh *ObjectHeader, indexed bool) (plumbing.EncodedObject, error) {
 	of := format.SHA1
 	if p.objectIDSize == format.SHA256.Size() {
 		of = format.SHA256
@@ -486,6 +519,10 @@ func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, er
 	switch oh.Type {
 	case plumbing.CommitObject, plumbing.TreeObject, plumbing.BlobObject, plumbing.TagObject:
 		err = p.scanner.inflateContent(oh.ContentOffset, w, oh.Size)
+		if err == nil && indexed && !obj.Hash().Equal(oh.Hash) {
+			err = fmt.Errorf("%w: object %s has content that hashes to %s",
+				ErrMalformedPackfile, oh.Hash, obj.Hash())
+		}
 
 	case plumbing.REFDeltaObject, plumbing.OFSDeltaObject:
 		var parent plumbing.EncodedObject
@@ -495,10 +532,10 @@ func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, er
 			var ok bool
 			parent, ok = p.cache.Get(oh.Reference)
 			if !ok {
-				parent, err = p.get(oh.Reference)
+				parent, err = p.get(oh.Reference, false)
 			}
 		case plumbing.OFSDeltaObject:
-			parent, err = p.getByOffset(oh.OffsetReference)
+			parent, err = p.getByOffset(oh.OffsetReference, false)
 		}
 
 		if err != nil {
