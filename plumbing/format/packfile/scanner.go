@@ -497,11 +497,15 @@ func (r *Scanner) readObjectHeader(offset int64) (ObjectHeader, error) {
 			}
 			oh.OffsetReference = oh.Offset - no
 		} else {
-			oh.Reference.ResetBySize(r.objectIDSize)
-			_, err := oh.Reference.ReadFrom(r.scannerReader)
-			if err != nil {
+			// Read into a local: passing a field of oh to the reader would move
+			// the whole header to the heap for every object, not only for
+			// REF deltas, the only entries that read a base ID here.
+			var reference plumbing.Hash
+			reference.ResetBySize(r.objectIDSize)
+			if _, err := reference.ReadFrom(r.scannerReader); err != nil {
 				return ObjectHeader{}, err
 			}
+			oh.Reference = reference
 		}
 	}
 

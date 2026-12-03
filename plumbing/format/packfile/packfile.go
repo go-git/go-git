@@ -282,7 +282,7 @@ func (p *Packfile) get(h plumbing.Hash) (plumbing.EncodedObject, error) {
 		return nil, err
 	}
 
-	return p.objectFromHeader(oh)
+	return p.objectFromHeader(&oh)
 }
 
 // getByOffset is not threat-safe, and should only be called within packfile.go.
@@ -301,7 +301,7 @@ func (p *Packfile) getByOffset(offset int64) (plumbing.EncodedObject, error) {
 		return nil, err
 	}
 
-	return p.objectFromHeader(oh)
+	return p.objectFromHeader(&oh)
 }
 
 func (p *Packfile) init() error {
@@ -417,21 +417,20 @@ func (p *Packfile) checkObjectCount() error {
 	return nil
 }
 
-func (p *Packfile) headerFromOffset(offset int64) (*ObjectHeader, error) {
+func (p *Packfile) headerFromOffset(offset int64) (ObjectHeader, error) {
 	err := p.scanner.SeekFromStart(offset)
 	if err != nil {
-		return nil, err
+		return ObjectHeader{}, err
 	}
 
 	if !p.scanner.Scan() {
 		if err := p.scanner.Error(); err != nil {
-			return nil, err
+			return ObjectHeader{}, err
 		}
-		return nil, plumbing.ErrObjectNotFound
+		return ObjectHeader{}, plumbing.ErrObjectNotFound
 	}
 
-	oh := p.scanner.Data().Value().(ObjectHeader)
-	return &oh, nil
+	return p.scanner.Data().Value().(ObjectHeader), nil
 }
 
 // Close the packfile and its resources. Subsequent calls to [Packfile.Get],
