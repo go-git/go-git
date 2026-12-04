@@ -1462,6 +1462,9 @@ func (r *Repository) FetchContext(ctx context.Context, o *FetchOptions) error {
 // Push performs a push to the remote. Returns NoErrAlreadyUpToDate if
 // the remote was already up-to-date, from the remote named as
 // FetchOptions.RemoteName.
+//
+// Returns ErrUnmatchedRefSpec if the source of an explicit refspec matches
+// nothing locally.
 func (r *Repository) Push(o *PushOptions) error {
 	return r.PushContext(context.Background(), o)
 }
