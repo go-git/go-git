@@ -56,13 +56,3 @@ func WithPackHandle(get PackHandleResolver) PackfileOption {
 		p.resolveHandle = get
 	}
 }
-
-// openRandomReader re-resolves the pack handle via resolveHandle
-// and returns a fresh random-access cursor.
-func (p *Packfile) openRandomReader() (RandomReader, error) {
-	h, err := p.resolveHandle()
-	if err != nil {
-		return nil, err
-	}
-	return h.OpenRandomReader()
-}

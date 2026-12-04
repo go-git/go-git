@@ -68,10 +68,12 @@ type FSObject struct {
 	pack     billy.File
 	packPath string
 	cache    cache.Object
-	// acquireRandom, when set, supersedes pack/packPath/fs in
-	// [FSObject.Reader]: each call yields a fresh cursor that
-	// Close releases.
-	acquireRandom func() (RandomReader, error)
+	// resolve, when set, supersedes pack/packPath/fs in [FSObject.Reader]:
+	// each call opens a fresh cursor on the resolved pack that Close
+	// releases. It must be the resolver the Packfile was given, not a method
+	// of the Packfile, so that a cached object does not keep the Packfile
+	// and its Scanner reachable.
+	resolve PackHandleResolver
 }
 
 // NewFSObject creates a new filesystem object.
@@ -121,8 +123,12 @@ func (o *FSObject) Reader() (io.ReadCloser, error) {
 		file io.Closer
 	)
 
-	if o.acquireRandom != nil {
-		cur, err := o.acquireRandom()
+	if o.resolve != nil {
+		h, err := o.resolve()
+		if err != nil {
+			return nil, err
+		}
+		cur, err := h.OpenRandomReader()
 		if err != nil {
 			return nil, err
 		}
