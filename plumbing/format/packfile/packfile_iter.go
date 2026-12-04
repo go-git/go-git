@@ -31,19 +31,19 @@ func (i *objectIter) next() (plumbing.EncodedObject, error) {
 			return nil, err
 		}
 
-		oh, err := i.p.headerFromOffset(int64(e.Offset))
+		oh, err := i.p.headerFromOffset(int64(e.Offset), e.Hash, i.p.lookupFromIndex)
 		if err != nil {
 			return nil, err
 		}
 
 		if i.typ == plumbing.AnyObject {
-			return i.p.objectFromHeader(oh)
+			return i.p.objectFromHeader(oh, i.p.lookupFromIndex)
 		}
 
 		// Current object header type is a delta, get the actual object to
 		// assess the actual type.
 		if oh.Type.IsDelta() {
-			o, err := i.p.objectFromHeader(oh)
+			o, err := i.p.objectFromHeader(oh, i.p.lookupFromIndex)
 			if err != nil {
 				return nil, err
 			}
@@ -55,7 +55,7 @@ func (i *objectIter) next() (plumbing.EncodedObject, error) {
 		}
 
 		if oh.Type == i.typ {
-			return i.p.objectFromHeader(oh)
+			return i.p.objectFromHeader(oh, i.p.lookupFromIndex)
 		}
 
 		continue

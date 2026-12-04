@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sync"
@@ -1603,4 +1604,97 @@ func TestEncodedObjectTypeFollowsBasesOutsideThePack(t *testing.T) {
 
 	_, err = types.EncodedObjectType(cycleA)
 	require.ErrorIs(t, err, packfile.ErrMalformedPackfile)
+}
+
+func blobEntry(content []byte) rawPackEntry {
+	o := &plumbing.MemoryObject{}
+	o.SetType(plumbing.BlobObject)
+	_, _ = o.Write(content)
+	return rawPackEntry{hash: o.Hash(), typ: plumbing.BlobObject, data: content}
+}
+
+func randomBlobContent(seed uint64, size int) []byte {
+	content := make([]byte, size)
+	rng := rand.New(rand.NewPCG(seed, seed+1))
+	for i := range content {
+		content[i] = byte(rng.Uint32())
+	}
+	return content
+}
+
+// writeDamagedPack writes a pack of three blobs and damages the zlib stream of
+// the second. It returns the objects, the object storage that reads them and
+// the hash of the damaged one.
+func writeDamagedPack(t *testing.T) (*Storage, []plumbing.Hash, plumbing.Hash) {
+	t.Helper()
+	fs := osfs.New(t.TempDir())
+	entries := []rawPackEntry{
+		blobEntry(randomBlobContent(21, 4_000)),
+		blobEntry(randomBlobContent(22, 100_000)),
+		blobEntry(randomBlobContent(23, 4_000)),
+	}
+	writeRawPack(t, fs, entries...)
+
+	packs, err := filepath.Glob(filepath.Join(fs.Root(), "objects", "pack", "*.pack"))
+	require.NoError(t, err)
+	require.Len(t, packs, 1)
+	f, err := os.OpenFile(packs[0], os.O_RDWR, 0)
+	require.NoError(t, err)
+	const secondEntry = 12 + 4_000 + 40
+	_, err = f.WriteAt([]byte{0xde, 0xad, 0xbe, 0xef}, secondEntry+50_000)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	objects := NewStorage(fs, cache.NewObjectLRUDefault())
+	t.Cleanup(func() { _ = objects.Close() })
+	hashes := []plumbing.Hash{entries[0].hash, entries[1].hash, entries[2].hash}
+	return objects, hashes, entries[1].hash
+}
+
+// TestEncodedObjectOfDamagedPackedObject checks that a damaged object is
+// reported when it is looked up, and that the objects around it stay readable.
+func TestEncodedObjectOfDamagedPackedObject(t *testing.T) {
+	t.Parallel()
+	objects, hashes, damaged := writeDamagedPack(t)
+
+	obj, err := objects.EncodedObject(plumbing.BlobObject, damaged)
+	require.Error(t, err)
+	require.Nil(t, obj)
+	require.NotErrorIs(t, err, plumbing.ErrObjectNotFound)
+
+	for _, h := range []plumbing.Hash{hashes[0], hashes[2]} {
+		obj, err := objects.EncodedObject(plumbing.BlobObject, h)
+		require.NoError(t, err)
+		r, err := obj.Reader()
+		require.NoError(t, err)
+		_, err = io.Copy(io.Discard, r)
+		require.NoError(t, err)
+		require.NoError(t, r.Close())
+	}
+}
+
+// TestIterEncodedObjectsStopsAtDamagedPackedObject checks that iterating over
+// a pack stops with an error at a damaged object.
+func TestIterEncodedObjectsStopsAtDamagedPackedObject(t *testing.T) {
+	t.Parallel()
+	objects, _, _ := writeDamagedPack(t)
+
+	iter, err := objects.IterEncodedObjects(plumbing.BlobObject)
+	require.NoError(t, err)
+	defer iter.Close()
+
+	err = iter.ForEach(func(plumbing.EncodedObject) error { return nil })
+	require.Error(t, err)
+}
+
+// TestEncoderReportsDamagedPackedObject checks that building a pack that
+// includes a damaged object fails, rather than producing a pack that holds
+// content that does not match its ID.
+func TestEncoderReportsDamagedPackedObject(t *testing.T) {
+	t.Parallel()
+	objects, hashes, _ := writeDamagedPack(t)
+
+	var out bytes.Buffer
+	_, err := packfile.NewEncoder(&out, objects, false).Encode(hashes, 0)
+	require.Error(t, err)
 }

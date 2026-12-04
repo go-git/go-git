@@ -557,6 +557,16 @@ func TestBoundedReadCloser(t *testing.T) {
 		assert.Equal(t, "hello", string(got))
 	})
 
+	t.Run("underrun surfaces ErrInflatedSizeShort", func(t *testing.T) {
+		t.Parallel()
+
+		rc := io.NopCloser(bytes.NewReader([]byte("hello")))
+		b := NewBoundedReadCloser(rc, 9)
+		got, err := io.ReadAll(b)
+		assert.ErrorIs(t, err, ErrInflatedSizeShort)
+		assert.Equal(t, "hello", string(got))
+	})
+
 	t.Run("Close forwards to underlying", func(t *testing.T) {
 		t.Parallel()
 

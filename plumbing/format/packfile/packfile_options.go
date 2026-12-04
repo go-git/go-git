@@ -42,3 +42,30 @@ func WithObjectIDSize(sz int) PackfileOption {
 		p.objectIDSize = sz
 	}
 }
+
+// WithLookupFromIndex makes lookups cheaper by reading only the header of a
+// non-delta object. Without it, a lookup inflates the object and hashes it, so
+// that a damaged object is reported by Get, GetByOffset, GetByType and GetAll.
+//
+// With it, the lookup trusts the index and does not check the content:
+//
+//   - the Hash of a non-delta object is the one the index holds for it, and a
+//     damaged zlib stream, or an object shorter than it declares, is reported
+//     when the object is read, not by the lookup. Iterating with GetByType or
+//     GetAll continues past such an object.
+//   - an [FSObject] hashes its content as it is read and, when the reader
+//     reaches EOF, returns an error wrapping [ErrMalformedPackfile] if the hash
+//     differs from the Hash the lookup returned.
+//   - an object is added to the cache only after its content has been checked
+//     against its ID, so a cache that other readers share is never populated
+//     from the index alone. The base of a delta is looked up without this
+//     option, and so is checked.
+//
+// A Packfile that was not given [WithFs] returns objects with their content in
+// memory. It checks them against the index in the lookup, which already reads
+// the content.
+func WithLookupFromIndex() PackfileOption {
+	return func(p *Packfile) {
+		p.lookupFromIndex = true
+	}
+}

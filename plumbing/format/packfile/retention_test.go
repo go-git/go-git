@@ -43,17 +43,28 @@ const smallObjectSize = 200
 
 func contentOf(i int) string { return fmt.Sprintf("%0*d", smallObjectSize, i) }
 
-func newSmallObjectPack(t *testing.T, objects int) smallObjectPack {
+func newSmallObjectPack(t testing.TB, objects int) smallObjectPack {
+	t.Helper()
+
+	contents := make([][]byte, objects)
+	for i := range objects {
+		contents[i] = []byte(contentOf(i))
+	}
+	return newBlobPack(t, contents)
+}
+
+// newBlobPack returns a pack holding one blob per content.
+func newBlobPack(t testing.TB, contents [][]byte) smallObjectPack {
 	t.Helper()
 
 	src := memory.NewStorage()
-	hashes := make([]plumbing.Hash, 0, objects)
-	for i := range objects {
+	hashes := make([]plumbing.Hash, 0, len(contents))
+	for _, content := range contents {
 		o := src.NewEncodedObject()
 		o.SetType(plumbing.BlobObject)
 		w, err := o.Writer()
 		require.NoError(t, err)
-		_, err = io.WriteString(w, contentOf(i))
+		_, err = w.Write(content)
 		require.NoError(t, err)
 		require.NoError(t, w.Close())
 		h, err := src.SetEncodedObject(o)
@@ -88,17 +99,17 @@ func newSmallObjectPack(t *testing.T, objects int) smallObjectPack {
 
 // newPackfile returns a Packfile in handle mode, the way the filesystem
 // storage opens one for a single object read.
-func (s smallObjectPack) newPackfile(objectCache cache.Object) *packfile.Packfile {
+func (s smallObjectPack) newPackfile(objectCache cache.Object, opts ...packfile.PackfileOption) *packfile.Packfile {
 	handle := s.handle
-	return packfile.NewPackfile(nil,
+	return packfile.NewPackfile(nil, append([]packfile.PackfileOption{
 		packfile.WithPackHandle(func() (packfile.PackHandle, error) { return handle, nil }),
 		packfile.WithIdx(s.idx),
 		packfile.WithFs(s.fs),
 		packfile.WithCache(objectCache),
-	)
+	}, opts...)...)
 }
 
-func (s smallObjectPack) read(t *testing.T, p *packfile.Packfile, i int) plumbing.EncodedObject {
+func (s smallObjectPack) read(t testing.TB, p *packfile.Packfile, i int) plumbing.EncodedObject {
 	t.Helper()
 
 	offset, err := s.idx.FindOffset(s.hashes[i])
