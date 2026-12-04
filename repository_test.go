@@ -729,16 +729,13 @@ func TestPlainCloneContext_EmptyRemoteDoesNotCleanup(t *testing.T) {
 	assert.NoError(t, statErr,
 		"PlainCloneContext must not remove .git when cloning an empty remote")
 
-	// HEAD must be a valid symbolic reference (not .invalid), because
-	// AllowEmptyRepo skips withPartialInit and fully initialises the repo.
+	// HEAD must not be left at the .invalid placeholder used while cloning.
 	head, err := r.Reference(plumbing.HEAD, false)
 	require.NoError(t, err)
 	assert.Equal(t, plumbing.SymbolicReference, head.Type())
 	assert.NotEqual(t, plumbing.Invalid, head.Target(),
 		"HEAD must not point to .invalid when AllowEmptyRepo is set")
 
-	// The repository should be re-openable — a fully initialised repo has
-	// its config persisted (unlike a partialInit repo).
 	reopened, err := PlainOpen(dest)
 	require.NoError(t, err)
 	defer func() { _ = reopened.Close() }()
@@ -746,6 +743,78 @@ func TestPlainCloneContext_EmptyRemoteDoesNotCleanup(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, reopenedRemotes, 1)
 	assert.Equal(t, "origin", reopenedRemotes[0].Config().Name)
+}
+
+func TestPlainCloneContext_AllowEmptyRepoSHA256Remote(t *testing.T) {
+	t.Parallel()
+
+	t.Run("populated", func(t *testing.T) {
+		t.Parallel()
+
+		f := fixtures.ByTag(".git").ByObjectFormat("sha256").One()
+		require.NotNil(t, f, "fixture not found")
+
+		for _, srv := range server.All(server.Loader(t, f)) {
+			endpoint, err := srv.Start()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, srv.Close()) })
+
+			dest := t.TempDir()
+			r, err := PlainClone(dest, &CloneOptions{URL: endpoint, AllowEmptyRepo: true})
+			require.NoError(t, err)
+			defer func() { _ = r.Close() }()
+
+			head, err := r.Head()
+			require.NoError(t, err)
+			_, err = r.CommitObject(head.Hash())
+			require.NoError(t, err)
+
+			reopened, err := PlainOpen(dest)
+			require.NoError(t, err)
+			defer func() { _ = reopened.Close() }()
+			cfg, err := reopened.Config()
+			require.NoError(t, err)
+			assert.Equal(t, formatcfg.SHA256, cfg.Extensions.ObjectFormat)
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		t.Parallel()
+
+		remote := filepath.Join(t.TempDir(), "remote.git")
+		remoteRepo, err := PlainInit(remote, true, WithObjectFormat(formatcfg.SHA256))
+		require.NoError(t, err)
+		require.NoError(t, remoteRepo.Close())
+
+		for _, isBare := range []bool{false, true} {
+			t.Run(fmt.Sprintf("bare=%t", isBare), func(t *testing.T) {
+				t.Parallel()
+
+				dest := filepath.Join(t.TempDir(), "clone")
+				r, err := PlainClone(dest, &CloneOptions{
+					URL:            remote,
+					Bare:           isBare,
+					AllowEmptyRepo: true,
+				})
+				require.NoError(t, err)
+				require.NoError(t, r.Close())
+
+				reopened, err := PlainOpen(dest)
+				require.NoError(t, err)
+				defer func() { _ = reopened.Close() }()
+
+				cfg, err := reopened.Config()
+				require.NoError(t, err)
+				assert.Equal(t, formatcfg.SHA256, cfg.Extensions.ObjectFormat)
+				assert.Equal(t, formatcfg.RepositoryFormatVersion(formatcfg.Version1), cfg.Core.RepositoryFormatVersion)
+				assert.Equal(t, isBare, cfg.Core.IsBare)
+
+				head, err := reopened.Reference(plumbing.HEAD, false)
+				require.NoError(t, err)
+				assert.Equal(t, plumbing.Master, head.Target())
+			})
+		}
+	})
 }
 
 // A single-branch clone of a missing branch narrows ls-refs to HEAD, which
