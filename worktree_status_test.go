@@ -282,6 +282,56 @@ func TestStatusMatchesReferenceGitForIgnoreLayouts(t *testing.T) {
 			"foo/bar/baz.txt": "x\n",
 			"foo/other.txt":   "x\n",
 		},
+	}, {
+		name: "content of a directory excluded by a trailing double star, one file re-included",
+		files: map[string]string{
+			".gitignore": "**/x/y/**\n!**/x/y/keep\n",
+			"x/y/keep":   "x\n",
+			"x/y/drop":   "x\n",
+			"x/x/y/keep": "x\n",
+			"x/x/y/drop": "x\n",
+			"x/x/y/z/f":  "x\n",
+		},
+	}, {
+		name: "directory-only double star, then the same pattern negated",
+		files: map[string]string{
+			".gitignore":   "a/**/\n!a/**/\n",
+			"a/f":          "x\n",
+			"a/b/file":     "x\n",
+			"a/b/sub/file": "x\n",
+		},
+	}, {
+		name: "directory-only double star, then one directory re-included",
+		files: map[string]string{
+			".gitignore":   "a/**/\n!a/b/\n",
+			"a/f":          "x\n",
+			"a/b/file":     "x\n",
+			"a/b/sub/file": "x\n",
+		},
+	}, {
+		name: "directory-only double star alone",
+		files: map[string]string{
+			".gitignore":   "a/**/\n",
+			"a/f":          "x\n",
+			"a/b/file":     "x\n",
+			"a/b/sub/file": "x\n",
+		},
+	}, {
+		name: "directory re-included before a directory-only double star",
+		files: map[string]string{
+			".gitignore":   "!a/b/\na/**/\n",
+			"a/f":          "x\n",
+			"a/b/file":     "x\n",
+			"a/b/sub/file": "x\n",
+		},
+	}, {
+		name: "directory-only double star, then a file of a re-included directory excluded again",
+		files: map[string]string{
+			".gitignore":   "a/**/\n!a/b/\na/b/file\n",
+			"a/f":          "x\n",
+			"a/b/file":     "x\n",
+			"a/b/sub/file": "x\n",
+		},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

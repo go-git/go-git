@@ -126,7 +126,7 @@ func (w *Worktree) autoAddModifiedAndDeleted() error {
 			continue
 		}
 
-		if _, _, err := w.doAddFile(cfg, idx, s, path, nil); err != nil {
+		if _, _, err := w.doAddFile(cfg, idx, s, path); err != nil {
 			return err
 		}
 	}
