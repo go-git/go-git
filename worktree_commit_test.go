@@ -612,7 +612,7 @@ func (s *WorktreeSuite) TestAddAndCommitWithSkipStatusPathNotModified() {
 	s.Equal(Untracked, foo.Staging)
 	s.Equal(Untracked, foo.Worktree)
 
-	patch, err := commit2.Patch(commit1)
+	patch, err := commit2.Patch(commit1, nil)
 	s.Require().NoError(err)
 	files := patch.FilePatches()
 	s.Nil(files)

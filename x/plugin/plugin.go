@@ -113,6 +113,14 @@ func newKey[T any](name Name) key[T] {
 	return newKeyWithValidator[T](name, nil)
 }
 
+func newKeyWithDefault[T any](name Name, factory func() T) key[T] {
+	k := newKey[T](name)
+	mu.Lock()
+	defer mu.Unlock()
+	entries[name].factory = factory
+	return k
+}
+
 // newKeyWithValidator creates a new plugin entry key with the given name
 // and optional registration-time validator.
 func newKeyWithValidator[T any](name Name, validate func(T) error) key[T] {

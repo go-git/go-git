@@ -175,3 +175,30 @@ func TestRegisterRunsValidator(t *testing.T) { //nolint:paralleltest // modifies
 	assert.ErrorIs(t, Register(key, func() string { return "bad" }), wantErr)
 	assert.NoError(t, Register(key, func() string { return "good" }))
 }
+
+func TestDefaultFactory(t *testing.T) { //nolint:paralleltest // modifies global plugin state
+	resetGlobal()
+	calls := 0
+	key := newKeyWithDefault("default", func() int {
+		calls++
+		return calls
+	})
+	require.True(t, Has(key))
+	require.Zero(t, calls, "key creation must not resolve the factory")
+	first, err := Get(key)
+	require.NoError(t, err)
+	second, err := Get(key)
+	require.NoError(t, err)
+	require.Equal(t, 1, first)
+	require.Equal(t, 2, second)
+	require.ErrorIs(t, Register(key, func() int { return 3 }), ErrFrozen)
+}
+
+func TestReplaceDefaultFactory(t *testing.T) { //nolint:paralleltest // modifies global plugin state
+	resetGlobal()
+	key := newKeyWithDefault("default", func() string { return "default" })
+	require.NoError(t, Register(key, func() string { return "replacement" }))
+	value, err := Get(key)
+	require.NoError(t, err)
+	require.Equal(t, "replacement", value)
+}

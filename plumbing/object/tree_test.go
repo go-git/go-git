@@ -508,7 +508,7 @@ func (s *TreeSuite) TestPatchContext_ToNil() {
 	tree, err := commit.Tree()
 	s.NoError(err)
 
-	patch, err := tree.PatchContext(context.Background(), nil)
+	patch, err := tree.PatchContext(context.Background(), nil, nil)
 	s.NoError(err)
 
 	s.Equal(242971, len(patch.String()))

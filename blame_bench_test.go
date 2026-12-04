@@ -108,7 +108,7 @@ func benchmarkBlame(b *testing.B, open func() (storer.EncodedObjectStorer, error
 
 	// Only count what Blame looks up, not the commit it starts from.
 	clear(lookups)
-	_, err = Blame(c, path)
+	_, err = Blame(c, path, nil)
 	closeBlameBenchmarkStorage(b, s)
 	if err != nil {
 		b.Fatal(err)
@@ -128,7 +128,7 @@ func benchmarkBlame(b *testing.B, open func() (storer.EncodedObjectStorer, error
 			if err != nil {
 				b.Fatal(err)
 			}
-			if _, err := Blame(c, path); err != nil {
+			if _, err := Blame(c, path, nil); err != nil {
 				b.Fatal(err)
 			}
 
@@ -154,12 +154,12 @@ func benchmarkBlame(b *testing.B, open func() (storer.EncodedObjectStorer, error
 		}
 
 		// Fill the caches before timing.
-		if _, err := Blame(c, path); err != nil {
+		if _, err := Blame(c, path, nil); err != nil {
 			b.Fatal(err)
 		}
 
 		for b.Loop() {
-			if _, err := Blame(c, path); err != nil {
+			if _, err := Blame(c, path, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

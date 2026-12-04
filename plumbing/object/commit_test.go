@@ -134,7 +134,7 @@ func (s *SuiteCommit) TestPatch() {
 	from := s.commit(plumbing.NewHash("918c48b83bd081e863dbe1b80f8998f058cd8294"))
 	to := s.commit(plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"))
 
-	patch, err := from.Patch(to)
+	patch, err := from.Patch(to, nil)
 	s.NoError(err)
 
 	buf := bytes.NewBuffer(nil)
@@ -161,7 +161,7 @@ index 0000000000000000000000000000000000000000..9dea2395f5403188298c1dabe8bdafe5
 	from = s.commit(plumbing.NewHash("b8e471f58bcbca63b07bda20e428190409c2db47"))
 	to = s.commit(plumbing.NewHash("35e85108805c84807bc66a02d91535e1e24b38b9"))
 
-	patch, err = from.Patch(to)
+	patch, err = from.Patch(to, nil)
 	s.NoError(err)
 
 	buf.Reset()
@@ -189,7 +189,7 @@ func (s *SuiteCommit) TestPatchContext() {
 	from := s.commit(plumbing.NewHash("918c48b83bd081e863dbe1b80f8998f058cd8294"))
 	to := s.commit(plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"))
 
-	patch, err := from.PatchContext(context.Background(), to)
+	patch, err := from.PatchContext(context.Background(), to, nil)
 	s.NoError(err)
 
 	buf := bytes.NewBuffer(nil)
@@ -216,7 +216,7 @@ index 0000000000000000000000000000000000000000..9dea2395f5403188298c1dabe8bdafe5
 	from = s.commit(plumbing.NewHash("b8e471f58bcbca63b07bda20e428190409c2db47"))
 	to = s.commit(plumbing.NewHash("35e85108805c84807bc66a02d91535e1e24b38b9"))
 
-	patch, err = from.PatchContext(context.Background(), to)
+	patch, err = from.PatchContext(context.Background(), to, nil)
 	s.NoError(err)
 
 	buf.Reset()
@@ -243,7 +243,7 @@ Binary files /dev/null and b/binary.jpg differ
 func (s *SuiteCommit) TestPatchContext_ToNil() {
 	from := s.commit(plumbing.NewHash("918c48b83bd081e863dbe1b80f8998f058cd8294"))
 
-	patch, err := from.PatchContext(context.Background(), nil)
+	patch, err := from.PatchContext(context.Background(), nil, nil)
 	s.NoError(err)
 
 	s.Equal(242679, len(patch.String()))
@@ -587,7 +587,7 @@ func (s *SuiteCommit) TestPatchCancel() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	patch, err := from.PatchContext(ctx, to)
+	patch, err := from.PatchContext(ctx, to, nil)
 	s.Nil(patch)
 	s.ErrorContains(err, "operation canceled")
 }
