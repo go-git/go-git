@@ -756,6 +756,53 @@ func (s *SuiteDotGit) TestRefEmptyWithoutPackedEntry() {
 	s.Require().Nil(ref)
 }
 
+func (s *SuiteDotGit) TestRefFetchHead() {
+	const (
+		first       = "1111111111111111111111111111111111111111"
+		second      = "2222222222222222222222222222222222222222"
+		firstSHA256 = "1111111111111111111111111111111111111111111111111111111111111111"
+	)
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{name: "one line", content: first + "\t\tbranch 'main' of example.com:repo\n", want: first},
+		{name: "first of two lines", content: first + "\t\tbranch 'main' of .\n" + second + "\tnot-for-merge\tbranch 'dev' of .\n", want: first},
+		{name: "not-for-merge first", content: second + "\tnot-for-merge\tbranch 'dev' of .\n" + first + "\t\tbranch 'main' of .\n", want: second},
+		{name: "CRLF", content: first + "\t\tbranch 'main' of .\r\n", want: first},
+		{name: "space separator", content: first + " branch 'main' of .\n", want: first},
+		{name: "object id only", content: first + "\n", want: first},
+		{name: "no trailing newline", content: first, want: first},
+		{name: "uppercase", content: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" + "\t\tbranch 'main' of .\n", want: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{name: "SHA-256", content: firstSHA256 + "\t\tbranch 'main' of .\n", want: firstSHA256},
+		{name: "empty"},
+		{name: "blank first line", content: "\n" + first + "\t\tbranch 'main' of .\n"},
+		{name: "garbage first line", content: "garbage\n" + first + "\t\tbranch 'main' of .\n"},
+		{name: "leading space", content: " " + first + "\t\tbranch 'main' of .\n"},
+		{name: "short object id", content: first[:10] + "\t\tbranch 'main' of .\n"},
+		{name: "object id runs into text", content: first + "branch\n"},
+		{name: "symbolic", content: "ref: refs/heads/main\n"},
+	} {
+		s.Run(tc.name, func() {
+			fs := s.EmptyFS()
+			s.Require().NoError(util.WriteFile(fs, "refs/heads/main", []byte(second+"\n"), 0o644))
+			s.Require().NoError(util.WriteFile(fs, "FETCH_HEAD", []byte(tc.content), 0o644))
+
+			ref, err := New(fs).Ref("FETCH_HEAD")
+			if tc.want == "" {
+				s.Require().ErrorIs(err, plumbing.ErrReferenceNotFound)
+				s.Require().Nil(ref)
+				return
+			}
+			s.Require().NoError(err)
+			s.Equal(plumbing.HashReference, ref.Type())
+			s.Equal(plumbing.ReferenceName("FETCH_HEAD"), ref.Name())
+			s.Equal(tc.want, ref.Hash().String())
+		})
+	}
+}
+
 func BenchmarkRefMultipleTimes(b *testing.B) {
 	fs, err := fixtures.Basic().ByTag(".git").One().DotGit()
 	if err != nil {
