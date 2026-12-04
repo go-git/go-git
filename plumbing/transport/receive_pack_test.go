@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
@@ -1590,5 +1591,109 @@ func TestReceivePackRejectsCompleteWhitespaceRefname(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestReceivePackObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	ref := plumbing.ReferenceName("refs/heads/main")
+	sha1Old := plumbing.NewHash(receivePackTestHash)
+	sha256Old := plumbing.NewHash(strings.Repeat("01", 32))
+
+	tests := []struct {
+		name         string
+		repoFormat   formatcfg.ObjectFormat
+		clientFormat []string
+		cmd          *packp.Command
+		wantErr      string
+	}{
+		{
+			name:         "sha256 repository accepts sha256 client",
+			repoFormat:   formatcfg.SHA256,
+			clientFormat: []string{"sha256"},
+			cmd:          &packp.Command{Name: ref, Old: sha256Old, New: plumbing.ZeroID(formatcfg.SHA256)},
+		},
+		{
+			name:       "sha256 repository refuses client without object-format",
+			repoFormat: formatcfg.SHA256,
+			cmd:        &packp.Command{Name: ref, Old: sha256Old, New: plumbing.ZeroID(formatcfg.SHA256)},
+			wantErr:    `client object format "sha1" does not match repository object format "sha256"`,
+		},
+		{
+			name:         "sha256 repository refuses sha1 client",
+			repoFormat:   formatcfg.SHA256,
+			clientFormat: []string{"sha1"},
+			cmd:          &packp.Command{Name: ref, Old: sha256Old, New: plumbing.ZeroID(formatcfg.SHA256)},
+			wantErr:      `client object format "sha1" does not match repository object format "sha256"`,
+		},
+		{
+			name:         "sha256 repository refuses sha1 new id",
+			repoFormat:   formatcfg.SHA256,
+			clientFormat: []string{"sha256"},
+			cmd:          &packp.Command{Name: ref, Old: sha256Old, New: plumbing.ZeroHash},
+			wantErr:      "object id in sha1",
+		},
+		{
+			name:         "sha256 repository refuses sha1 old id",
+			repoFormat:   formatcfg.SHA256,
+			clientFormat: []string{"sha256"},
+			cmd:          &packp.Command{Name: ref, Old: sha1Old, New: plumbing.ZeroID(formatcfg.SHA256)},
+			wantErr:      "object id in sha1",
+		},
+		{
+			name:         "sha1 repository refuses sha256 client",
+			repoFormat:   formatcfg.SHA1,
+			clientFormat: []string{"sha256"},
+			cmd:          &packp.Command{Name: ref, Old: sha1Old, New: plumbing.ZeroHash},
+			wantErr:      `client object format "sha256" does not match repository object format "sha1"`,
+		},
+		{
+			name:       "sha1 repository refuses sha256 ids",
+			repoFormat: formatcfg.SHA1,
+			cmd:        &packp.Command{Name: ref, Old: sha256Old, New: plumbing.ZeroID(formatcfg.SHA256)},
+			wantErr:    "object id in sha256",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			st := memory.NewStorage(memory.WithObjectFormat(tc.repoFormat))
+			current := tc.cmd.Old
+			require.NoError(t, st.SetReference(plumbing.NewHashReference(ref, current)))
+
+			caps := capability.List{}
+			caps.Add(capability.ReportStatus)
+			if tc.clientFormat != nil {
+				caps.Set(capability.ObjectFormat, tc.clientFormat...)
+			}
+			var body bytes.Buffer
+			require.NoError(t, (&packp.UpdateRequests{
+				Capabilities: caps,
+				Commands:     []*packp.Command{tc.cmd},
+			}).Encode(&body))
+
+			var out bytes.Buffer
+			err := ReceivePack(
+				context.Background(),
+				st,
+				io.NopCloser(&body),
+				ioutil.WriteNopCloser(&out),
+				&ReceivePackRequest{StatelessRPC: true},
+			)
+
+			got, refErr := st.Reference(ref)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				assert.Contains(t, out.String(), "ok refs/heads/main")
+				assert.ErrorIs(t, refErr, plumbing.ErrReferenceNotFound)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			require.NoError(t, refErr)
+			assert.Equal(t, current, got.Hash())
+		})
 	}
 }

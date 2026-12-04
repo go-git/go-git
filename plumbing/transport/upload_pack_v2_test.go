@@ -12,10 +12,12 @@ import (
 
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/storage/filesystem"
+	"github.com/go-git/go-git/v6/storage/memory"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
@@ -344,4 +346,43 @@ func TestUploadPackV2FetchNotReadyContinuesNegotiation(t *testing.T) {
 	require.Contains(t, out, "NAK")
 	require.NotContains(t, out, "ready")
 	require.NotContains(t, out, "packfile")
+}
+
+func TestUploadPackV2ObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		repoFormat formatcfg.ObjectFormat
+		headers    []string
+		wantErr    string
+	}{
+		{name: "sha256 repository accepts sha256 client", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha256"}},
+		{name: "sha256 repository refuses client without object-format", repoFormat: formatcfg.SHA256, wantErr: `client object format "sha1" does not match repository object format "sha256"`},
+		{name: "sha256 repository refuses sha1 client", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha1"}, wantErr: `client object format "sha1" does not match repository object format "sha256"`},
+		{name: "sha1 repository accepts client without object-format", repoFormat: formatcfg.SHA1},
+		{name: "sha1 repository refuses sha256 client", repoFormat: formatcfg.SHA1, headers: []string{"object-format=sha256"}, wantErr: `client object format "sha256" does not match repository object format "sha1"`},
+		{name: "unknown object format", repoFormat: formatcfg.SHA1, headers: []string{"object-format=md5"}, wantErr: `object format "md5" is not supported`},
+	}
+
+	for _, tc := range tests {
+		for _, command := range []string{"ls-refs", "fetch"} {
+			t.Run(tc.name+"/"+command, func(t *testing.T) {
+				t.Parallel()
+
+				st := memory.NewStorage(memory.WithObjectFormat(tc.repoFormat))
+				var out bytes.Buffer
+				err := UploadPack(context.TODO(), st, v2Request(t, command, tc.headers, nil), ioutil.WriteNopCloser(&out), &UploadPackRequest{
+					GitProtocol:  "version=2",
+					StatelessRPC: true,
+				})
+				if tc.wantErr == "" {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorContains(t, err, tc.wantErr)
+				require.Empty(t, out.String())
+			})
+		}
+	}
 }
