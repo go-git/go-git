@@ -43,7 +43,7 @@ const smallObjectSize = 200
 
 func contentOf(i int) string { return fmt.Sprintf("%0*d", smallObjectSize, i) }
 
-func newSmallObjectPack(t *testing.T, objects int) smallObjectPack {
+func newSmallObjectPack(t testing.TB, objects int) smallObjectPack {
 	t.Helper()
 
 	src := memory.NewStorage()
@@ -98,7 +98,7 @@ func (s smallObjectPack) newPackfile(objectCache cache.Object) *packfile.Packfil
 	)
 }
 
-func (s smallObjectPack) read(t *testing.T, p *packfile.Packfile, i int) plumbing.EncodedObject {
+func (s smallObjectPack) read(t testing.TB, p *packfile.Packfile, i int) plumbing.EncodedObject {
 	t.Helper()
 
 	offset, err := s.idx.FindOffset(s.hashes[i])
@@ -174,4 +174,20 @@ func TestFSObjectDoesNotKeepPackfileReachable(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r.Close())
 	require.Equal(t, contentOf(0), string(content))
+}
+
+func BenchmarkReadSmallObjectPerPackfile(b *testing.B) {
+	const objects = 2000
+
+	s := newSmallObjectPack(b, objects)
+	noCache := cache.NewObjectLRU(1)
+
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		p := s.newPackfile(noCache)
+		s.read(b, p, i%objects)
+		if err := p.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

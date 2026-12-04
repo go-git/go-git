@@ -11,7 +11,8 @@ import (
 //   - Keeps track of the current read position, for when the underlying reader
 //     isn't an io.SeekReader, but we still want to know the current offset.
 //   - Writes to the hash writer every byte that is consumed from rbuf, in
-//     stream order.
+//     stream order. A nil hash writer disables this, and the buffering that
+//     supports it.
 //
 // Bytes are captured as they enter rbuf, not as they leave it. That lets
 // callers read from rbuf directly, which zlib needs to take the fast
@@ -57,9 +58,9 @@ func (t *teeSource) Read(p []byte) (int, error) {
 		sr.head = 0
 	}
 	n, err := sr.reader.Read(p)
-	if n > 0 {
+	sr.filled += int64(n)
+	if n > 0 && sr.crc != nil {
 		sr.pending = append(sr.pending, p[:n]...)
-		sr.filled += int64(n)
 	}
 	return n, err
 }
@@ -110,10 +111,12 @@ func (r *scannerReader) commit() error {
 	if k <= 0 {
 		return nil
 	}
-	var err error
-	if r.crc != nil {
-		_, err = r.crc.Write(r.pending[r.head : r.head+int(k)])
+	if r.crc == nil {
+		// Nothing is recorded without a hash writer.
+		r.committed = consumed
+		return nil
 	}
+	_, err := r.crc.Write(r.pending[r.head : r.head+int(k)])
 	r.head += int(k)
 	r.committed = consumed
 	return err
