@@ -27,6 +27,7 @@ import (
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
+	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
@@ -917,6 +918,54 @@ func TestFetchResponseAfterPack(t *testing.T) {
 
 		require.Error(t, fetch(t, srv))
 	})
+}
+
+// TestFetchReadsEveryAcknowledgementAheadOfThePack covers a server that was
+// offered neither multi_ack nor multi_ack_detailed and acknowledges two haves
+// of the one request, as git upload-pack does for a commit and its parent.
+// Both lines are read, and the pack from where they end.
+func TestFetchReadsEveryAcknowledgementAheadOfThePack(t *testing.T) {
+	t.Parallel()
+
+	f := fixtures.Basic().One()
+	pack, err := f.Packfile()
+	require.NoError(t, err)
+	packData, err := io.ReadAll(pack)
+	require.NoError(t, err)
+
+	haves := []plumbing.Hash{
+		plumbing.NewHash("1111111111111111111111111111111111111111"),
+		plumbing.NewHash("2222222222222222222222222222222222222222"),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+		for _, have := range haves {
+			_, _ = pktline.WriteString(w, "ACK "+have.String()+"\n")
+		}
+		_, _ = w.Write(packData)
+	}))
+	t.Cleanup(srv.Close)
+
+	u, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	session := &smartPackSession{
+		sessionBase: sessionBase{
+			client:  srv.Client(),
+			baseURL: u,
+			service: transport.UploadPackService,
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	st := initBareStorage(t, t.TempDir())
+	err = session.Fetch(ctx, st, &transport.FetchRequest{
+		Wants: []plumbing.Hash{plumbing.NewHash(f.Head)},
+		Haves: haves,
+	})
+	require.NoError(t, err)
+	require.NoError(t, st.HasEncodedObject(plumbing.NewHash(f.Head)))
 }
 
 // serveInfoRefs answers /info/refs with the given content type and body, and

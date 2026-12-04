@@ -1,8 +1,10 @@
 package packp
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"testing"
@@ -119,6 +121,87 @@ func (s *ServerResponseSuite) TestDecodeMultiACK() {
 	s.Require().Len(sr.ACKs, 2)
 	s.Equal(plumbing.NewHash("1111111111111111111111111111111111111111"), sr.ACKs[0].Hash)
 	s.Equal(plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"), sr.ACKs[1].Hash)
+}
+
+// The lines git upload-pack 2.54.0 sends ahead of a pack to a client that
+// asked for neither multi_ack nor multi_ack_detailed, and what can follow
+// them. Every ACK and NAK line is decoded and nothing after them is touched.
+func (s *ServerResponseSuite) TestDecodeUntilPack() {
+	const (
+		first  = "6ecf0ef2c2dffb796033e5a02219af86ec6584e5"
+		second = "1111111111111111111111111111111111111111"
+		third  = "2222222222222222222222222222222222222222"
+
+		pack     = "PACK\x00\x00\x00\x02\x00\x00\x00\x00 and the rest of a pack"
+		sideband = "0011\x01PACK\x00\x00\x00\x02\x00\x00\x00\x00"
+	)
+	plain := func(hash string) ACK { return ACK{Hash: plumbing.NewHash(hash)} }
+
+	tests := []struct {
+		name  string
+		lines string
+		rest  string
+		acks  []ACK
+	}{
+		{"one acknowledgement, then the pack", "0031ACK " + first + "\n", pack, []ACK{plain(first)}},
+		{
+			"an acknowledgement for each have the first one reaches",
+			"0031ACK " + first + "\n0031ACK " + second + "\n0031ACK " + third + "\n",
+			pack,
+			[]ACK{plain(first), plain(second), plain(third)},
+		},
+		{
+			"acknowledgements, then a sideband packet",
+			"0031ACK " + first + "\n0031ACK " + second + "\n",
+			sideband,
+			[]ACK{plain(first), plain(second)},
+		},
+		{"nothing in common", "0008NAK\n", pack, nil},
+		{
+			"rounds answered with NAK before the acknowledgements",
+			"0008NAK\n0008NAK\n0031ACK " + first + "\n0031ACK " + second + "\n",
+			pack,
+			[]ACK{plain(first), plain(second)},
+		},
+		{
+			"acknowledgements at the end of a response without a pack",
+			"0031ACK " + first + "\n0031ACK " + second + "\n",
+			"",
+			[]ACK{plain(first), plain(second)},
+		},
+		{
+			"acknowledgements with a status before the last one",
+			"0038ACK " + second + " common\n0008NAK\n0031ACK " + second + "\n",
+			pack,
+			[]ACK{{Hash: plumbing.NewHash(second), Status: ACKCommon}, plain(second)},
+		},
+		{"the pack at once", "", pack, nil},
+		{"a sideband packet at once", "", sideband, nil},
+		{"nothing at all", "", "", nil},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			reader := bufio.NewReader(strings.NewReader(tc.lines + tc.rest))
+
+			sr := &ServerResponse{}
+			s.Require().NoError(sr.DecodeUntilPack(reader))
+			s.Equal(tc.acks, sr.ACKs)
+
+			rest, err := io.ReadAll(reader)
+			s.Require().NoError(err)
+			s.Equal(tc.rest, string(rest))
+		})
+	}
+}
+
+func (s *ServerResponseSuite) TestDecodeUntilPackMalformed() {
+	raw := "0031ACK 6ecf0ef2c2dffb796033e5a02219af86ec6584e5\n" +
+		"0029ACK 6ecf0ef2c2dffb796033e5a02219af86ec6584e\n"
+
+	sr := &ServerResponse{}
+	err := sr.DecodeUntilPack(bufio.NewReader(strings.NewReader(raw)))
+	s.ErrorContains(err, "malformed ACK")
 }
 
 /*
