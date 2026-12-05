@@ -334,6 +334,8 @@ type DotGit struct {
 	options Options
 	fs      billy.Filesystem
 
+	looseObjectMode func() os.FileMode
+
 	// incoming object directory information. incomingDirName is written
 	// exactly once inside incomingOnce.Do; sync.Once provides the
 	// happens-before guarantee that lets readers observe it lock-free.
@@ -375,6 +377,9 @@ func NewWithOptions(fs billy.Filesystem, o Options) *DotGit {
 	return &DotGit{
 		options: o,
 		fs:      fs,
+		looseObjectMode: sync.OnceValue(func() os.FileMode {
+			return readSharedLooseObjectMode(fs)
+		}),
 	}
 }
 
@@ -1120,7 +1125,7 @@ func (d *DotGit) DeleteOldObjectPackAndIndex(hash plumbing.Hash, t time.Time) er
 func (d *DotGit) NewObject() (*ObjectWriter, error) {
 	d.cleanObjectList()
 
-	return newObjectWriter(d.fs, d.options.ObjectFormat)
+	return newObjectWriter(d.fs, d.options.ObjectFormat, d.looseObjectMode())
 }
 
 // ObjectsWithPrefix returns the hashes of objects that have the given prefix.

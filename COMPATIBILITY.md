@@ -225,3 +225,10 @@ compatibility status with go-git.
 | `git-worktree`  | `add`, `remove` and `list`  | ⚠️ (partial) | Not all flags nor subcommands are supported.   | - [worktrees](_examples/worktrees/main.go) |
 | `extensions`    | `worktreeConfig`            | ✅           | Per-worktree `config.worktree` files are read and overlaid on the common config when this extension is enabled. Supported only by `storage.filesystem`. |          |
 | `extensions`    | `relativeWorktrees`         | ✅           | Linked worktrees using relative paths can be opened with `storage.filesystem`. |          |
+
+### Shared repositories
+
+For new loose objects and their new fanout directories, Unix filesystem storage
+honors explicit octal `core.sharedRepository` modes (for example, `0664`). Set the
+mode before opening the repository. This does not cover symbolic modes, existing
+paths, packfiles, references, or other repository metadata.

@@ -677,20 +677,22 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // ObjectWriter writes a single git object to the filesystem.
 type ObjectWriter struct {
 	objfile.Writer
-	fs billy.Filesystem
-	f  billy.File
+	fs         billy.Filesystem
+	f          billy.File
+	sharedMode os.FileMode
 }
 
-func newObjectWriter(fs billy.Filesystem, objectFormat formatcfg.ObjectFormat) (*ObjectWriter, error) {
+func newObjectWriter(fs billy.Filesystem, objectFormat formatcfg.ObjectFormat, sharedMode os.FileMode) (*ObjectWriter, error) {
 	f, err := fs.TempFile(fs.Join(objectsPath, packPath), "tmp_obj_")
 	if err != nil {
 		return nil, err
 	}
 
 	return &ObjectWriter{
-		Writer: (*objfile.NewWriter(f, objectFormat)),
-		fs:     fs,
-		f:      f,
+		Writer:     (*objfile.NewWriter(f, objectFormat)),
+		fs:         fs,
+		f:          f,
+		sharedMode: sharedMode,
 	}, nil
 }
 
@@ -719,10 +721,19 @@ func (w *ObjectWriter) save() error {
 		return w.fs.Remove(w.f.Name())
 	}
 
+	if w.sharedMode != 0 {
+		if err := prepareSharedLooseObject(w.fs, w.f.Name(), w.fs.Join(objectsPath, hex[:2]), w.sharedMode); err != nil {
+			_ = w.fs.Remove(w.f.Name())
+			return err
+		}
+	}
+
 	if err := w.fs.Rename(w.f.Name(), file); err != nil {
 		return err
 	}
-	fixPermissions(w.fs, file)
+	if w.sharedMode == 0 {
+		fixPermissions(w.fs, file)
+	}
 
 	return nil
 }
