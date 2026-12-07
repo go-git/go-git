@@ -84,10 +84,11 @@ func (b *boundedWriter) Write(p []byte) (int, error) {
 }
 
 // BoundedReadCloser wraps a ReadCloser and reports ErrInflatedSizeMismatch
-// once more than limit bytes have been read. It is used by the on-demand
-// object readers to enforce the same bound that the scanner applies during
-// a forward scan, so a lazy Read of a packfile object cannot stream past
-// its declared inflated size.
+// once more than limit bytes have been read, and ErrInflatedSizeShort if the
+// stream ends before limit bytes. It is used by the on-demand object readers
+// to enforce the declared inflated size that the scanner applies during a
+// forward scan, so a lazy Read of a packfile object can neither stream past
+// it nor stop short of it.
 //
 // The implementation builds on io.LimitedReader with the standard
 // overrun-detection trick: request limit+1 bytes from the underlying so
@@ -95,6 +96,7 @@ func (b *boundedWriter) Write(p []byte) (int, error) {
 // to zero) we know the source produced more than limit bytes.
 type BoundedReadCloser struct {
 	lr      io.LimitedReader
+	limit   int64
 	closer  io.Closer
 	overrun bool
 }
@@ -102,14 +104,16 @@ type BoundedReadCloser struct {
 // NewBoundedReadCloser wraps rc so that the cumulative bytes returned from
 // Read never exceed limit. The first call that would have returned a byte
 // past limit instead returns ErrInflatedSizeMismatch; subsequent calls
-// keep returning the same error. A negative limit is treated as zero, so
-// the first byte produced by rc surfaces ErrInflatedSizeMismatch.
+// keep returning the same error. If rc ends before limit bytes, Read returns
+// ErrInflatedSizeShort in place of io.EOF. A negative limit is treated as
+// zero, so the first byte produced by rc surfaces ErrInflatedSizeMismatch.
 func NewBoundedReadCloser(rc io.ReadCloser, limit int64) *BoundedReadCloser {
 	if limit < 0 {
 		limit = 0
 	}
 	return &BoundedReadCloser{
 		lr:     io.LimitedReader{R: rc, N: limit + 1},
+		limit:  limit,
 		closer: rc,
 	}
 }
@@ -117,7 +121,9 @@ func NewBoundedReadCloser(rc io.ReadCloser, limit int64) *BoundedReadCloser {
 // Read forwards Read up to the configured byte limit. When the underlying
 // stream produces the limit+1 sentinel byte, the legal prefix is returned
 // alongside ErrInflatedSizeMismatch; on subsequent calls only the error
-// is returned.
+// is returned. When the underlying stream ends before limit bytes, Read
+// returns what it read alongside an error that wraps ErrMalformedPackfile and
+// ErrInflatedSizeShort, in place of io.EOF.
 func (b *BoundedReadCloser) Read(p []byte) (int, error) {
 	if b.overrun {
 		return 0, ErrInflatedSizeMismatch
@@ -126,6 +132,10 @@ func (b *BoundedReadCloser) Read(p []byte) (int, error) {
 	if b.lr.N == 0 {
 		b.overrun = true
 		return n - 1, ErrInflatedSizeMismatch
+	}
+	read := b.limit + 1 - b.lr.N
+	if errors.Is(err, io.EOF) && read < b.limit {
+		return n, fmt.Errorf("%w: %w", ErrMalformedPackfile, ErrInflatedSizeShort)
 	}
 	return n, err
 }
@@ -504,7 +514,7 @@ func (r *Scanner) readObjectHeader(offset int64) (ObjectHeader, error) {
 
 // objectHeaderAt reads the header of the object entry at offset without
 // reading its content, so the content is neither inflated nor hashed. The
-// header's Hash, ContentOffset and Crc32 are not set.
+// header's ContentOffset is set; its Hash and Crc32 are not.
 func (r *Scanner) objectHeaderAt(offset int64) (ObjectHeader, error) {
 	if err := r.SeekFromStart(offset); err != nil {
 		return ObjectHeader{}, err
@@ -512,7 +522,12 @@ func (r *Scanner) objectHeaderAt(offset int64) (ObjectHeader, error) {
 	if err := r.Flush(); err != nil {
 		return ObjectHeader{}, err
 	}
-	return r.readObjectHeader(offset)
+	oh, err := r.readObjectHeader(offset)
+	if err != nil {
+		return ObjectHeader{}, err
+	}
+	oh.ContentOffset = r.offset
+	return oh, nil
 }
 
 // objectEntry handles the object entries within a packfile. This is generally

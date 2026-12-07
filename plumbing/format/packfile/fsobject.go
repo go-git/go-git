@@ -3,6 +3,7 @@ package packfile
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"os"
@@ -74,6 +75,10 @@ type FSObject struct {
 	// of the Packfile, so that a cached object does not keep the Packfile
 	// and its Scanner reachable.
 	resolve PackHandleResolver
+	// verify makes [FSObject.Reader] check the content against hash when it
+	// reads to EOF, and cache the object once it matches. It is set for an
+	// object that a lookup named from the index alone.
+	verify bool
 }
 
 // NewFSObject creates a new filesystem object.
@@ -169,7 +174,42 @@ func (o *FSObject) Reader() (io.ReadCloser, error) {
 		}
 		return nil, err
 	}
-	return NewBoundedReadCloser(&zlibReadCloser{r: zr, f: file, rbuf: br}, o.size), nil
+	rc := NewBoundedReadCloser(&zlibReadCloser{r: zr, f: file, rbuf: br}, o.size)
+	if !o.verify {
+		return rc, nil
+	}
+
+	return &verifyingReadCloser{
+		ReadCloser: rc,
+		hasher:     plumbing.NewHasher(o.hash.Format(), o.typ, o.size),
+		object:     o,
+	}, nil
+}
+
+// verifyingReadCloser hashes the content it reads. At EOF it compares the hash
+// with the object's and, if they match, adds the object to the cache.
+type verifyingReadCloser struct {
+	io.ReadCloser
+	hasher plumbing.Hasher
+	object *FSObject
+	done   bool
+}
+
+func (r *verifyingReadCloser) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	_, _ = r.hasher.Write(p[:n])
+	if !errors.Is(err, io.EOF) || r.done {
+		return n, err
+	}
+
+	r.done = true
+	if got := r.hasher.Sum(); !got.Equal(r.object.hash) {
+		return n, fmt.Errorf("%w: object %s has content that hashes to %s",
+			ErrMalformedPackfile, r.object.hash, got)
+	}
+	r.object.cache.Put(r.object)
+
+	return n, err
 }
 
 type zlibReadCloser struct {
