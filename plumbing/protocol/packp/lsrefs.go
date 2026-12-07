@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -230,6 +231,22 @@ func (r *LsRefsOutput) Decode(rd io.Reader) error {
 	}
 }
 
+// maxQuotedLen limits how much of a malformed field an error quotes back.
+// Quoting expands a byte up to fourfold, so quoting a whole line would let
+// one line produce an error several times its size. Quoting also walks the
+// input rune by rune, which libFuzzer builds instrument with a copy of the
+// remaining input per rune, so an unbounded line makes it quadratic there.
+const maxQuotedLen = 64
+
+// quoteBounded returns s quoted for an error message, truncated to
+// maxQuotedLen bytes.
+func quoteBounded(s string) string {
+	if len(s) <= maxQuotedLen {
+		return strconv.Quote(s)
+	}
+	return strconv.Quote(s[:maxQuotedLen]) + "..."
+}
+
 // parseLsRefsLine parses a single ref line from ls-refs output.
 // Format: <oid-or-unborn> SP <refname> [SP <attr>...] LF
 // Returns one or two references (base + peeled if the peeled attribute is present),
@@ -246,7 +263,7 @@ func parseLsRefsLine(line string) (refs []*plumbing.Reference, unbornHead plumbi
 	// valid name may hold.
 	parts := strings.Split(line, " ")
 	if len(parts) < 2 {
-		return nil, "", fmt.Errorf("malformed ref line: %q", line)
+		return nil, "", fmt.Errorf("malformed ref line: %s", quoteBounded(line))
 	}
 
 	oidStr := parts[0]
@@ -277,7 +294,7 @@ func parseLsRefsLine(line string) (refs []*plumbing.Reference, unbornHead plumbi
 
 	hash, ok := parseFullHash(oidStr)
 	if !ok {
-		return nil, "", fmt.Errorf("malformed object id: %q", oidStr)
+		return nil, "", fmt.Errorf("malformed object id: %s", quoteBounded(oidStr))
 	}
 
 	// Upstream skips a ref with an invalid name before reading its attributes.
@@ -299,7 +316,7 @@ func parseLsRefsLine(line string) (refs []*plumbing.Reference, unbornHead plumbi
 		} else if p, ok := strings.CutPrefix(attr, "peeled:"); ok {
 			h, ok := parseFullHash(p)
 			if !ok {
-				return nil, "", fmt.Errorf("malformed peeled hash: %q", attr)
+				return nil, "", fmt.Errorf("malformed peeled hash: %s", quoteBounded(attr))
 			}
 			peeledHash = h
 			hasPeeled = true
