@@ -13,6 +13,7 @@ import (
 	"github.com/sergi/go-diff/diffmatchpatch"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/utils/diff"
 )
@@ -74,6 +75,7 @@ func Blame(c *object.Commit, path string) (*BlameResult, error) {
 		nil,
 		c,
 		path,
+		file.Mode,
 		contents,
 		needsMap,
 		0,
@@ -243,7 +245,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 		curItem.Child = nil
 	}
 
-	parents, err := parentsContainingPath(curItem.path, curItem.Commit)
+	parents, err := parentsContainingPath(curItem.path, curItem.mode, curItem.Commit)
 	if err != nil {
 		return false, err
 	}
@@ -265,6 +267,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 					Child:            curItem.Child,
 					Commit:           prev.Commit,
 					path:             prev.Path,
+					mode:             prev.Mode,
 					Contents:         curItem.Contents,
 					NeedsMap:         curItem.NeedsMap, // reuse the NeedsMap as we are throwing away this item
 					IdenticalToChild: true,
@@ -275,6 +278,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 					Child:            curItem,
 					Commit:           prev.Commit,
 					path:             prev.Path,
+					mode:             prev.Mode,
 					Contents:         curItem.Contents,
 					NeedsMap:         append([]lineMap(nil), curItem.NeedsMap...), // create new slice and copy
 					IdenticalToChild: true,
@@ -342,6 +346,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 				nil,
 				prev.Commit,
 				prev.Path,
+				prev.Mode,
 				prevContents,
 				getFromParent,
 				0,
@@ -484,6 +489,7 @@ type queueItem struct {
 	MergedChildren          []childToNeedsMap
 	Commit                  *object.Commit
 	path                    string
+	mode                    filemode.FileMode
 	Contents                string
 	NeedsMap                []lineMap
 	numParentsNeedResolving int
@@ -531,9 +537,10 @@ func (pq *priorityQueue) Peek() *object.Commit { return (*priorityQueueImp)(pq).
 type parentCommit struct {
 	Commit *object.Commit
 	Path   string
+	Mode   filemode.FileMode
 }
 
-func parentsContainingPath(path string, c *object.Commit) ([]parentCommit, error) {
+func parentsContainingPath(path string, mode filemode.FileMode, c *object.Commit) ([]parentCommit, error) {
 	// TODO: benchmark this method making git.object.Commit.parent public instead of using
 	// an iterator
 	var result []parentCommit
@@ -546,8 +553,22 @@ func parentsContainingPath(path string, c *object.Commit) ([]parentCommit, error
 		if err != nil {
 			return nil, err
 		}
-		if _, err := parent.File(path); err == nil {
-			result = append(result, parentCommit{parent, path})
+		tree, err := parent.Tree()
+		if err != nil {
+			return nil, err
+		}
+
+		// Git doesn't follow a file whose type (S_IFMT) changed, not even as a
+		// rename. A file replacing a directory is new, so it can be a rename.
+		entry, err := tree.FindEntry(path)
+		if err == nil && entry.Mode != filemode.Dir && entry.Mode&0o170000 != mode&0o170000 {
+			continue
+		}
+		if err == nil {
+			_, err = tree.File(path)
+		}
+		if err == nil {
+			result = append(result, parentCommit{parent, path, entry.Mode})
 		} else {
 			// look for renames
 			patch, err := parent.Patch(c)
@@ -557,7 +578,7 @@ func parentsContainingPath(path string, c *object.Commit) ([]parentCommit, error
 				for _, fp := range patch.FilePatches() {
 					from, to := fp.Files()
 					if from != nil && to != nil && to.Path() == path {
-						result = append(result, parentCommit{parent, from.Path()})
+						result = append(result, parentCommit{parent, from.Path(), from.Mode()})
 						break
 					}
 				}
