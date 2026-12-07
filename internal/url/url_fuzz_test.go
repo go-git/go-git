@@ -10,8 +10,6 @@ import (
 //
 // The oracle expressions and seed corpus are local to the target because
 // OSS-Fuzz builds it without the package's other test files. See tests/fuzz.
-//
-//nolint:dupl // OSS-Fuzz strips top-level helpers, so the oracle must be local.
 func FuzzURLScanner(f *testing.F) {
 	oracleScheme := regexp.MustCompile(`://`)
 	// OSS-Fuzz removes all non-Fuzz top-level functions and declarations.
@@ -21,32 +19,52 @@ func FuzzURLScanner(f *testing.F) {
 	bracketHost := regexp.MustCompile(`^\[[^\]]*\]`)
 	hostPath := regexp.MustCompile(`(?s)^([^:]*):(.*)$`)
 	userHost := regexp.MustCompile(`(?s)^(.*)@([^@]*)$`)
+	// The oracle runs its expressions on []byte. go-118-fuzz-build compiles
+	// every package with -d=libfuzzer, which hooks each unequal string
+	// comparison and copies both operands for libFuzzer. The regexp string
+	// input decodes each rune with utf8.DecodeRuneInString(s[pos:]), whose
+	// s != "" check then copies the rest of the input per rune and turns a
+	// long endpoint into a timeout. Byte slice comparisons are not hooked.
+	findIndex := func(re *regexp.Regexp, s string) []int { return re.FindIndex([]byte(s)) }
+	findSubmatch := func(re *regexp.Regexp, s string) []string {
+		loc := re.FindSubmatchIndex([]byte(s))
+		if loc == nil {
+			return nil
+		}
+		m := make([]string, len(loc)/2)
+		for i := range m {
+			if loc[2*i] >= 0 {
+				m[i] = s[loc[2*i]:loc[2*i+1]]
+			}
+		}
+		return m
+	}
 	oracleSCPComponents := func(s string) []string {
 		start := 0
-		if loc := bracketStart.FindStringIndex(s); loc != nil {
+		if loc := findIndex(bracketStart, s); loc != nil {
 			start = loc[0] + 1
 		}
 		offset := 0
-		if loc := bracketHost.FindStringIndex(s[start:]); loc != nil {
+		if loc := findIndex(bracketHost, s[start:]); loc != nil {
 			offset = start + loc[1]
 		}
-		m := hostPath.FindStringSubmatch(s[offset:])
+		m := findSubmatch(hostPath, s[offset:])
 		if m == nil {
 			return nil
 		}
 		authority := s[:offset+len(m[1])]
 		start = 0
-		if loc := bracketStart.FindStringIndex(authority); loc != nil {
+		if loc := findIndex(bracketStart, authority); loc != nil {
 			start = loc[0] + 1
 		}
-		if loc := bracketHost.FindStringIndex(authority[start:]); loc != nil {
+		if loc := findIndex(bracketHost, authority[start:]); loc != nil {
 			user := ""
 			if start > 0 {
 				user = authority[:start-1]
 			}
 			return []string{s, user, authority[start : start+loc[1]], m[2]}
 		}
-		if parts := userHost.FindStringSubmatch(authority); parts != nil {
+		if parts := findSubmatch(userHost, authority); parts != nil {
 			return []string{s, parts[1], parts[2], m[2]}
 		}
 		return []string{s, "", authority, m[2]}
@@ -84,7 +102,7 @@ func FuzzURLScanner(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, endpoint string) {
-		if got, want := MatchesScheme(endpoint), oracleScheme.MatchString(endpoint); got != want {
+		if got, want := MatchesScheme(endpoint), oracleScheme.Match([]byte(endpoint)); got != want {
 			t.Fatalf("MatchesScheme(%q) = %v, regexp says %v", endpoint, got, want)
 		}
 
