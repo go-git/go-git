@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
+	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
 const ackLineLen = 44
@@ -49,7 +50,12 @@ type ACK struct {
 	Status ACKStatus
 }
 
-// Decode decodes the response into the struct.
+// Decode decodes one answer into the struct: the acknowledgements up to and
+// including the first NAK or the first acknowledgement without a status.
+//
+// A server that was asked for neither multi_ack nor multi_ack_detailed may
+// send several acknowledgements without a status in a row. Decode leaves all
+// but the first unread; DecodeUntilPack reads them.
 func (r *ServerResponse) Decode(reader io.Reader) error {
 	s := pktline.NewScanner(reader)
 	for s.Scan() {
@@ -62,6 +68,45 @@ func (r *ServerResponse) Decode(reader io.Reader) error {
 	}
 
 	return s.Err()
+}
+
+// DecodeUntilPack decodes every ACK and NAK line that reader holds next, and
+// leaves whatever follows them unread: the pack, the first packet of a
+// sideband, or nothing at the end of a response.
+//
+// It is meant for the place where Decode cannot tell how much to read. A
+// server that was asked for neither multi_ack nor multi_ack_detailed sends
+// an acknowledgement without a status for the first have it shares, and git
+// upload-pack was seen to send more of them, with nothing to mark the last,
+// for further haves that the first one reaches. Only what comes after them
+// shows that they have ended, which takes a look ahead.
+//
+// DecodeUntilPack waits for the bytes after the last line. Call it only where
+// they are certain to come: after "done", or on a response that ends.
+func (r *ServerResponse) DecodeUntilPack(reader ioutil.ReadPeeker) error {
+	for {
+		// A pack starts with "PACK" and a sideband packet with the number of
+		// its band after the length, so neither is taken for a line here.
+		head, err := reader.Peek(pktline.LenSize + len(ack))
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if kind := head[pktline.LenSize:]; !bytes.Equal(kind, ack) && !bytes.Equal(kind, nak) {
+			return nil
+		}
+
+		_, line, err := pktline.ReadLine(reader)
+		if err != nil {
+			return err
+		}
+		// decodeLine reports with io.EOF that Decode would stop at this line.
+		if err := r.decodeLine(line); err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+	}
 }
 
 func (r *ServerResponse) decodeLine(line []byte) error {
