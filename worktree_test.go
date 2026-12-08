@@ -6310,6 +6310,11 @@ func TestCleanRefusesRemovalThroughSwappedSymlink(t *testing.T) {
 // hard reset restores a tracked file. Upstream Git's checkout_entry removes
 // it, with whatever is in it, under --force:
 // https://github.com/git/git/blob/v2.54.0/entry.c
+//
+// What is in the directory is untracked, named by listing it, so names that
+// the path policy refuses for tracked entries, such as git~1 or .git, are
+// removed too, as remove_subtree does. A symlink inside is removed, never
+// followed.
 func TestResetHardReplacesDirectoryInTheWay(t *testing.T) {
 	t.Parallel()
 
@@ -6317,9 +6322,37 @@ func TestResetHardReplacesDirectoryInTheWay(t *testing.T) {
 		t.Skip("git is required")
 	}
 
-	for _, contents := range []string{"empty", "not empty"} {
+	contents := []struct {
+		name string
+		// fill populates the directory at path; outside is a directory
+		// outside the repository that must be left as it is.
+		fill func(t *testing.T, path, outside string)
+	}{
+		{name: "empty", fill: func(*testing.T, string, string) {}},
+		{name: "not empty", fill: func(t *testing.T, path, _ string) {
+			require.NoError(t, os.WriteFile(filepath.Join(path, "untracked"), []byte("x"), 0o644))
+		}},
+		{name: "untracked git~1", fill: func(t *testing.T, path, _ string) {
+			require.NoError(t, os.WriteFile(filepath.Join(path, "a"), []byte("x"), 0o644))
+			require.NoError(t, os.MkdirAll(filepath.Join(path, "git~1"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(path, "git~1", "f"), []byte("x"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(path, "z"), []byte("x"), 0o644))
+		}},
+		{name: "untracked .git", fill: func(t *testing.T, path, _ string) {
+			require.NoError(t, os.MkdirAll(filepath.Join(path, ".git", "objects"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(path, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644))
+		}},
+		{name: "symlink out of the tree", fill: func(t *testing.T, path, outside string) {
+			if runtime.GOOS == "windows" {
+				t.Skip("symlinks")
+			}
+			require.NoError(t, os.Symlink(outside, filepath.Join(path, "link")))
+		}},
+	}
+
+	for _, c := range contents {
 		for _, implementation := range []string{"go-git", "git"} {
-			t.Run(contents+"/"+implementation, func(t *testing.T) {
+			t.Run(c.name+"/"+implementation, func(t *testing.T) {
 				t.Parallel()
 
 				gitRun := func(dir string, args ...string) string {
@@ -6331,6 +6364,9 @@ func TestResetHardReplacesDirectoryInTheWay(t *testing.T) {
 				}
 
 				repo := t.TempDir()
+				outside := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(outside, "keep"), []byte("keep"), 0o644))
+
 				gitRun(repo, "init", "-q")
 				path := filepath.Join(repo, "d", "file.txt")
 				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
@@ -6341,9 +6377,7 @@ func TestResetHardReplacesDirectoryInTheWay(t *testing.T) {
 
 				require.NoError(t, os.Remove(path))
 				require.NoError(t, os.Mkdir(path, 0o755))
-				if contents == "not empty" {
-					require.NoError(t, os.WriteFile(filepath.Join(path, "untracked"), []byte("x"), 0o644))
-				}
+				c.fill(t, path, outside)
 
 				if implementation == "git" {
 					gitRun(repo, "reset", "-q", "--hard", head.String())
@@ -6362,6 +6396,10 @@ func TestResetHardReplacesDirectoryInTheWay(t *testing.T) {
 				content, err := os.ReadFile(path)
 				require.NoError(t, err)
 				require.Equal(t, "tracked\n", string(content))
+
+				kept, err := os.ReadFile(filepath.Join(outside, "keep"))
+				require.NoError(t, err, "the removal must not reach outside the repository")
+				require.Equal(t, "keep", string(kept))
 			})
 		}
 	}

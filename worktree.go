@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v6"
-	"github.com/go-git/go-billy/v6/util"
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/pathutil"
@@ -1146,8 +1145,7 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 // https://github.com/git/git/blob/v2.54.0/entry.c#L50
 //
 // force, for a hard reset, also removes a directory standing at name, with
-// everything in it, as checkout_entry does under --force. The removal goes
-// through fs, so it never follows a symlink.
+// everything in it, as checkout_entry does under --force; see removeSubtree.
 func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string, force bool) error {
 	var dirs []string
 	for dir := filepath.Dir(name); dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
@@ -1173,9 +1171,44 @@ func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string, fo
 	case fi.Mode()&os.ModeSymlink != 0:
 		return fs.Remove(name)
 	case force && fi.IsDir():
-		return util.RemoveAll(fs, name)
+		return removeSubtree(fs, name)
 	}
 	return nil
+}
+
+// removeSubtree removes dir, a directory standing where a forced checkout
+// writes a tracked entry, with everything in it, as upstream Git's
+// remove_subtree does. dir itself has passed fs's path policy as a tracked
+// path. What is inside it is untracked and named by listing it, so, as
+// Clean does, it is removed without that policy, which would refuse an
+// untracked git~1 or .git, but still never through a symlink: a symlink
+// inside is removed, not followed.
+// https://github.com/git/git/blob/v2.54.0/entry.c
+func removeSubtree(fs *worktreeFilesystem, dir string) error {
+	wfs := fs.walkFilesystem()
+	entries, err := wfs.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		path := filepath.Join(dir, e.Name())
+		if e.IsDir() {
+			if err := removeSubtree(fs, path); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fs.validNoLeadingSymlink(path); err != nil {
+			return err
+		}
+		if err := wfs.Remove(path); err != nil {
+			return err
+		}
+	}
+	if err := fs.validNoLeadingSymlink(dir); err != nil {
+		return err
+	}
+	return wfs.Remove(dir)
 }
 
 func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File, force bool) (fi os.FileInfo, err error) {
