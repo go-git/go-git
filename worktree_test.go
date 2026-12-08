@@ -681,7 +681,7 @@ func (s *WorktreeSuite) TestCheckoutReplacesBlockingFinalSymlink() {
 		blob, err := object.DecodeBlob(blobObj)
 		require.NoError(t, err)
 
-		_, err = w.checkoutFile(&config.Config{}, w.filesystem, object.NewFile("tracked.txt", filemode.Regular, blob))
+		_, err = w.checkoutFile(&config.Config{}, w.filesystem, object.NewFile("tracked.txt", filemode.Regular, blob), false)
 		require.NoError(t, err)
 
 		got, err := fs.Open("tracked.txt")
@@ -6303,5 +6303,66 @@ func TestCleanRefusesRemovalThroughSwappedSymlink(t *testing.T) {
 			require.NoError(t, err)
 			require.NotZero(t, fi.Mode()&os.ModeSymlink)
 		})
+	}
+}
+
+// TestResetHardReplacesDirectoryInTheWay covers a directory standing where a
+// hard reset restores a tracked file. Upstream Git's checkout_entry removes
+// it, with whatever is in it, under --force:
+// https://github.com/git/git/blob/v2.54.0/entry.c
+func TestResetHardReplacesDirectoryInTheWay(t *testing.T) {
+	t.Parallel()
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required")
+	}
+
+	for _, contents := range []string{"empty", "not empty"} {
+		for _, implementation := range []string{"go-git", "git"} {
+			t.Run(contents+"/"+implementation, func(t *testing.T) {
+				t.Parallel()
+
+				gitRun := func(dir string, args ...string) string {
+					t.Helper()
+					out, err := gitenv.CommandContext(t.Context(), "git",
+						append([]string{"-C", dir}, args...)...).CombinedOutput()
+					require.NoError(t, err, "git %q: %s", args, out)
+					return strings.TrimSpace(string(out))
+				}
+
+				repo := t.TempDir()
+				gitRun(repo, "init", "-q")
+				path := filepath.Join(repo, "d", "file.txt")
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				require.NoError(t, os.WriteFile(path, []byte("tracked\n"), 0o644))
+				gitRun(repo, "add", ".")
+				gitRun(repo, "commit", "-qm", "base")
+				head := plumbing.NewHash(gitRun(repo, "rev-parse", "HEAD"))
+
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.Mkdir(path, 0o755))
+				if contents == "not empty" {
+					require.NoError(t, os.WriteFile(filepath.Join(path, "untracked"), []byte("x"), 0o644))
+				}
+
+				if implementation == "git" {
+					gitRun(repo, "reset", "-q", "--hard", head.String())
+				} else {
+					r, err := PlainOpen(repo)
+					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, r.Close()) })
+					w, err := r.Worktree()
+					require.NoError(t, err)
+					require.NoError(t, w.Reset(&ResetOptions{Mode: HardReset, Commit: head}))
+				}
+
+				fi, err := os.Lstat(path)
+				require.NoError(t, err)
+				require.True(t, fi.Mode().IsRegular(), "mode %s", fi.Mode())
+				content, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Equal(t, "tracked\n", string(content))
+			})
+		}
 	}
 }

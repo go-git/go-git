@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v6"
+	"github.com/go-git/go-billy/v6/util"
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/pathutil"
@@ -464,7 +465,7 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 	if err := w.removeTrackedDeletions(trackedChanges, opts.Files); err != nil {
 		return err
 	}
-	return w.resetWorktreeToTree(cfg, t, idx, opts.Files)
+	return w.resetWorktreeToTree(cfg, t, idx, opts.Files, opts.Mode == HardReset)
 }
 
 // treeContainsDirs checks if the given tree contains all the directories.
@@ -823,8 +824,9 @@ func (w *Worktree) storedEntries() (map[string]*index.Entry, error) {
 //
 // Untracked paths absent from the target are preserved. SkipWorktree entries
 // are removed separately because they are excluded from the worktree diff.
-// A nonempty files slice restricts updates to the selected paths.
-func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, idx *index.Index, files []string) error {
+// A nonempty files slice restricts updates to the selected paths. force, set
+// for a hard reset, replaces a directory in the way of a file.
+func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, idx *index.Index, files []string, force bool) error {
 	filesMap := buildFilePathMap(files)
 
 	fs, closeFS := w.reusableRootFS()
@@ -871,7 +873,7 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, 
 			}
 		}
 
-		if err := w.checkoutChange(cfg, fs, ch, toTree, b, unknownMode); err != nil {
+		if err := w.checkoutChange(cfg, fs, ch, toTree, b, unknownMode, force); err != nil {
 			return err
 		}
 	}
@@ -954,7 +956,7 @@ func (w *Worktree) resetWorktree(cfg *config.Config, t *object.Tree, idx *index.
 			}
 		}
 
-		if err := w.checkoutChange(cfg, fs, ch, t, b, removedMode); err != nil {
+		if err := w.checkoutChange(cfg, fs, ch, t, b, removedMode, false); err != nil {
 			return err
 		}
 	}
@@ -963,7 +965,7 @@ func (w *Worktree) resetWorktree(cfg *config.Config, t *object.Tree, idx *index.
 	return w.r.Storer.SetIndex(idx)
 }
 
-func (w *Worktree) checkoutChange(cfg *config.Config, fs *worktreeFilesystem, ch merkletrie.Change, t *object.Tree, idx *indexBuilder, removedMode filemode.FileMode) error {
+func (w *Worktree) checkoutChange(cfg *config.Config, fs *worktreeFilesystem, ch merkletrie.Change, t *object.Tree, idx *indexBuilder, removedMode filemode.FileMode, force bool) error {
 	a, err := ch.Action()
 	if err != nil {
 		return err
@@ -1001,7 +1003,7 @@ func (w *Worktree) checkoutChange(cfg *config.Config, fs *worktreeFilesystem, ch
 		return w.checkoutChangeSubmodule(fs, name, a, e, idx)
 	}
 
-	return w.checkoutChangeRegularFile(cfg, fs, name, a, t, e, idx)
+	return w.checkoutChangeRegularFile(cfg, fs, name, a, t, e, idx, force)
 }
 
 func (w *Worktree) containsUnstagedChanges(cfg *config.Config) (bool, error) {
@@ -1074,7 +1076,7 @@ func (w *Worktree) checkoutChangeSubmodule(fs *worktreeFilesystem,
 			return err
 		}
 
-		if err := w.clearBlockingSymlinks(fs, name); err != nil {
+		if err := w.clearBlockingSymlinks(fs, name, false); err != nil {
 			return err
 		}
 
@@ -1095,6 +1097,7 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 	t *object.Tree,
 	e *object.TreeEntry,
 	idx *indexBuilder,
+	force bool,
 ) error {
 	switch a {
 	case merkletrie.Modify:
@@ -1113,7 +1116,7 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 			return err
 		}
 
-		fi, err := w.checkoutFile(cfg, fs, f)
+		fi, err := w.checkoutFile(cfg, fs, f, force)
 		if err != nil {
 			return err
 		}
@@ -1141,7 +1144,11 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 // path (create_directories) and unlinks an existing entry before
 // write_entry.
 // https://github.com/git/git/blob/v2.54.0/entry.c#L50
-func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) error {
+//
+// force, for a hard reset, also removes a directory standing at name, with
+// everything in it, as checkout_entry does under --force. The removal goes
+// through fs, so it never follows a symlink.
+func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string, force bool) error {
 	var dirs []string
 	for dir := filepath.Dir(name); dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
 		dirs = append(dirs, dir)
@@ -1159,18 +1166,24 @@ func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) er
 	}
 	// Final component: an existing symlink here would be followed by the
 	// subsequent OpenFile/Symlink/MkdirAll, so replace it.
-	if fi, err := fs.Lstat(name); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+	fi, err := fs.Lstat(name)
+	switch {
+	case err != nil:
+		return nil
+	case fi.Mode()&os.ModeSymlink != 0:
 		return fs.Remove(name)
+	case force && fi.IsDir():
+		return util.RemoveAll(fs, name)
 	}
 	return nil
 }
 
-func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File) (fi os.FileInfo, err error) {
+func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File, force bool) (fi os.FileInfo, err error) {
 	// checkoutFile is the materialisation boundary for tracked entries.
 	// Remove any blocking symlink first so the subsequent OpenFile or
 	// Symlink call writes the entry itself instead of following a planted
 	// final-component link in the underlying filesystem.
-	if err := w.clearBlockingSymlinks(fs, f.Name); err != nil {
+	if err := w.clearBlockingSymlinks(fs, f.Name, force); err != nil {
 		return nil, err
 	}
 
