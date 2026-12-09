@@ -1444,6 +1444,22 @@ func (d *DotGit) readReferenceFrom(rd io.Reader, name string) (ref *plumbing.Ref
 		return nil, ErrEmptyRefFile
 	}
 
+	if name == "FETCH_HEAD" {
+		// Each line of FETCH_HEAD describes one fetched ref: its object id,
+		// then an optional not-for-merge marker and a description. Git
+		// resolves the name to the id that starts the first line, whatever
+		// the marker says, and to nothing when the file starts otherwise.
+		id, _, _ := strings.Cut(string(b), "\n")
+		if i := strings.IndexAny(id, " \t\r"); i >= 0 {
+			id = id[:i]
+		}
+		h, ok := plumbing.FromHex(id)
+		if !ok {
+			return nil, plumbing.ErrReferenceNotFound
+		}
+		return plumbing.NewHashReference(plumbing.ReferenceName(name), h), nil
+	}
+
 	line := strings.TrimSpace(string(b))
 	return plumbing.NewReferenceFromStrings(name, line), nil
 }
@@ -1533,6 +1549,8 @@ func (d *DotGit) Refs() ([]*plumbing.Reference, error) {
 // It falls back to packed-refs when the loose reference is missing, empty, or
 // its path is a directory. Other loose-reference read errors are returned to the
 // caller.
+// FETCH_HEAD resolves to the object id that starts its first line, and is
+// reported as plumbing.ErrReferenceNotFound when that line starts otherwise.
 func (d *DotGit) Ref(name plumbing.ReferenceName) (*plumbing.Reference, error) {
 	if err := validReferenceName(name); err != nil {
 		return nil, err
