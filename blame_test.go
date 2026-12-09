@@ -2,13 +2,18 @@ package git
 
 import (
 	"fmt"
+	"slices"
+	"sort"
 	"testing"
+	"time"
 
 	fixtures "github.com/go-git/go-git-fixtures/v6"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/storage/memory"
 )
 
 type BlameSuite struct {
@@ -100,6 +105,129 @@ func (s *BlameSuite) mockBlame(t blameTest, r *Repository) (blame *BlameResult) 
 		Rev:   plumbing.NewHash(t.rev),
 		Lines: blamedLines,
 	}
+}
+
+func (s *BlameSuite) TestBlameFileTypeChange() {
+	h := newBlameHistory(s)
+	submodule := object.TreeEntry{Name: "p", Mode: filemode.Submodule, Hash: plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")}
+	executable := object.TreeEntry{Name: "p", Mode: filemode.Executable, Hash: h.blob("a\nb\n")}
+
+	tests := []struct {
+		name          string
+		parent, child object.TreeEntry
+		blamesParent  bool
+	}{
+		{"submodule to file", submodule, h.file("p", "a\nb\n"), false},
+		{"symlink to file", h.symlink("p", "target"), h.file("p", "target"), false},
+		{"symlink to file sharing a line", h.symlink("p", "target"), h.file("p", "more\ntarget"), false},
+		{"file to symlink", h.file("p", "target"), h.symlink("p", "target"), false},
+		{"symlink to symlink", h.symlink("p", "target"), h.symlink("p", "target"), true},
+		{"file to executable", h.file("p", "a\nb\n"), executable, true},
+		{"file moved out of directory", h.dir("p", h.file("x", "a\nb\n")), h.file("p", "a\nb\n"), true},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			parent := h.commit(h.tree(tt.parent))
+			child := h.commit(h.tree(tt.child), parent)
+
+			blamed := child
+			if tt.blamesParent {
+				blamed = parent
+			}
+			s.Equal([]plumbing.Hash{blamed}, slices.Compact(h.blame(child, "p")))
+		})
+	}
+}
+
+func (s *BlameSuite) TestBlameMergeWithFileTypeChangeInFirstParent() {
+	h := newBlameHistory(s)
+	base := h.commit(h.tree(h.file("p", "a\nb\nc\n")))
+	symlink := h.commit(h.tree(h.symlink("p", "a\nB\nc\n")), base)
+	edit := h.commit(h.tree(h.file("p", "a\nB\nc\n")), base)
+	merge := h.commit(h.tree(h.file("p", "a\nB\nc\n")), symlink, edit)
+
+	s.Equal([]plumbing.Hash{base, edit, base}, h.blame(merge, "p"))
+}
+
+// blameHistory writes a history to memory, for blaming histories that no
+// fixture has.
+type blameHistory struct {
+	s       *BlameSuite
+	storage *memory.Storage
+	commits int
+}
+
+func newBlameHistory(s *BlameSuite) *blameHistory {
+	return &blameHistory{s: s, storage: memory.NewStorage()}
+}
+
+func (h *blameHistory) blob(contents string) plumbing.Hash {
+	obj := &plumbing.MemoryObject{}
+	obj.SetType(plumbing.BlobObject)
+	_, err := obj.Write([]byte(contents))
+	h.s.Require().NoError(err)
+
+	return h.store(obj)
+}
+
+func (h *blameHistory) file(name, contents string) object.TreeEntry {
+	return object.TreeEntry{Name: name, Mode: filemode.Regular, Hash: h.blob(contents)}
+}
+
+func (h *blameHistory) symlink(name, target string) object.TreeEntry {
+	return object.TreeEntry{Name: name, Mode: filemode.Symlink, Hash: h.blob(target)}
+}
+
+func (h *blameHistory) dir(name string, entries ...object.TreeEntry) object.TreeEntry {
+	return object.TreeEntry{Name: name, Mode: filemode.Dir, Hash: h.tree(entries...)}
+}
+
+func (h *blameHistory) tree(entries ...object.TreeEntry) plumbing.Hash {
+	sort.Sort(object.TreeEntrySorter(entries))
+	obj := &plumbing.MemoryObject{}
+	h.s.Require().NoError((&object.Tree{Entries: entries}).Encode(obj))
+
+	return h.store(obj)
+}
+
+// commit dates each commit an hour after the previous one, as Blame visits
+// commits from the newest committer date.
+func (h *blameHistory) commit(tree plumbing.Hash, parents ...plumbing.Hash) plumbing.Hash {
+	h.commits++
+	sig := object.Signature{Name: "Blame", Email: "blame@example.com", When: time.Unix(int64(h.commits)*3600, 0).UTC()}
+	c := &object.Commit{
+		Author:       sig,
+		Committer:    sig,
+		Message:      fmt.Sprintf("commit %d", h.commits),
+		TreeHash:     tree,
+		ParentHashes: parents,
+	}
+	obj := &plumbing.MemoryObject{}
+	h.s.Require().NoError(c.Encode(obj))
+
+	return h.store(obj)
+}
+
+func (h *blameHistory) store(obj plumbing.EncodedObject) plumbing.Hash {
+	hash, err := h.storage.SetEncodedObject(obj)
+	h.s.Require().NoError(err)
+
+	return hash
+}
+
+// blame returns the hash of the commit blamed for each line of path at rev.
+func (h *blameHistory) blame(rev plumbing.Hash, path string) []plumbing.Hash {
+	c, err := object.GetCommit(h.storage, rev)
+	h.s.Require().NoError(err)
+	result, err := Blame(c, path)
+	h.s.Require().NoError(err)
+
+	hashes := make([]plumbing.Hash, len(result.Lines))
+	for i, l := range result.Lines {
+		hashes[i] = l.Hash
+	}
+
+	return hashes
 }
 
 // utility function to avoid writing so many repeated commits
