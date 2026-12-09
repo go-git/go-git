@@ -53,7 +53,8 @@ func nextHaveBatch(count int) int {
 // one round to the next, so every round repeats the haves acknowledged so
 // far and adds a batch of new ones.
 type haveNegotiator struct {
-	// pending are the haves not offered yet. They are taken from the end.
+	// pending are the haves not offered yet, in the order the caller gave
+	// them. They are taken from the front.
 	pending []plumbing.Hash
 	// batch is the number of new haves the next round offers.
 	batch int
@@ -74,11 +75,11 @@ type haveNegotiator struct {
 	unacknowledged int
 }
 
-// newHaveNegotiator returns a negotiator that offers haves. It works on a
-// copy, so the caller's slice is left as it is.
+// newHaveNegotiator returns a negotiator that offers haves in their order.
+// It never writes to the slice.
 func newHaveNegotiator(haves []plumbing.Hash) *haveNegotiator {
 	return &haveNegotiator{
-		pending: slices.Clone(haves),
+		pending: haves,
 		batch:   firstHaveBatch,
 		sent:    make(map[plumbing.Hash]struct{}),
 		common:  make(map[plumbing.Hash]struct{}),
@@ -92,12 +93,11 @@ func newHaveNegotiator(haves []plumbing.Hash) *haveNegotiator {
 func (n *haveNegotiator) nextRound() (haves []plumbing.Hash, done bool) {
 	fresh := min(n.batch, len(n.pending))
 	haves = slices.Clone(n.repeat)
-	for range fresh {
-		have := n.pending[len(n.pending)-1]
-		n.pending = n.pending[:len(n.pending)-1]
+	for _, have := range n.pending[:fresh] {
 		haves = append(haves, have)
 		n.sent[have] = struct{}{}
 	}
+	n.pending = n.pending[fresh:]
 	n.unacknowledged += fresh
 	n.batch = nextHaveBatch(n.batch)
 

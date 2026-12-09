@@ -19,21 +19,24 @@ type UploadHaves struct {
 	Done  bool
 }
 
-// Encode encodes the UploadHaves into the Writer.
+// Encode encodes the UploadHaves into the Writer. It writes the haves in
+// their order, each only once, and leaves out the zero object ID, which
+// names no object. git sends its haves newest first rather than sorted, so
+// their order carries meaning.
 func (u *UploadHaves) Encode(w io.Writer) error {
-	plumbing.HashesSort(u.Haves)
-
-	var last plumbing.Hash
+	written := make(map[plumbing.Hash]struct{}, len(u.Haves))
 	for _, have := range u.Haves {
-		if last.Compare(have.Bytes()) == 0 {
+		if have.IsZero() {
 			continue
 		}
+		if _, ok := written[have]; ok {
+			continue
+		}
+		written[have] = struct{}{}
 
 		if _, err := pktline.Writef(w, "have %s\n", have); err != nil {
 			return fmt.Errorf("sending haves for %q: %w", have, err)
 		}
-
-		last = have
 	}
 
 	if u.Done {

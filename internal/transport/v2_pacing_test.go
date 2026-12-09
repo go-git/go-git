@@ -43,10 +43,9 @@ var errStopAfterDone = errors.New("stop after done")
 func traceHaveRounds(t *testing.T, count int, acked ...int) (newHaves []int, done []bool) {
 	t.Helper()
 
-	// FetchV2 offers the haves from the end of the list.
 	haves := make([]plumbing.Hash, count)
 	for i := range haves {
-		haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", count-i))
+		haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
 	}
 	ackable := map[plumbing.Hash]bool{}
 	for _, n := range acked {
@@ -180,4 +179,33 @@ func TestFetchV2PassesOverAcknowledgementOfHaveNotOffered(t *testing.T) {
 	for _, acknowledged := range []plumbing.Hash{wanted, unknown} {
 		assert.Equal(t, unacknowledged, requests(t, acknowledged))
 	}
+}
+
+// The haves are offered in the order the caller gives them, so a caller that
+// knows which of its commits the server is likely to share can put those
+// first and reach "ready" in fewer rounds.
+func TestFetchV2OffersHavesInTheOrderGiven(t *testing.T) {
+	t.Parallel()
+
+	haves := make([]plumbing.Hash, 100)
+	for i := range haves {
+		haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
+	}
+	var offered []plumbing.Hash
+	round := func(args *packp.FetchArgs) (*packp.FetchOutput, io.Reader, error) {
+		offered = append(offered, args.Haves...)
+		if args.Done {
+			return nil, nil, errStopAfterDone
+		}
+		return &packp.FetchOutput{Acknowledgments: &packp.Acknowledgments{}}, nil, nil
+	}
+
+	req := &FetchRequest{
+		Wants: []plumbing.Hash{plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")},
+		Haves: slices.Clone(haves),
+	}
+	err := FetchV2(context.Background(), memory.NewStorage(), req, round)
+	require.ErrorIs(t, err, errStopAfterDone)
+	assert.Equal(t, haves, offered)
+	assert.Equal(t, haves, req.Haves)
 }
