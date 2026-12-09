@@ -119,7 +119,10 @@ type FetchArgs struct {
 }
 
 // Encode writes the v2 fetch command arguments to a writer.
-// Each argument is written as a separate pkt-line.
+// Each argument is written as a separate pkt-line, in the order git sends
+// them: "wait-for-done" first, then the options, the shallow and deepen
+// lines, the filter, the wants, the haves and "done" last. The wants and
+// haves are written in the order given, as git does not sort them either.
 // The caller is responsible for writing the delim-pkt before and
 // the flush-pkt after these arguments.
 func (r *FetchArgs) Encode(w io.Writer) error {
@@ -127,25 +130,9 @@ func (r *FetchArgs) Encode(w io.Writer) error {
 		return fmt.Errorf("empty wants provided")
 	}
 
-	wants := append([]plumbing.Hash(nil), r.Wants...)
-	plumbing.HashesSort(wants)
-	for _, h := range wants {
-		if _, err := pktline.Writef(w, "want %s\n", h); err != nil {
-			return fmt.Errorf("encoding want %q: %w", h, err)
-		}
-	}
-
-	haves := append([]plumbing.Hash(nil), r.Haves...)
-	plumbing.HashesSort(haves)
-	for _, h := range haves {
-		if _, err := pktline.Writef(w, "have %s\n", h); err != nil {
-			return fmt.Errorf("encoding have %q: %w", h, err)
-		}
-	}
-
-	if r.Done {
-		if _, err := pktline.WriteString(w, "done\n"); err != nil {
-			return fmt.Errorf("encoding done: %w", err)
+	if r.WaitForDone {
+		if _, err := pktline.WriteString(w, "wait-for-done\n"); err != nil {
+			return fmt.Errorf("encoding wait-for-done: %w", err)
 		}
 	}
 
@@ -187,14 +174,6 @@ func (r *FetchArgs) Encode(w io.Writer) error {
 		}
 	}
 
-	if r.DeepenRelative {
-		// deepen-relative is a flag: the depth is carried by the "deepen <n>"
-		// line above. Matches git's fetch-pack.c (packet "deepen-relative\n").
-		if _, err := pktline.WriteString(w, "deepen-relative\n"); err != nil {
-			return fmt.Errorf("encoding deepen-relative: %w", err)
-		}
-	}
-
 	if !r.DeepenSince.IsZero() {
 		if _, err := pktline.Writef(w, "deepen-since %d\n", r.DeepenSince.UTC().Unix()); err != nil {
 			return fmt.Errorf("encoding deepen-since %s: %w", r.DeepenSince, err)
@@ -207,15 +186,35 @@ func (r *FetchArgs) Encode(w io.Writer) error {
 		}
 	}
 
+	if r.DeepenRelative {
+		// deepen-relative is a flag: the depth is carried by the "deepen <n>"
+		// line above. Matches git's fetch-pack.c (packet "deepen-relative\n").
+		if _, err := pktline.WriteString(w, "deepen-relative\n"); err != nil {
+			return fmt.Errorf("encoding deepen-relative: %w", err)
+		}
+	}
+
 	if r.Filter != "" {
 		if _, err := pktline.Writef(w, "filter %s\n", r.Filter); err != nil {
 			return fmt.Errorf("encoding filter %s: %w", r.Filter, err)
 		}
 	}
 
-	if r.WaitForDone {
-		if _, err := pktline.WriteString(w, "wait-for-done\n"); err != nil {
-			return fmt.Errorf("encoding wait-for-done: %w", err)
+	for _, h := range r.Wants {
+		if _, err := pktline.Writef(w, "want %s\n", h); err != nil {
+			return fmt.Errorf("encoding want %q: %w", h, err)
+		}
+	}
+
+	for _, h := range r.Haves {
+		if _, err := pktline.Writef(w, "have %s\n", h); err != nil {
+			return fmt.Errorf("encoding have %q: %w", h, err)
+		}
+	}
+
+	if r.Done {
+		if _, err := pktline.WriteString(w, "done\n"); err != nil {
+			return fmt.Errorf("encoding done: %w", err)
 		}
 	}
 
