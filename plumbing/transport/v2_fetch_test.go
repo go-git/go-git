@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -182,6 +183,63 @@ func TestV2FetchUnsupportedFeatures(t *testing.T) {
 		Depth: 1,
 	})
 	require.ErrorIs(t, err, ErrShallowNotSupported)
+}
+
+// The server reads the haves of a round in the order the caller gave them.
+// git sends its haves newest first rather than sorted.
+func TestV2FetchSendsHavesInTheOrderGiven(t *testing.T) {
+	t.Parallel()
+	serverSt := basicV2Storage(t)
+	want := plumbing.NewHash(basicMasterHash)
+	haves := []plumbing.Hash{
+		plumbing.NewHash("3333333333333333333333333333333333333333"),
+		plumbing.NewHash("1111111111111111111111111111111111111111"),
+		plumbing.NewHash("2222222222222222222222222222222222222222"),
+	}
+
+	var received []plumbing.Hash
+	serve := func(serverConn net.Conn) (err error) {
+		defer func() { _ = serverConn.Close() }()
+
+		w := serverConn
+		for _, line := range []string{"version 2\n", "agent=test\n", "fetch=shallow\n", "object-format=sha1\n"} {
+			if _, err := pktline.WriteString(w, line); err != nil {
+				return err
+			}
+		}
+		if err := pktline.WriteFlush(w); err != nil {
+			return err
+		}
+
+		rd := bufio.NewReader(serverConn)
+		for {
+			req := &packp.CommandRequest{Args: &packp.FetchArgs{}}
+			if err := req.Decode(rd); err != nil {
+				return err
+			}
+			args := req.Args.(*packp.FetchArgs)
+			if args.Done {
+				return writeV2PackfileSection(w, serverSt, args.Wants, args.Haves)
+			}
+			received = args.Haves
+			for _, line := range []string{"acknowledgments\n", "NAK\n"} {
+				if _, err := pktline.WriteString(w, line); err != nil {
+					return err
+				}
+			}
+			if err := pktline.WriteFlush(w); err != nil {
+				return err
+			}
+		}
+	}
+
+	s := newV2Session(t, serve)
+	err := s.Fetch(context.TODO(), memory.NewStorage(), &FetchRequest{
+		Wants: []plumbing.Hash{want},
+		Haves: slices.Clone(haves),
+	})
+	require.NoError(t, err)
+	require.Equal(t, haves, received)
 }
 
 func writeV2PackfileSection(w net.Conn, st storage.Storer, wants, haves []plumbing.Hash) error {

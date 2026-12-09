@@ -20,7 +20,12 @@ type FetchRequest struct {
 	// and extracts their hashes.
 	Wants []plumbing.Hash
 
-	// Haves is the list of object hashes the client already has.
+	// Haves is the list of object hashes the client already has. They are
+	// offered to the server in this order, a batch per round, and the
+	// negotiation can end before the last is offered. Put first the ones
+	// the server most likely shares: once each want reaches one of them,
+	// the server can build the pack without waiting for "done".
+	//
 	// TODO: The transport should compute haves internally from the
 	// storer during pack negotiation, matching how canonical git's
 	// fetch-pack walks the local object graph to determine common

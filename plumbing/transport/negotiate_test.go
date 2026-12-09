@@ -161,8 +161,7 @@ func TestNegotiatePackStatelessRequeuesACKCommon(t *testing.T) {
 	require.NoError(t, err)
 
 	writer := newMockWriteCloser(nil)
-	haves := append([]plumbing.Hash{plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")}, makeSyntheticHaves(15)...)
-	haves = append(haves, commonHash)
+	haves := append([]plumbing.Hash{commonHash, plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")}, makeSyntheticHaves(15)...)
 	req := &FetchRequest{
 		Wants: []plumbing.Hash{plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")},
 		Haves: haves,
@@ -279,8 +278,7 @@ func TestNegotiatePackRepeatsCommonHavesAfterReady(t *testing.T) {
 	t.Parallel()
 
 	haves := makeSyntheticHaves(40)
-	// Haves are offered from the end of the list.
-	common, unknown := haves[len(haves)-3], haves[len(haves)-4]
+	common, unknown := haves[2], haves[3]
 
 	reader := bytes.NewBuffer(nil)
 	for _, line := range []string{

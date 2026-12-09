@@ -64,7 +64,8 @@ type haveNegotiator struct {
 	// server that remembers nothing of the rounds before it.
 	statelessRPC bool
 
-	// pending are the haves not offered yet. They are taken from the end.
+	// pending are the haves not offered yet, in the order the caller gave
+	// them. They are taken from the front.
 	pending []plumbing.Hash
 	// target is how many haves are to be offered by the end of the next
 	// round, and offered how many have been so far.
@@ -106,8 +107,10 @@ type haveNegotiator struct {
 	final bool
 }
 
-// newHaveNegotiator returns a negotiator that offers haves. It works on a
-// copy, so the caller's slice is left as it is.
+// newHaveNegotiator returns a negotiator that offers haves in their order.
+// It works on a copy, so a write to the caller's slice during the
+// negotiation changes nothing. Encoding the upload request sorts its wants
+// in place, which writes to the haves when the two slices share an array.
 func newHaveNegotiator(statelessRPC bool, haves []plumbing.Hash) *haveNegotiator {
 	return &haveNegotiator{
 		statelessRPC: statelessRPC,
@@ -141,12 +144,11 @@ func (n *haveNegotiator) nextRound() (haves []plumbing.Hash, done bool) {
 		batch = 0
 	}
 	fresh := min(batch, len(n.pending))
-	for range fresh {
-		have := n.pending[len(n.pending)-1]
-		n.pending = n.pending[:len(n.pending)-1]
+	for _, have := range n.pending[:fresh] {
 		haves = append(haves, have)
 		n.sent[have] = struct{}{}
 	}
+	n.pending = n.pending[fresh:]
 	n.offered += fresh
 	n.unacknowledged += fresh
 	n.target = nextHaveTotal(n.statelessRPC, n.target)
