@@ -71,6 +71,10 @@ func TestFetchOutputDecodeConformance(t *testing.T) {
 			lines: []string{"shallow-info", "shallow " + oid, "0000"},
 		},
 		{
+			name:  "empty response",
+			lines: []string{"0000"},
+		},
+		{
 			name:  "sections then flush without packfile",
 			lines: []string{"acknowledgments", "ACK " + oid, "ready", "0001", "0000"},
 		},
@@ -101,7 +105,6 @@ func TestFetchOutputDecodeConformantShapesAccepted(t *testing.T) {
 		{name: "clone packfile only", lines: []string{"packfile", "0000"}},
 		{name: "ready then packfile", lines: []string{"acknowledgments", "ACK " + oid, "ready", "0001", "packfile", "0000"}},
 		{name: "shallow-info before packfile", lines: []string{"shallow-info", "shallow " + oid, "0001", "packfile", "0000"}},
-		{name: "empty response", lines: []string{"0000"}},
 	}
 
 	for _, tc := range cases {

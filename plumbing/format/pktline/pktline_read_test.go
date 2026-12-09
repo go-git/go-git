@@ -518,3 +518,22 @@ func sectionsExample(nSections, nLines int) (*bytes.Buffer, error) {
 
 	return &buf, nil
 }
+
+func (s *SuiteReader) TestReadReportsInputCutInsidePacket() {
+	for _, test := range []struct {
+		input    string
+		expected []error
+	}{
+		{input: "00", expected: []error{io.ErrUnexpectedEOF, pktline.ErrInvalidPktLen}},
+		{input: "000", expected: []error{io.ErrUnexpectedEOF, pktline.ErrInvalidPktLen}},
+		{input: "0009", expected: []error{io.ErrUnexpectedEOF}},
+		{input: "0009ab", expected: []error{io.ErrUnexpectedEOF}},
+	} {
+		s.Run(test.input, func() {
+			_, _, err := pktline.ReadLine(strings.NewReader(test.input))
+			for _, expected := range test.expected {
+				s.ErrorIs(err, expected)
+			}
+		})
+	}
+}

@@ -172,6 +172,26 @@ func TestFetchV2RejectsPackDataAfterPack(t *testing.T) {
 	}
 }
 
+// A server answers a fetch without wants with no bytes at all. FetchV2 always
+// sends wants, so a response without a byte was cut short.
+func TestFetchV2ReportsEmptyResponseCutShort(t *testing.T) {
+	t.Parallel()
+
+	round := func(_ *packp.FetchArgs) (*packp.FetchOutput, io.Reader, error) {
+		out := &packp.FetchOutput{}
+		if err := out.Decode(&bytes.Buffer{}); err != nil {
+			return nil, nil, err
+		}
+		return out, &bytes.Buffer{}, nil
+	}
+	req := &FetchRequest{
+		Wants: []plumbing.Hash{plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")},
+	}
+
+	err := FetchV2(context.Background(), memory.NewStorage(), req, round)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
 // fetchV2Response runs FetchV2 into st with a single round whose response is
 // the packfile section in resp.
 func fetchV2Response(st storage.Storer, filter packp.Filter, progress io.Writer, resp io.Reader) error {

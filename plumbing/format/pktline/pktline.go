@@ -125,10 +125,11 @@ func WriteResponseEnd(w io.Writer) (err error) {
 // Read reads a pktline packet payload into p and returns the packet full
 // length.
 //
-// If p is less than 4 bytes, Read returns ErrInvalidPktLen. If p cannot hold
-// the entire packet, Read discards the packet and returns io.ErrUnexpectedEOF;
-// the stream is left positioned after the packet so subsequent pkt-line reads
-// stay in sync.
+// If p is less than 4 bytes, Read returns ErrInvalidPktLen. Input that ends
+// inside a packet, in its length prefix or its payload, fails with an error
+// that matches io.ErrUnexpectedEOF. If p cannot hold the entire packet, Read
+// discards the packet and returns io.ErrUnexpectedEOF. The stream is then
+// left positioned after the packet so subsequent pkt-line reads stay in sync.
 // The error can be of type *ErrorLine if the packet is an error packet.
 //
 // Use packet length to determine the type of packet i.e. 0 is a flush packet,
@@ -145,7 +146,7 @@ func Read(r io.Reader, p []byte) (l int, err error) {
 	_, err = io.ReadFull(r, p[:LenSize])
 	if err != nil {
 		if errors.Is(err, io.ErrUnexpectedEOF) {
-			return Err, fmt.Errorf("%w: short pkt-line %d", ErrInvalidPktLen, LenSize)
+			return Err, fmt.Errorf("%w: short pkt-line %d: %w", ErrInvalidPktLen, LenSize, err)
 		}
 		return Err, err
 	}
@@ -171,6 +172,11 @@ func Read(r io.Reader, p []byte) (l int, err error) {
 
 	_, err = io.ReadFull(r, p[LenSize:length])
 	if err != nil {
+		// The length prefix announced a payload, so running out of input
+		// before any of it is a cut, not the clean end of the stream.
+		if errors.Is(err, io.EOF) {
+			return Err, io.ErrUnexpectedEOF
+		}
 		return Err, err
 	}
 
