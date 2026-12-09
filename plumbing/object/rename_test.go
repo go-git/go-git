@@ -1,10 +1,13 @@
 package object
 
 import (
+	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/go-git/go-git/v6/plumbing"
@@ -292,7 +295,7 @@ func (s *RenameSuite) TestRenameExactManyAddsManyDeletesNoGaps() {
 		},
 	}
 
-	detector.detectExactRenames()
+	s.NoError(detector.detectExactRenames(context.Background()))
 
 	for _, added := range detector.added {
 		s.NotNil(added)
@@ -301,6 +304,76 @@ func (s *RenameSuite) TestRenameExactManyAddsManyDeletesNoGaps() {
 	for _, deleted := range detector.deleted {
 		s.NotNil(deleted)
 	}
+}
+
+func TestDiffTreeCancellationDuringExactRenames(t *testing.T) {
+	t.Parallel()
+	const candidates = 64
+	from := &Tree{Hash: plumbing.NewHash("1111111111111111111111111111111111111111")}
+	to := &Tree{Hash: plumbing.NewHash("2222222222222222222222222222222222222222")}
+	hash := plumbing.NewHash("3333333333333333333333333333333333333333")
+	for i := range candidates {
+		from.Entries = append(from.Entries, TreeEntry{
+			Name: fmt.Sprintf("old-%02d", i), Mode: filemode.Regular, Hash: hash,
+		})
+		to.Entries = append(to.Entries, TreeEntry{
+			Name: fmt.Sprintf("new-%02d", i), Mode: filemode.Regular, Hash: hash,
+		})
+	}
+	for _, onlyExact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("only-exact=%t", onlyExact), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			checks := 0
+			ctx = &renameCancelContext{Context: ctx, cancel: cancel, shouldCancel: func() bool {
+				checks++
+				// Cancel after the linear tree walk, inside the candidate matrix.
+				return checks == candidates*candidates/2
+			}}
+			changes, err := DiffTreeWithOptions(ctx, from, to, &DiffTreeOptions{
+				DetectRenames: true, OnlyExactRenames: onlyExact,
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, changes)
+		})
+	}
+}
+
+func TestExactRenameCancellationDuringMatching(t *testing.T) {
+	t.Parallel()
+	detector := &renameDetector{onlyExact: true}
+	hash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	for i := range 8 {
+		detector.added = append(detector.added, &Change{To: ChangeEntry{
+			Name: fmt.Sprintf("new-%d", i), TreeEntry: TreeEntry{Mode: filemode.Regular, Hash: hash},
+		}})
+		detector.deleted = append(detector.deleted, &Change{From: ChangeEntry{
+			Name: fmt.Sprintf("old-%d", i), TreeEntry: TreeEntry{Mode: filemode.Regular, Hash: hash},
+		}})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx = &renameCancelContext{Context: ctx, cancel: cancel, shouldCancel: func() bool {
+		return len(detector.modified) > 0
+	}}
+	changes, err := detector.detect(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, detector.modified, 1, "cancellation must prevent the next match")
+	require.Nil(t, changes)
+}
+
+type renameCancelContext struct {
+	context.Context
+	cancel       context.CancelFunc
+	shouldCancel func() bool
+}
+
+func (c *renameCancelContext) Err() error {
+	if c.shouldCancel() {
+		c.cancel()
+	}
+	return c.Context.Err()
 }
 
 func detectRenames(s *RenameSuite, changes Changes, opts *DiffTreeOptions, expectedResults int) Changes {
@@ -332,22 +405,22 @@ func (s *SimilarityIndexSuite) TestScoreFiles() {
 	tree := s.tree(plumbing.NewHash("a8d315b2b1c615d43042c3a62402b8a54288cf5c"))
 	binary, err := tree.File("binary.jpg")
 	s.NoError(err)
-	binIndex, err := fileSimilarityIndex(binary)
+	binIndex, err := fileSimilarityIndex(context.Background(), binary)
 	s.NoError(err)
 
 	long, err := tree.File("json/long.json")
 	s.NoError(err)
-	longIndex, err := fileSimilarityIndex(long)
+	longIndex, err := fileSimilarityIndex(context.Background(), long)
 	s.NoError(err)
 
 	short, err := tree.File("json/short.json")
 	s.NoError(err)
-	shortIndex, err := fileSimilarityIndex(short)
+	shortIndex, err := fileSimilarityIndex(context.Background(), short)
 	s.NoError(err)
 
 	php, err := tree.File("php/crappy.php")
 	s.NoError(err)
-	phpIndex, err := fileSimilarityIndex(php)
+	phpIndex, err := fileSimilarityIndex(context.Background(), php)
 	s.NoError(err)
 
 	testCases := []struct {
@@ -448,7 +521,7 @@ func (s *SimilarityIndexSuite) TestSimilarity75() {
 
 func keyFor(s *SimilarityIndexSuite, line string) int {
 	idx := newSimilarityIndex()
-	err := idx.hashContent(strings.NewReader(line), int64(len(line)), false)
+	err := idx.hashContent(context.Background(), strings.NewReader(line), int64(len(line)), false)
 	s.NoError(err)
 
 	s.Equal(1, idx.numHashes)
@@ -463,7 +536,7 @@ func keyFor(s *SimilarityIndexSuite, line string) int {
 
 func textIndex(s *SimilarityIndexSuite, content string) *similarityIndex {
 	idx := newSimilarityIndex()
-	err := idx.hashContent(strings.NewReader(content), int64(len(content)), false)
+	err := idx.hashContent(context.Background(), strings.NewReader(content), int64(len(content)), false)
 	s.NoError(err)
 	return idx
 }

@@ -30,7 +30,7 @@ func main() {
 	Info("git blame %s", path)
 
 	// Blame the given file/path.
-	br, err := git.Blame(c, path)
+	br, err := git.Blame(c, path, nil)
 	CheckIfError(err)
 
 	fmt.Printf("%s", br.String())

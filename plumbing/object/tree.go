@@ -630,8 +630,8 @@ func (t *Tree) DiffContext(ctx context.Context, to *Tree) (Changes, error) {
 
 // Patch returns a slice of Patch objects with all the changes between trees
 // in chunks. This representation can be used to create several diff outputs.
-func (t *Tree) Patch(to *Tree) (*Patch, error) {
-	return t.PatchContext(context.Background(), to)
+func (t *Tree) Patch(to *Tree, options *PatchOptions) (*Patch, error) {
+	return t.PatchContext(context.Background(), to, options)
 }
 
 // PatchContext returns a slice of Patch objects with all the changes between
@@ -641,13 +641,13 @@ func (t *Tree) Patch(to *Tree) (*Patch, error) {
 //
 // NOTE: Since version 5.1.0 the renames are correctly handled, the settings
 // used are the recommended options DefaultDiffTreeOptions.
-func (t *Tree) PatchContext(ctx context.Context, to *Tree) (*Patch, error) {
+func (t *Tree) PatchContext(ctx context.Context, to *Tree, options *PatchOptions) (*Patch, error) {
 	changes, err := t.DiffContext(ctx, to)
 	if err != nil {
 		return nil, err
 	}
 
-	return changes.PatchContext(ctx)
+	return changes.PatchContext(ctx, options)
 }
 
 // treeEntryIter facilitates iterating through the TreeEntry objects in a Tree.
