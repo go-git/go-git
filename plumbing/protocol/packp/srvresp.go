@@ -56,6 +56,10 @@ type ACK struct {
 // A server that was asked for neither multi_ack nor multi_ack_detailed may
 // send several acknowledgements without a status in a row. Decode leaves all
 // but the first unread; DecodeUntilPack reads them.
+//
+// An answer that ends before its NAK or its acknowledgement without a status
+// was cut short, and Decode reports io.ErrUnexpectedEOF. gitprotocol-pack
+// has the server answer every round with a NAK or an acknowledgement.
 func (r *ServerResponse) Decode(reader io.Reader) error {
 	s := pktline.NewScanner(reader)
 	for s.Scan() {
@@ -67,7 +71,10 @@ func (r *ServerResponse) Decode(reader io.Reader) error {
 		}
 	}
 
-	return s.Err()
+	if err := s.Err(); err != nil {
+		return err
+	}
+	return io.ErrUnexpectedEOF
 }
 
 // DecodeUntilPack decodes every ACK and NAK line that reader holds next, and
@@ -134,8 +141,11 @@ func (r *ServerResponse) decodeACKLine(line []byte) (err error) {
 	}
 
 	var ack ACK
-	// TODO: Dynamic hash size and sha256 support
-	ack.Hash = plumbing.NewHash(string(bytes.TrimSuffix(parts[1], []byte("\n"))))
+	hash, ok := parseFullHash(string(bytes.TrimSuffix(parts[1], []byte("\n"))))
+	if !ok {
+		return fmt.Errorf("malformed ACK %q", line)
+	}
+	ack.Hash = hash
 	err = io.EOF
 
 	if len(parts) > 2 {
