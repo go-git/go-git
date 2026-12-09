@@ -637,6 +637,12 @@ type httpNegotiator struct {
 	session *smartPackSession
 	ctx     context.Context
 	current *httpRequester
+
+	// buffered reads the response of bufferedFor. NegotiatePack peeks at
+	// what follows the acknowledgements, and the pack is then read through
+	// the same buffer, so that nothing it has taken in is lost.
+	buffered    *bufio.Reader
+	bufferedFor *httpRequester
 }
 
 func (n *httpNegotiator) Write(p []byte) (int, error) {
@@ -656,7 +662,26 @@ func (n *httpNegotiator) Read(p []byte) (int, error) {
 	if n.current == nil {
 		return 0, io.ErrClosedPipe
 	}
-	return n.current.Read(p)
+	return n.response().Read(p)
+}
+
+// Peek returns the next bytes of the current response without consuming
+// them.
+func (n *httpNegotiator) Peek(count int) ([]byte, error) {
+	if n.current == nil {
+		return nil, io.ErrClosedPipe
+	}
+	return n.response().Peek(count)
+}
+
+// response returns the buffer over the current round's response, a new one
+// when the round has changed: what was left of the round before is dropped
+// with its response.
+func (n *httpNegotiator) response() *bufio.Reader {
+	if n.bufferedFor != n.current {
+		n.buffered, n.bufferedFor = bufio.NewReader(n.current), n.current
+	}
+	return n.buffered
 }
 
 func (n *httpNegotiator) Close() error {

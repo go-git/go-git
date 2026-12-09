@@ -339,3 +339,54 @@ func TestNewPackfile_ExternalResolverNotClosed(t *testing.T) {
 	// Second close is idempotent.
 	require.NoError(t, p.Close())
 }
+
+func TestPackfileReadDoesNotBufferForChecksums(t *testing.T) {
+	t.Parallel()
+
+	content := []byte("hello, packfile")
+	pack, offsets := buildTestPack(t, testPackObject{typ: plumbing.BlobObject, content: content})
+	entry := &idxfile.Entry{
+		Hash:   testObjectHash(plumbing.BlobObject, content),
+		Offset: uint64(offsets[0]),
+	}
+	p := NewPackfile(writeTestPackFile(t, pack), WithIdx(&singleEntryIndex{entry: entry}))
+	defer p.Close()
+
+	obj, err := p.GetByOffset(offsets[0])
+	require.NoError(t, err)
+
+	r, err := obj.Reader()
+	require.NoError(t, err)
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.Equal(t, content, got)
+	require.Zero(t, cap(p.scanner.pending))
+}
+
+func TestPackfileRejectsHeaderCountDifferingFromIndex(t *testing.T) {
+	t.Parallel()
+
+	pack, _ := buildTestPack(t)
+	pack[len(pack)-1] ^= 0xff
+	entry := &idxfile.Entry{
+		Hash:   testObjectHash(plumbing.BlobObject, []byte("indexed")),
+		Offset: 12,
+	}
+	p := NewPackfile(writeTestPackFile(t, pack), WithIdx(&singleEntryIndex{entry: entry}))
+	defer p.Close()
+
+	_, err := p.Get(entry.Hash)
+	require.ErrorIs(t, err, ErrMalformedPackfile)
+	require.ErrorContains(t, err, "declares 0 objects")
+}
+
+func TestPackfileAcceptsEmptyPackWithEmptyIndex(t *testing.T) {
+	t.Parallel()
+
+	pack, _ := buildTestPack(t)
+	p := NewPackfile(writeTestPackFile(t, pack), WithIdx(idxfile.NewMemoryIndex(20)))
+	defer p.Close()
+
+	_, err := p.Get(plumbing.NewHash("1111111111111111111111111111111111111111"))
+	require.ErrorIs(t, err, plumbing.ErrObjectNotFound)
+}

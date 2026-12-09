@@ -689,3 +689,71 @@ func TestScannerOFSDeltaBaseBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestScanWithoutChecksums(t *testing.T) {
+	t.Parallel()
+
+	fixtures.ByTag("scanner-entries").Run(t, func(t *testing.T, f *fixtures.Fixture) {
+		t.Parallel()
+
+		entries := fixtureutil.ScannerEntries(f)
+		require.NotEmpty(t, entries)
+
+		opts := []ScannerOption{withoutChecksums()}
+		if f.ObjectFormat == "sha256" {
+			opts = append(opts, WithSHA256())
+		}
+
+		s := NewScanner(mustPackfile(t, f), opts...)
+		var footer plumbing.Hash
+		objects := 0
+		for s.Scan() {
+			switch s.Data().Section {
+			case ObjectSection:
+				oh := s.Data().Value().(ObjectHeader)
+				want := entries[objects]
+				assert.Equal(t, want.Offset, oh.Offset, "offset mismatch index: %d", objects)
+				assert.Equal(t, want.Size, oh.Size, "size mismatch index: %d", objects)
+				assert.Zero(t, oh.Crc32, "crc is not computed index: %d", objects)
+				if !oh.Type.IsDelta() {
+					assert.Equal(t, want.Hash.String(), oh.Hash.String(), "hash mismatch index: %d", objects)
+				}
+				objects++
+			case FooterSection:
+				footer = s.Data().Value().(plumbing.Hash)
+			}
+		}
+
+		require.NoError(t, s.Error())
+		assert.Equal(t, len(entries), objects)
+		assert.Equal(t, f.PackfileHash, footer.String())
+		assert.Zero(t, cap(s.pending), "consumed bytes are not buffered for hashing")
+	})
+}
+
+func TestScanCorruptFooter(t *testing.T) {
+	t.Parallel()
+
+	fixtures.ByTag("scanner-entries").Run(t, func(t *testing.T, f *fixtures.Fixture) {
+		t.Parallel()
+
+		pack, err := io.ReadAll(mustPackfile(t, f))
+		require.NoError(t, err)
+		pack[len(pack)-1] ^= 0xff
+
+		var format []ScannerOption
+		if f.ObjectFormat == "sha256" {
+			format = append(format, WithSHA256())
+		}
+
+		scanAll := func(opts ...ScannerOption) error {
+			s := NewScanner(bytes.NewReader(pack), append(format, opts...)...)
+			for s.Scan() {
+			}
+			return s.Error()
+		}
+
+		require.ErrorIs(t, scanAll(), ErrMalformedPackfile)
+		require.NoError(t, scanAll(withoutChecksums()))
+	})
+}

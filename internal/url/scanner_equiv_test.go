@@ -21,7 +21,6 @@ var (
 	userHost     = regexp.MustCompile(`(?s)^(.*)@([^@]*)$`)
 )
 
-//nolint:dupl // OSS-Fuzz requires a separate oracle inside the fuzz target.
 func oracleSCPComponents(s string) []string {
 	start := 0
 	if loc := bracketStart.FindStringIndex(s); loc != nil {

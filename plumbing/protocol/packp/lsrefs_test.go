@@ -343,6 +343,27 @@ func TestLsRefsOutputDecode(t *testing.T) {
 	})
 }
 
+func TestParseLsRefsLineBoundsQuotedInput(t *testing.T) {
+	t.Parallel()
+
+	const oid = "6ecf0ef2c2dffb796033e5a02219af86ec6584e5"
+	long := strings.Repeat("\x00", 1<<20)
+	for name, line := range map[string]string{
+		"malformed ref line":  long,
+		"malformed object id": long + " refs/heads/main",
+		"malformed peeled":    oid + " refs/tags/v1 peeled:" + long,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, _, err := parseLsRefsLine(line)
+			require.ErrorContains(t, err, name)
+			assert.Less(t, len(err.Error()), 4*maxQuotedLen+64)
+			assert.True(t, strings.HasSuffix(err.Error(), "..."), err.Error()[len(err.Error())-16:])
+		})
+	}
+}
+
 func TestLsRefsOutputEncode(t *testing.T) {
 	t.Parallel()
 

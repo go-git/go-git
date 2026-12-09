@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	iofs "io/fs"
 	"maps"
 	"os"
 	"path"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v6"
+	"github.com/go-git/go-billy/v6/osfs"
 
 	"github.com/go-git/go-git/v6/internal/packhandle"
 	"github.com/go-git/go-git/v6/internal/pathutil"
@@ -89,6 +91,18 @@ const (
 	// a reference that fails to store, but one only go-git can move, that
 	// git reports as unlockable whenever something finally tries.
 	maxRefLeafLen = maxRefComponentLen - len(refLockSuffix)
+
+	// maxHeadRefSize is how much of HEAD is examined. A longer file is
+	// accepted, as Git accepts it.
+	maxHeadRefSize = 255
+
+	// maxCommonDirSize bounds commondir reads to a path's length, as the
+	// limit on a submodule name does. Oversized files are rejected;
+	// truncating a path could redirect the check to a different directory.
+	maxCommonDirSize = 4096
+
+	// maxCommonDirInError limits the bytes quoted from a commondir path.
+	maxCommonDirInError = 100
 )
 
 var (
@@ -120,6 +134,18 @@ var (
 	// resolve outside the modules/ subtree, mirroring canonical Git's
 	// "ignoring suspicious submodule name" defence.
 	ErrModuleNameEscape = errors.New("submodule name escapes modules/ directory")
+	// ErrModuleGitDirNested is wrapped by the error returned by [DotGit.Module]
+	// when a submodule's Git directory is inside another submodule's Git directory.
+	ErrModuleGitDirNested = errors.New("submodule git dir is inside another submodule's git dir")
+	// ErrModuleNameTooDeep is wrapped by the error returned by
+	// [DotGit.Module] for a name with more than 255 components, counted as
+	// its separators plus one. go-git sets the limit to bound the nesting
+	// check.
+	ErrModuleNameTooDeep = errors.New("submodule name has too many components")
+	// ErrModuleNameTooLong is wrapped by the error returned by
+	// [DotGit.Module] for a name whose Git directory path, modules/ and the
+	// name, is longer than 4096 bytes.
+	ErrModuleNameTooLong = errors.New("submodule name is too long")
 	// ErrReferenceNameEscape is returned when a reference name fails the
 	// filesystem storage's name checks. Reads and deletes require a safe path;
 	// writes also require a valid reference name. These errors also wrap
@@ -1444,6 +1470,22 @@ func (d *DotGit) readReferenceFrom(rd io.Reader, name string) (ref *plumbing.Ref
 		return nil, ErrEmptyRefFile
 	}
 
+	if name == "FETCH_HEAD" {
+		// Each line of FETCH_HEAD describes one fetched ref: its object id,
+		// then an optional not-for-merge marker and a description. Git
+		// resolves the name to the id that starts the first line, whatever
+		// the marker says, and to nothing when the file starts otherwise.
+		id, _, _ := strings.Cut(string(b), "\n")
+		if i := strings.IndexAny(id, " \t\r"); i >= 0 {
+			id = id[:i]
+		}
+		h, ok := plumbing.FromHex(id)
+		if !ok {
+			return nil, plumbing.ErrReferenceNotFound
+		}
+		return plumbing.NewHashReference(plumbing.ReferenceName(name), h), nil
+	}
+
 	line := strings.TrimSpace(string(b))
 	return plumbing.NewReferenceFromStrings(name, line), nil
 }
@@ -1533,6 +1575,8 @@ func (d *DotGit) Refs() ([]*plumbing.Reference, error) {
 // It falls back to packed-refs when the loose reference is missing, empty, or
 // its path is a directory. Other loose-reference read errors are returned to the
 // caller.
+// FETCH_HEAD resolves to the object id that starts its first line, and is
+// reported as plumbing.ErrReferenceNotFound when that line starts otherwise.
 func (d *DotGit) Ref(name plumbing.ReferenceName) (*plumbing.Reference, error) {
 	if err := validReferenceName(name); err != nil {
 		return nil, err
@@ -2028,19 +2072,41 @@ func (d *DotGit) PackRefs() (err error) {
 	return nil
 }
 
-// Module return a billy.Filesystem pointing to the module folder
+// maxModuleNameDepth is the most components a submodule name may have, and
+// maxModuleGitDirLen the most bytes its Git directory path, modules/ and the
+// name, may have. go-git sets them to bound the nesting check, whose cost
+// grows with both. The length is a limit of go-git's, not of the
+// filesystem.
 //
-// As a defence in depth against submodule name path traversal,
-// refuse names whose joined path leaves the modules/ subtree once
-// cleaned. The config-layer parser also validates submodule names,
-// but Module may be reached from any caller that constructs a
-// Submodule struct programmatically and so bypasses the parser.
+// The length alone does not bound the cost: a 2040-component name fits in
+// 4096 bytes and took 22s per call on memfs, so the depth is capped too.
+const (
+	maxModuleNameDepth = 255
+	maxModuleGitDirLen = 4096
+)
+
+// Module returns a filesystem rooted at the named submodule's Git directory.
 //
-// path.Clean does not account for filesystem-specific aliases of the
-// current or the parent directory, so the name is checked with
-// pathutil.ValidStorageName, as the config layer checks it, before the
-// path is constructed.
+// It returns [ErrModuleNameEscape] if the name addresses the modules
+// directory itself or leaves it, [ErrModuleNameInvalid] if it cannot name a
+// directory there, an error wrapping [ErrModuleNameTooLong] if modules/ and
+// the name are longer than 4096 bytes, an error wrapping
+// [ErrModuleNameTooDeep] if the name has more than 255 components, or an
+// error wrapping [ErrModuleGitDirNested] if a proper prefix of the name
+// identifies another submodule's Git directory.
+// It also returns an error if a prefix's commondir file is empty,
+// unreadable, not a regular file, or larger than 4096 bytes, or if its path
+// cannot be resolved within the filesystem with Git's path semantics.
+//
+// Names may contain separators. Nesting is checked on every call, so a name
+// may be refused after a prefix becomes a Git directory. Names without
+// separators require no such check.
+//
+// The name is checked with pathutil.ValidStorageName, as the config layer
+// checks it, before the path is constructed: path.Clean does not account
+// for filesystem-specific aliases of the current or the parent directory.
 func (d *DotGit) Module(name string) (billy.Filesystem, error) {
+	// Callers constructing config.Submodule values may bypass validation.
 	if err := d.checkModuleName(name, runtime.GOOS == "windows"); err != nil {
 		return nil, err
 	}
@@ -2049,7 +2115,301 @@ func (d *DotGit) Module(name string) (billy.Filesystem, error) {
 	if cleaned != modulePath && !strings.HasPrefix(cleaned, modulePath+"/") {
 		return nil, ErrModuleNameEscape
 	}
+
+	// Every lookup walks each prefix of the name, and go-git's
+	// .gitmodules parser sets no other bound on a name's depth or length,
+	// so a name from .gitmodules could otherwise make every Status or
+	// Update cost minutes on a filesystem that does not bound path
+	// length, such as memfs. Real names are a few components deep and far
+	// shorter.
+	if n := len(modulePath) + 1 + len(name); n > maxModuleGitDirLen {
+		return nil, fmt.Errorf("%w: %d bytes, more than %d", ErrModuleNameTooLong, n, maxModuleGitDirLen)
+	}
+	if n := strings.Count(filepath.ToSlash(name), "/") + 1; n > maxModuleNameDepth {
+		return nil, fmt.Errorf("%w: %d, more than %d", ErrModuleNameTooDeep, n, maxModuleNameDepth)
+	}
+
+	// The walk uses the name as given. The checks above refuse "." and ".."
+	// components, so its prefixes name the directories the cleaned name's
+	// do; an empty component adds no prefix of its own.
+	if err := d.checkModuleGitDirNesting(modulePath + "/" + filepath.ToSlash(name)); err != nil {
+		return nil, err
+	}
+
 	return d.fs.Chroot(p)
+}
+
+// resolveCommonDir returns the backing filesystem and path named by commondir.
+// Relative paths are resolved against p. Absolute paths must name a location
+// within one of the repository's filesystem roots.
+func (d *DotGit) resolveCommonDir(p, common string) (billy.Filesystem, string, error) {
+	roots := []billy.Filesystem{d.fs}
+	if fs, ok := d.fs.(*RepositoryFilesystem); ok {
+		roots[0] = fs.dotGitFs
+		if fs.commonDotGitFs != nil {
+			roots = append(roots, fs.commonDotGitFs)
+		}
+	}
+
+	// Resolve against a backing filesystem, not RepositoryFilesystem's
+	// logical layout: a commondir path beginning with refs/ still names a
+	// location in the same filesystem as the file containing it.
+	if !filepath.IsAbs(common) && !path.IsAbs(filepath.ToSlash(common)) {
+		resolver := DotGit{fs: roots[0]}
+		resolved, err := resolver.resolveRelativeCommonDir(p, common, common, 0)
+		return roots[0], resolved, err
+	}
+
+	var resolveErr error
+	for _, fs := range roots {
+		resolver := DotGit{fs: fs}
+		resolved, err := resolver.resolveAbsoluteCommonDir(common, common, 0)
+		switch {
+		case err == nil:
+			return fs, resolved, nil
+		case errors.Is(err, errOutsideRoot):
+			continue
+		}
+		// The path may leave a worktree root but remain in the common root.
+		resolveErr = err
+	}
+	if resolveErr != nil {
+		return nil, "", resolveErr
+	}
+
+	return nil, "", fmt.Errorf("submodule common directory %q is outside the filesystem", elide(common))
+}
+
+// errOutsideRoot reports that an absolute commondir path lies outside the
+// filesystem it is resolved in.
+var errOutsideRoot = errors.New("outside the filesystem")
+
+// maxCommonDirLinks is the most symbolic links a commondir is resolved
+// through. Git 2.54.0 resolves a chain of 33 links ending in nothing and
+// fails a chain of 34 with "More than 32 nested symlinks".
+const maxCommonDirLinks = 33
+
+// resolveAbsoluteCommonDir resolves the absolute path common within d's
+// filesystem, as resolveRelativeCommonDir does a relative one, or fails with
+// errOutsideRoot when it lies elsewhere. links counts the symbolic links
+// already followed to reach it; quoted is the commondir errors name.
+func (d *DotGit) resolveAbsoluteCommonDir(common, quoted string, links int) (string, error) {
+	// Rel and Clean clean their arguments. Split before the first ".." so
+	// the component walk can check for symlinks before removing any part
+	// of the path.
+	base, tail := common, ""
+	segments := strings.Split(filepath.ToSlash(common), "/")
+	if i := slices.Index(segments, ".."); i >= 0 {
+		base = strings.Join(segments[:i], "/") + "/"
+		tail = strings.Join(segments[i:], "/")
+	}
+	root, err := filepath.Abs(d.fs.Root())
+	if err != nil {
+		return "", fmt.Errorf("resolve filesystem root: %w", err)
+	}
+	// filepath.Abs resolves a path on Windows through GetFullPathName,
+	// which drops trailing spaces and periods from its components, so
+	// "/common " would name "common". A path that names no volume is
+	// rooted on the filesystem root's instead, and only cleaned.
+	abs := filepath.FromSlash(base)
+	if !filepath.IsAbs(abs) {
+		abs = filepath.VolumeName(root) + abs
+	}
+	abs = filepath.Clean(abs)
+	rel, err := filepath.Rel(root, abs)
+	if err != nil || escapesRoot(rel) {
+		return "", errOutsideRoot
+	}
+	if tail == "" {
+		// The segments as written keep what cleaning drops, such as a
+		// trailing separator after a missing component.
+		return d.resolveCommonDirWithoutParent(rel, ".", quoted, segments, links)
+	}
+	return d.resolveRelativeCommonDir(rel, tail, quoted, links)
+}
+
+// resolveRelativeCommonDir resolves common against the filesystem-relative p.
+// It rejects paths that leave the root or remove a symlink component with "..".
+// Git resolves symlinks before "..", but Billy has no realpath operation and
+// may clean paths before resolving them. As in Git, only the last
+// component may be missing, written with nothing after it: a path through a
+// component that does not exist is invalid, and a missing last component
+// that is a symbolic link is resolved through its target. links counts the
+// symbolic links already followed; quoted is the commondir errors name.
+func (d *DotGit) resolveRelativeCommonDir(p, common, quoted string, links int) (string, error) {
+	// TODO(go-git/go-billy#259): replace with a root-confined realpath.
+	segments := strings.Split(filepath.ToSlash(common), "/")
+	if !slices.Contains(segments, "..") {
+		// Nothing is removed, so the filesystem follows the symlinks Git
+		// follows, and one or two lookups settle the path.
+		return d.resolveCommonDirWithoutParent(p, common, quoted, segments, links)
+	}
+
+	// Cache symlink status for each component. Once a component is absent,
+	// its descendants need no filesystem probes.
+	var resolved []string
+	var link []bool
+	absent := -1
+
+	// A component that cannot be examined for another reason than being
+	// absent fails the resolution, as it does in Git.
+	descend := func(segment string) error {
+		resolved = append(resolved, segment)
+		if absent >= 0 && len(resolved) > absent {
+			link = append(link, false)
+			return nil
+		}
+		fi, err := d.fs.Lstat(d.fs.Join(resolved...))
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			absent = len(resolved)
+			link = append(link, false)
+			// Lstat found the components before this one, but the path
+			// goes through them: a symlink to nothing among them, or
+			// anything but a directory, is the missing component.
+			if absent > 1 {
+				if fi, err := d.fs.Stat(d.fs.Join(resolved[:absent-1]...)); err != nil || !fi.IsDir() {
+					absent--
+				}
+			}
+		case err != nil:
+			return fmt.Errorf("resolve submodule common directory %q: %w", elide(quoted), pathErrCause(err))
+		default:
+			link = append(link, fi.Mode()&os.ModeSymlink != 0)
+		}
+		return nil
+	}
+
+	if slashed := filepath.ToSlash(p); slashed != "" && slashed != "." {
+		for segment := range strings.SplitSeq(slashed, "/") {
+			if err := descend(segment); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	for _, segment := range segments {
+		switch segment {
+		case "", ".":
+			// Nothing may be written after a missing component: Git
+			// fails with "Invalid path".
+			if absent >= 0 {
+				return "", invalidCommonDir(quoted, d.fs.Join(resolved[:absent]...))
+			}
+		case "..":
+			if len(resolved) == 0 {
+				return "", fmt.Errorf("submodule common directory %q is outside the filesystem", elide(quoted))
+			}
+			if absent >= 0 {
+				return "", invalidCommonDir(quoted, d.fs.Join(resolved[:absent]...))
+			}
+			if link[len(link)-1] {
+				return "", fmt.Errorf("submodule common directory %q is resolved through the symbolic link %q", elide(quoted), elide(d.fs.Join(resolved...)))
+			}
+			resolved, link = resolved[:len(resolved)-1], link[:len(link)-1]
+		default:
+			if err := descend(segment); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	if absent >= 0 && absent < len(resolved) {
+		return "", invalidCommonDir(quoted, d.fs.Join(resolved[:absent]...))
+	}
+	q := d.fs.Join(resolved...)
+	if absent < 0 && len(link) > 0 && link[len(link)-1] {
+		// A symlink last component exists, but may point at nothing.
+		if _, err := d.fs.Stat(q); errors.Is(err, os.ErrNotExist) {
+			return d.followDanglingLink(q, quoted, links)
+		}
+	}
+	return q, nil
+}
+
+// resolveCommonDirWithoutParent resolves common, whose segments name no "..",
+// against p. The path is accepted when it exists, or when only its last
+// component is missing, the component is written with nothing after it, and
+// its parent is a directory, as Git accepts it.
+func (d *DotGit) resolveCommonDirWithoutParent(p, common, quoted string, segments []string, links int) (string, error) {
+	q := d.fs.Join(p, common)
+	_, err := d.fs.Stat(q)
+	switch {
+	case err == nil:
+		return q, nil
+	case !errors.Is(err, os.ErrNotExist):
+		return "", fmt.Errorf("resolve submodule common directory %q: %w", elide(quoted), pathErrCause(err))
+	}
+	if last := segments[len(segments)-1]; last == "" || last == "." {
+		return "", invalidCommonDir(quoted, q)
+	}
+	parent := filepath.Dir(q)
+	if fi, err := d.fs.Stat(parent); err != nil || !fi.IsDir() {
+		return "", invalidCommonDir(quoted, parent)
+	}
+	return d.followDanglingLink(q, quoted, links)
+}
+
+// followDanglingLink resolves q, a path that does not exist under an
+// existing directory. A plain missing name resolves to itself. A symbolic
+// link to nothing is resolved through its target, as Git does, so a target
+// that is itself invalid makes the commondir invalid.
+func (d *DotGit) followDanglingLink(q, quoted string, links int) (string, error) {
+	fi, err := d.fs.Lstat(q)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		return q, nil
+	}
+	if links >= maxCommonDirLinks {
+		return "", fmt.Errorf("submodule common directory %q: too many levels of symbolic links", elide(quoted))
+	}
+	target, err := d.fs.Readlink(q)
+	if err != nil {
+		return "", fmt.Errorf("resolve submodule common directory %q: %w", elide(quoted), pathErrCause(err))
+	}
+	if !filepath.IsAbs(target) && !path.IsAbs(filepath.ToSlash(target)) {
+		return d.resolveRelativeCommonDir(filepath.Dir(q), target, quoted, links+1)
+	}
+	resolved, err := d.resolveAbsoluteCommonDir(target, quoted, links+1)
+	if errors.Is(err, errOutsideRoot) {
+		return "", fmt.Errorf("submodule common directory %q is outside the filesystem", elide(quoted))
+	}
+	return resolved, err
+}
+
+// invalidCommonDir is the error for a commondir that resolves through the
+// missing component missing, which Git refuses with "Invalid path".
+func invalidCommonDir(common, missing string) error {
+	return fmt.Errorf("submodule common directory %q: invalid path %q", elide(common), elide(missing))
+}
+
+// pathErrCause returns the cause of a path error, so an error message that
+// already quotes the path does not repeat it, and err itself otherwise.
+// go-billy reports a path leaving its root as a wrapped
+// [osfs.ErrPathEscapesParent] quoting the whole path, so that is reduced to
+// the sentinel.
+func pathErrCause(err error) error {
+	// TODO(go-git/go-billy#260): match a bounded escape error with errors.Is.
+	if errors.Is(err, osfs.ErrPathEscapesParent) {
+		return osfs.ErrPathEscapesParent
+	}
+	if pe, ok := errors.AsType[*iofs.PathError](err); ok {
+		return pe.Err
+	}
+	return err
+}
+
+// elide truncates a path for use in an error message.
+func elide(s string) string {
+	if len(s) <= maxCommonDirInError {
+		return s
+	}
+	return s[:maxCommonDirInError] + "..."
+}
+
+// escapesRoot reports whether a path relative to a root leaves it.
+func escapesRoot(rel string) bool {
+	rel = filepath.ToSlash(rel)
+	return rel == ".." || strings.HasPrefix(rel, "../")
 }
 
 // AddAlternate appends an alternate object directory path to the alternates file.
