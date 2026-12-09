@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	internal "github.com/go-git/go-git/v6/internal/transport"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
@@ -256,4 +258,34 @@ func writeV2PackfileSection(w net.Conn, st storage.Storer, wants, haves []plumbi
 		return err
 	}
 	return pktline.WriteFlush(w)
+}
+
+// A caller that drives the negotiation itself with NegotiateV2 and stores the
+// pack with FetchPackV2, as x/plumbing/transport lets it, ends up where Fetch
+// does.
+func TestNegotiateV2ThenFetchPackV2(t *testing.T) {
+	t.Parallel()
+	serverSt := basicV2Storage(t)
+	want := plumbing.NewHash(basicMasterHash)
+
+	s := newV2Session(t, serveUploadPackV2Once(serverSt))
+	round := func(args *packp.FetchArgs) (*packp.FetchOutput, io.Reader, error) {
+		out := &packp.FetchOutput{}
+		if err := s.Command(context.TODO(), "fetch", args, out); err != nil {
+			return nil, nil, err
+		}
+		return out, s.r, nil
+	}
+
+	clientSt := memory.NewStorage()
+	req := &FetchRequest{Wants: []plumbing.Hash{want}}
+	shallowInfo, packReader, err := internal.NegotiateV2(context.TODO(), clientSt, req, round)
+	require.NoError(t, err)
+	_, err = clientSt.EncodedObject(plumbing.CommitObject, want)
+	require.ErrorIs(t, err, plumbing.ErrObjectNotFound)
+
+	require.NoError(t, internal.FetchPackV2(context.TODO(), clientSt, packReader, shallowInfo, req))
+	obj, err := clientSt.EncodedObject(plumbing.CommitObject, want)
+	require.NoError(t, err)
+	require.Equal(t, want, obj.Hash())
 }

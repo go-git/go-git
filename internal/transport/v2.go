@@ -18,7 +18,7 @@ import (
 	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
-// ErrNoChange is returned by FetchV2 when every wanted object is already present
+// ErrNoChange is returned by NegotiateV2 when every wanted object is already present
 // in the client's haves and no shallow change was requested, so that there is
 // nothing to ask the server for. transport.ErrNoChange aliases this value.
 var ErrNoChange = errors.New("no change")
@@ -220,27 +220,62 @@ func wantsLocal(wants, haves []plumbing.Hash) bool {
 	return true
 }
 
-// FetchRound runs a single fetch command round. When the returned output has
-// Packfile set, packReader is positioned at the first packfile pkt-line so the
-// caller can stream it. If packReader implements io.Closer, Fetch closes it
-// once the round is done (each HTTP round owns a response body; a stream
-// transport returns its persistent reader, which is not a Closer).
+// FetchRound runs a single fetch command round with args and returns the
+// decoded response. When out has Packfile set, packReader is positioned at
+// the first pkt-line of the packfile section. Otherwise a packReader that
+// implements io.Closer is drained and closed once the round is done, as an
+// HTTP round owns its response body. A stream transport returns its
+// persistent reader, which is not a Closer.
+//
+// args is a copy made for the round, its slices included. The function may
+// add arguments the server advertised before sending, such as ThinPack when
+// the caller resolves thin packs itself. Storage of go-git cannot complete a
+// thin pack, so a thin pack is not for [FetchPackV2]. The filter belongs in
+// the request instead: [FetchPackV2] decides from it how to store the pack,
+// so [NegotiateV2] fails a round that changes it. Other arguments are best
+// left as they are.
+//
+// Send args.Haves unchanged. [NegotiateV2] records the haves of a round
+// before it calls the function and only counts an acknowledgement for one
+// of them, so a have added here is dropped from later rounds even when the
+// server shares it. Supply every have through the request's Haves instead.
+// The haves already repeat the ones acknowledged in earlier rounds, which a
+// server that remembers nothing of those rounds needs again.
+//
+// A function that returns an error closes any response it opened, as
+// [NegotiateV2] then has no reader to close.
 type FetchRound func(args *packp.FetchArgs) (out *packp.FetchOutput, packReader io.Reader, err error)
 
-// FetchV2 drives the v2 fetch negotiation and streams the resulting packfile into
-// st. Each round sends the wants, the common commits acknowledged so far, and
-// a growing batch of haves, until the server reports "ready" (the packfile
-// follows in the same response) or the client stops offering haves and sends
-// "done". The packfile (always sideband-64k muxed in v2) is streamed here, and
-// any shallow-info from the response is applied to st.
-//
-// The caller is responsible for validating optional features against the server
-// advertisement (see FetchSupports) before requesting Filter or Depth.
+// FetchV2 drives the v2 fetch negotiation with [NegotiateV2] and stores the
+// resulting packfile in st with [FetchPackV2].
 func FetchV2(ctx context.Context, st storage.Storer, req *FetchRequest, round FetchRound) error {
-	// Everything wanted is already local and no shallow change was requested,
-	// so there is nothing to negotiate.
+	shallowInfo, packReader, err := NegotiateV2(ctx, st, req, round)
+	if err != nil {
+		return err
+	}
+	return FetchPackV2(ctx, st, packReader, shallowInfo, req)
+}
+
+// NegotiateV2 drives the have rounds of a v2 fetch through round. Each round
+// sends the wants, the common commits acknowledged so far, and a growing
+// batch of haves, until the server reports "ready" or the client stops
+// offering haves and sends "done". It returns once the server starts the
+// packfile section, with packReader positioned at it, and leaves st as it
+// was.
+//
+// The caller owns packReader from then on. It holds the rest of the
+// response: the packfile multiplexed on sideband-64k up to a flush-pkt.
+// shallowInfo is the shallow update the server sent, if any. It has been
+// checked against st's object format but not applied. [FetchPackV2] stores
+// the pack and applies the update.
+//
+// It returns [ErrNoChange] without running a round when every want is among
+// the haves and no deepening was asked for. The caller is responsible for
+// validating optional features against the server advertisement (see
+// FetchSupports) before requesting Filter or Depth.
+func NegotiateV2(ctx context.Context, st storage.Storer, req *FetchRequest, round FetchRound) (shallowInfo *packp.ShallowUpdate, packReader io.Reader, err error) {
 	if req.Depth == 0 && wantsLocal(req.Wants, req.Haves) {
-		return ErrNoChange
+		return nil, nil, ErrNoChange
 	}
 
 	baseArgs := &packp.FetchArgs{
@@ -256,28 +291,42 @@ func FetchV2(ctx context.Context, st storage.Storer, req *FetchRequest, round Fe
 		baseArgs.Deepen = req.Depth
 		shallows, err := st.Shallow()
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		baseArgs.Shallows = shallows
 	}
 
 	negotiator := newHaveNegotiator(req.Haves)
-
-	var shallowInfo *packp.ShallowUpdate
 	for {
+		// The rounds run through round, which carries its own context, so
+		// a cancelled ctx is only seen between them.
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+
 		args := *baseArgs
+		args.Wants = slices.Clone(baseArgs.Wants)
+		args.Shallows = slices.Clone(baseArgs.Shallows)
 		args.Haves, args.Done = negotiator.nextRound()
 
 		out, packReader, err := round(&args)
 		if err != nil {
-			return err
+			return nil, nil, err
+		}
+		// FetchPackV2 takes the filter from the request to tell whether the
+		// server left objects out of the pack, so it cannot change here.
+		if args.Filter != baseArgs.Filter {
+			if c, ok := packReader.(io.Closer); ok {
+				_ = c.Close()
+			}
+			return nil, nil, fmt.Errorf("transport: fetch round changed the filter to %q, set it in the request instead", args.Filter)
 		}
 
 		// A response without a section is the answer to a request without
 		// wants. This one had wants, so its response was cut short.
 		if out.Acknowledgments == nil && !out.Packfile {
 			closeReader(packReader)
-			return fmt.Errorf("transport: fetch response ended before its first section: %w", io.ErrUnexpectedEOF)
+			return nil, nil, fmt.Errorf("transport: fetch response ended before its first section: %w", io.ErrUnexpectedEOF)
 		}
 
 		if out.ShallowInfo != nil {
@@ -292,7 +341,7 @@ func FetchV2(ctx context.Context, st storage.Storer, req *FetchRequest, round Fe
 				if c, ok := packReader.(io.Closer); ok {
 					_ = c.Close()
 				}
-				return err
+				return nil, nil, err
 			}
 		}
 
@@ -301,30 +350,52 @@ func FetchV2(ctx context.Context, st storage.Storer, req *FetchRequest, round Fe
 		}
 
 		if out.Packfile {
-			streamErr := streamPackfile(ctx, st, packReader, req.Progress, req.Filter)
-			// streamPackfile wraps packReader in a NewContextReader, so
-			// whether this may be closed is that wrapper's question to answer.
-			if ReadFinished(ctx, streamErr) {
-				closeReader(packReader)
-			}
-			if streamErr != nil {
-				return streamErr
-			}
-			break
+			return shallowInfo, packReader, nil
 		}
 
 		closeReader(packReader)
 		if args.Done {
-			return fmt.Errorf("transport: server sent no packfile after done")
+			return nil, nil, fmt.Errorf("transport: server sent no packfile after done")
 		}
 	}
+}
 
+// FetchPackV2 stores the packfile section a v2 fetch response holds in st,
+// reading packReader as [NegotiateV2] leaves it, and then applies
+// shallowInfo. An error the server sends after the pack fails the fetch, as
+// does pack data the storage left unread after the pack trailer.
+//
+// A packReader that implements io.Closer is drained and closed before
+// FetchPackV2 returns, with two exceptions. When shallowInfo holds an object
+// ID of another object format than st's, or st's configuration cannot be
+// read to tell, FetchPackV2 fails before reading the pack and closes
+// packReader without draining it, as the response is not reused after a
+// failed fetch. When cancelling ctx ended a read of packReader, that read
+// may still be blocked, so packReader is left open, and the caller should
+// tie it to ctx so that cancelling ctx also closes it.
+func FetchPackV2(ctx context.Context, st storage.Storer, packReader io.Reader, shallowInfo *packp.ShallowUpdate, req *FetchRequest) error {
 	if shallowInfo != nil {
-		if err := UpdateShallow(st, shallowInfo); err != nil {
+		if err := CheckShallowUpdate(st, shallowInfo); err != nil {
+			if c, ok := packReader.(io.Closer); ok {
+				_ = c.Close()
+			}
 			return err
 		}
 	}
 
+	streamErr := streamPackfile(ctx, st, packReader, req.Progress, req.Filter)
+	// streamPackfile wraps packReader in a NewContextReader, so whether this
+	// may be closed is that wrapper's question to answer.
+	if ReadFinished(ctx, streamErr) {
+		closeReader(packReader)
+	}
+	if streamErr != nil {
+		return streamErr
+	}
+
+	if shallowInfo != nil {
+		return UpdateShallow(st, shallowInfo)
+	}
 	return nil
 }
 
