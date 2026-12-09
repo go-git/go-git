@@ -602,6 +602,113 @@ func TestFetchArgsDecodeRejectsEOFBeforeFlush(t *testing.T) {
 	require.ErrorContains(t, got.Decode(&buf), "expected flush after fetch arguments")
 }
 
+// The expected lines follow the requests git sends, as GIT_TRACE_PACKET
+// shows them. Each request is one git upload-pack accepts, which refuses
+// "deepen" together with "deepen-since" or "deepen-not".
+func TestFetchArgsEncodeFollowsGitArgumentOrder(t *testing.T) {
+	t.Parallel()
+
+	want := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
+	have := plumbing.NewHash("a6930aaee06755d1bdcfd943fbf614e4d92bb0c7")
+	shallow := plumbing.NewHash("1111111111111111111111111111111111111111")
+
+	for name, tc := range map[string]struct {
+		req   *FetchArgs
+		lines []string
+	}{
+		"deepen by depth": {
+			req: &FetchArgs{
+				Wants:          []plumbing.Hash{want},
+				Haves:          []plumbing.Hash{have},
+				Done:           true,
+				ThinPack:       true,
+				NoProgress:     true,
+				IncludeTag:     true,
+				OFSDelta:       true,
+				Shallows:       []plumbing.Hash{shallow},
+				Deepen:         3,
+				DeepenRelative: true,
+				Filter:         FilterBlobNone(),
+			},
+			lines: []string{
+				"thin-pack\n",
+				"no-progress\n",
+				"include-tag\n",
+				"ofs-delta\n",
+				"shallow " + shallow.String() + "\n",
+				"deepen 3\n",
+				"deepen-relative\n",
+				"filter blob:none\n",
+				"want " + want.String() + "\n",
+				"have " + have.String() + "\n",
+				"done\n",
+			},
+		},
+		"deepen by date and ref": {
+			req: &FetchArgs{
+				Wants:       []plumbing.Hash{want},
+				Haves:       []plumbing.Hash{have},
+				OFSDelta:    true,
+				Shallows:    []plumbing.Hash{shallow},
+				DeepenSince: time.Unix(1700000000, 0),
+				DeepenNot:   []string{"refs/heads/old"},
+				WaitForDone: true,
+			},
+			lines: []string{
+				"wait-for-done\n",
+				"ofs-delta\n",
+				"shallow " + shallow.String() + "\n",
+				"deepen-since 1700000000\n",
+				"deepen-not refs/heads/old\n",
+				"want " + want.String() + "\n",
+				"have " + have.String() + "\n",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			require.NoError(t, tc.req.Encode(&buf))
+
+			var lines []string
+			for {
+				_, line, err := pktline.ReadLine(&buf)
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+				lines = append(lines, string(line))
+			}
+			assert.Equal(t, tc.lines, lines)
+		})
+	}
+}
+
+func TestFetchArgsEncodeKeepsWantAndHaveOrder(t *testing.T) {
+	t.Parallel()
+
+	req := &FetchArgs{
+		Wants: []plumbing.Hash{
+			plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"),
+			plumbing.NewHash("1111111111111111111111111111111111111111"),
+		},
+		Haves: []plumbing.Hash{
+			plumbing.NewHash("e8d3ffab552895c19b9fcf7aa264d277cde33881"),
+			plumbing.NewHash("a6930aaee06755d1bdcfd943fbf614e4d92bb0c7"),
+		},
+	}
+
+	var buf bytes.Buffer
+	require.NoError(t, req.Encode(&buf))
+
+	assert.Equal(t,
+		"0032want 6ecf0ef2c2dffb796033e5a02219af86ec6584e5\n"+
+			"0032want 1111111111111111111111111111111111111111\n"+
+			"0032have e8d3ffab552895c19b9fcf7aa264d277cde33881\n"+
+			"0032have a6930aaee06755d1bdcfd943fbf614e4d92bb0c7\n",
+		buf.String())
+}
+
 func TestFetchOutputDecodeReportsResponseCutShortInsideSection(t *testing.T) {
 	t.Parallel()
 
