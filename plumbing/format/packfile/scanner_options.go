@@ -29,3 +29,13 @@ func WithBufioReader(buf *bufio.Reader) ScannerOption {
 		s.rbuf = buf
 	}
 }
+
+// withoutChecksums stops the Scanner from computing the CRC-32 of each object
+// and from verifying the pack checksum, which saves buffering every consumed
+// byte for hashing. [ObjectHeader.Crc32] is then always zero. It suits callers
+// that read objects at known offsets, as a Packfile does.
+func withoutChecksums() ScannerOption {
+	return func(s *Scanner) {
+		s.noChecksums = true
+	}
+}

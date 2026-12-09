@@ -197,6 +197,8 @@ type Scanner struct {
 	rbuf *bufio.Reader
 
 	lowMemoryMode bool
+	// noChecksums skips the per-object CRC-32 and the pack checksum verification.
+	noChecksums bool
 }
 
 // NewScanner creates a new instance of Scanner.
@@ -218,7 +220,11 @@ func NewScanner(rs io.Reader, opts ...ScannerOption) *Scanner {
 		opt(r)
 	}
 
-	r.scannerReader = newScannerReader(rs, io.MultiWriter(crc, r.packhash), r.rbuf)
+	var hashes io.Writer
+	if !r.noChecksums {
+		hashes = io.MultiWriter(crc, r.packhash)
+	}
+	r.scannerReader = newScannerReader(rs, hashes, r.rbuf)
 
 	return r
 }
@@ -491,11 +497,15 @@ func (r *Scanner) readObjectHeader(offset int64) (ObjectHeader, error) {
 			}
 			oh.OffsetReference = oh.Offset - no
 		} else {
-			oh.Reference.ResetBySize(r.objectIDSize)
-			_, err := oh.Reference.ReadFrom(r.scannerReader)
-			if err != nil {
+			// Read into a local: passing a field of oh to the reader would move
+			// the whole header to the heap for every object, not only for
+			// REF deltas, the only entries that read a base ID here.
+			var reference plumbing.Hash
+			reference.ResetBySize(r.objectIDSize)
+			if _, err := reference.ReadFrom(r.scannerReader); err != nil {
 				return ObjectHeader{}, err
 			}
+			oh.Reference = reference
 		}
 	}
 
@@ -625,7 +635,7 @@ func packFooter(r *Scanner) (stateFn, error) {
 		return nil, fmt.Errorf("read pack checksum: %w", err)
 	}
 
-	if checksum.Compare(actual) != 0 {
+	if !r.noChecksums && checksum.Compare(actual) != 0 {
 		return nil, fmt.Errorf("%w: checksum mismatch: %q instead of %q",
 			ErrMalformedPackfile, hex.EncodeToString(actual), checksum)
 	}

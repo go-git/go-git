@@ -240,6 +240,9 @@ func (p *Packfile) GetByType(typ plumbing.ObjectType) (storer.EncodedObjectIter,
 
 // Scanner returns the Packfile's inner scanner.
 //
+// The returned Scanner does not compute CRC-32s: its ObjectHeader.Crc32 values
+// are zero, and the pack checksum is not verified when the footer is scanned.
+//
 // Deprecated: this will be removed in future versions of the packfile package
 // to avoid exposing the package internals and to improve its thread-safety.
 // TODO: Remove Scanner method
@@ -279,7 +282,7 @@ func (p *Packfile) get(h plumbing.Hash) (plumbing.EncodedObject, error) {
 		return nil, err
 	}
 
-	return p.objectFromHeader(oh)
+	return p.objectFromHeader(&oh)
 }
 
 // getByOffset is not threat-safe, and should only be called within packfile.go.
@@ -298,7 +301,7 @@ func (p *Packfile) getByOffset(offset int64) (plumbing.EncodedObject, error) {
 		return nil, err
 	}
 
-	return p.objectFromHeader(oh)
+	return p.objectFromHeader(&oh)
 }
 
 func (p *Packfile) init() error {
@@ -324,7 +327,7 @@ func (p *Packfile) init() error {
 
 		p.rbuf = gogitsync.GetBufioReader(nil)
 
-		opts := []ScannerOption{WithBufioReader(p.rbuf)}
+		opts := []ScannerOption{WithBufioReader(p.rbuf), withoutChecksums()}
 
 		if p.objectIDSize == format.SHA256Size {
 			opts = append(opts, WithSHA256())
@@ -347,6 +350,11 @@ func (p *Packfile) init() error {
 		// Validate packfile signature.
 		if !p.scanner.Scan() {
 			p.onceErr = p.scanner.Error()
+			return
+		}
+
+		if err := p.checkObjectCount(); err != nil {
+			p.onceErr = err
 			return
 		}
 
@@ -378,21 +386,51 @@ func (p *Packfile) init() error {
 	return p.onceErr
 }
 
-func (p *Packfile) headerFromOffset(offset int64) (*ObjectHeader, error) {
+// checkObjectCount rejects a pack that declares fewer objects than its index
+// lists. The scanner does not verify the pack checksum here, so this is what
+// catches a pack that does not belong to its index, such as one that declares
+// no objects. A pack may declare more objects than the index lists: the
+// index written by [idxfile.Writer] holds one entry per distinct object ID,
+// and a pack can store the same object twice.
+func (p *Packfile) checkObjectCount() error {
+	data := p.scanner.Data()
+	var declared uint32
+	switch data.Section {
+	case HeaderSection:
+		declared = data.Value().(Header).ObjectsQty
+	case FooterSection:
+		// A pack that declares no objects goes straight to its footer.
+	default:
+		return fmt.Errorf("%w: missing pack header", ErrMalformedPackfile)
+	}
+
+	count, err := p.Count()
+	if err != nil {
+		return err
+	}
+
+	if int64(declared) < count {
+		return fmt.Errorf("%w: pack declares %d objects, index lists %d",
+			ErrMalformedPackfile, declared, count)
+	}
+
+	return nil
+}
+
+func (p *Packfile) headerFromOffset(offset int64) (ObjectHeader, error) {
 	err := p.scanner.SeekFromStart(offset)
 	if err != nil {
-		return nil, err
+		return ObjectHeader{}, err
 	}
 
 	if !p.scanner.Scan() {
 		if err := p.scanner.Error(); err != nil {
-			return nil, err
+			return ObjectHeader{}, err
 		}
-		return nil, plumbing.ErrObjectNotFound
+		return ObjectHeader{}, plumbing.ErrObjectNotFound
 	}
 
-	oh := p.scanner.Data().Value().(ObjectHeader)
-	return &oh, nil
+	return p.scanner.Data().Value().(ObjectHeader), nil
 }
 
 // Close the packfile and its resources. Subsequent calls to [Packfile.Get],
