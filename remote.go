@@ -36,6 +36,12 @@ var (
 	ErrExactSHA1NotSupported = errors.New("server does not support exact SHA1 refspec")
 	ErrEmptyUrls             = errors.New("URLs cannot be empty")
 	ErrRemoteRefNotFound     = errors.New("couldn't find remote ref")
+
+	// ErrUnmatchedRefSpec is returned by Push when the source of an explicit
+	// (non-wildcard) refspec is neither a local reference nor an object in the
+	// local repository. The error message names the offending source. A
+	// wildcard refspec that matches nothing is not an error.
+	ErrUnmatchedRefSpec = errors.New("src refspec does not match any")
 )
 
 const (
@@ -80,6 +86,9 @@ func (r *Remote) String() string {
 // Push performs a push to the remote. Returns NoErrAlreadyUpToDate if the
 // remote was already up-to-date.
 // Malformed wildcard source patterns are rejected before contacting the remote.
+// Returns ErrUnmatchedRefSpec if the source of an explicit refspec is neither a
+// local reference nor a local object; a wildcard refspec matching nothing is
+// not an error.
 func (r *Remote) Push(o *PushOptions) error {
 	return r.PushContext(context.Background(), o)
 }
@@ -87,6 +96,9 @@ func (r *Remote) Push(o *PushOptions) error {
 // PushContext performs a push to the remote. Returns NoErrAlreadyUpToDate if
 // the remote was already up-to-date.
 // Malformed wildcard source patterns are rejected before contacting the remote.
+// Returns ErrUnmatchedRefSpec if the source of an explicit refspec is neither a
+// local reference nor a local object; a wildcard refspec matching nothing is
+// not an error.
 //
 // The provided Context must be non-nil. If the context expires before the
 // operation is complete, an error is returned. The context only affects the
@@ -890,10 +902,13 @@ func (r *Remote) addOrUpdateReferences(
 		ref, ok := refsDict[rs.Src()]
 		if !ok {
 			object, err := object.GetObject(r.s, plumbing.NewHash(rs.Src()))
-			if err == nil {
+			switch {
+			case err == nil:
 				return r.addObject(rs, remoteRefs, object.ID(), cmds)
+			case errors.Is(err, plumbing.ErrObjectNotFound):
+				return fmt.Errorf("%w: %q", ErrUnmatchedRefSpec, rs.Src())
 			}
-			return nil
+			return err
 		}
 
 		return r.addReferenceIfRefSpecMatches(rs, remoteRefs, ref, cmds, forceWithLease)
