@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"testing"
@@ -16,11 +17,109 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/go-git/go-git/v5/config"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/go-git/go-git/v5/plumbing/storer"
 )
+
+func TestCheckoutReservedDeviceNames(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		protectNTFS config.OptBool
+		win32       bool
+	}{
+		{"default", config.OptBoolUnset, false},
+		{"explicit", config.OptBoolTrue, false},
+		{"win32", config.OptBoolTrue, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.win32 && runtime.GOOS == "windows" {
+				t.Skip("requires a non-Windows worktree")
+			}
+			t.Parallel()
+
+			dir := t.TempDir()
+			repo, err := PlainInit(dir, false)
+			require.NoError(t, err)
+			if tc.protectNTFS.IsSet() {
+				cfg, err := repo.Config()
+				require.NoError(t, err)
+				cfg.Core.ProtectNTFS = tc.protectNTFS
+				require.NoError(t, repo.SetConfig(cfg))
+			}
+
+			names := []string{"aux.txt", "prn.sh"}
+			tree := &object.Tree{}
+			for _, name := range names {
+				hash := writeBlob(t, repo.Storer, []byte(name+"\n"))
+				tree.Entries = append(tree.Entries, object.TreeEntry{Name: name, Mode: filemode.Regular, Hash: hash})
+			}
+			treeObj := repo.Storer.NewEncodedObject()
+			require.NoError(t, tree.Encode(treeObj))
+			treeHash, err := repo.Storer.SetEncodedObject(treeObj)
+			require.NoError(t, err)
+
+			commit := &object.Commit{TreeHash: treeHash, Author: *defaultSignature(), Committer: *defaultSignature()}
+			commitObj := repo.Storer.NewEncodedObject()
+			require.NoError(t, commit.Encode(commitObj))
+			commitHash, err := repo.Storer.SetEncodedObject(commitObj)
+			require.NoError(t, err)
+
+			wt, err := repo.Worktree()
+			require.NoError(t, err)
+			fs := wt.Filesystem.(*worktreeFilesystem)
+			require.True(t, fs.protectNTFS)
+			if tc.win32 {
+				fs.win32 = true
+			}
+			err = wt.Checkout(&CheckoutOptions{Hash: commitHash, Force: true})
+			if tc.win32 {
+				require.ErrorContains(t, err, `invalid path: "`)
+				return
+			}
+			require.NoError(t, err)
+			for _, name := range names {
+				data, err := os.ReadFile(filepath.Join(dir, name))
+				require.NoError(t, err)
+				assert.Equal(t, name+"\n", string(data), name)
+			}
+		})
+	}
+}
+
+func TestValidPathProtectNTFS(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		path      string
+		win32Only bool
+	}{
+		{"aux.txt", true},
+		{"prn.sh", true},
+		{"sub/.git.", false},
+		{"sub/.git ", false},
+		{"sub/git~1 ", false},
+		{"sub/.git::$INDEX_ALLOCATION", false},
+	}
+	for _, win32 := range []bool{false, true} {
+		fs := newWorktreeFilesystem(nil, true, false)
+		fs.win32 = win32
+		for _, tc := range tests {
+			t.Run(fmt.Sprintf("%q/win32=%t", tc.path, win32), func(t *testing.T) {
+				err := fs.validPath(tc.path)
+				if win32 || !tc.win32Only {
+					assert.Error(t, err)
+				} else {
+					assert.NoError(t, err)
+				}
+			})
+		}
+	}
+}
 
 // TestForceCheckoutReplacesLeadingSymlink covers the symlink-mask bypass
 // (CVE-2021-21300 class). A symlink "s" pointing at a dangerous directory

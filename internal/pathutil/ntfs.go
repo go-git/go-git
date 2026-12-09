@@ -43,18 +43,15 @@ func IsNTFSDotGit(part string) bool {
 	return true
 }
 
-// WindowsValidPath reports whether part is a valid Windows / NTFS
-// path component for the worktree filesystem abstraction. It rejects
-// NTFS-disguised variants of `.git` and `git~1` (trailing spaces,
-// periods, Alternate Data Streams) and Windows reserved device
-// names. Bare `.git` and `git~1` are allowed at this layer; the
-// caller decides whether they are permissible at the current path
-// position.
-func WindowsValidPath(part string) bool {
+// WindowsValidPath applies core.protectNTFS to a worktree path component.
+// Disguises of .git and git~1 are rejected on every host. Bare .git and
+// git~1 are left to the caller's position checks. Device names are rejected
+// only on Windows, where Git uses is_valid_win32_path (compat/mingw.h).
+func WindowsValidPath(part string, win32 bool) bool {
 	if IsNTFSDotGit(part) && !IsDotGitName(part) {
 		return false
 	}
-	return !isWindowsReservedName(part)
+	return !win32 || !isWindowsReservedName(part)
 }
 
 // windowsReservedNames lists the Windows reserved device names.
