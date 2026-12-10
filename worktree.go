@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/go-git/go-billy/v6"
+	"github.com/go-git/go-billy/v6/util"
 
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/pathutil"
@@ -1101,9 +1102,16 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 		idx.Remove(name)
 
 		// to apply perm changes the file is deleted, billy doesn't implement
-		// chmod
-		if err := fs.Remove(name); err != nil {
+		// chmod. A directory standing where the file belongs is removed
+		// with its contents instead, as in checkoutFile.
+		cleared, err := w.clearBlockingDirectory(fs, name)
+		if err != nil {
 			return err
+		}
+		if !cleared {
+			if err := fs.Remove(name); err != nil {
+				return err
+			}
 		}
 
 		fallthrough
@@ -1165,12 +1173,39 @@ func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) er
 	return nil
 }
 
+// clearBlockingDirectory removes a directory standing at name, contents
+// included, so a regular file or symlink can be written in its place.
+// It reports whether such a directory was removed. Anything else at name
+// is left for the caller, which truncates or unlinks it as before.
+//
+// Under --force, checkout_entry removes a directory that stands where it
+// writes an entry (remove_subtree), contents included; mirror that here
+// so a hard reset restores a tracked file a directory replaced, instead
+// of failing with "is a directory".
+// https://github.com/git/git/blob/v2.54.0/entry.c
+func (w *Worktree) clearBlockingDirectory(fs *worktreeFilesystem, name string) (bool, error) {
+	fi, err := fs.Lstat(name)
+	if err != nil || !fi.IsDir() {
+		return false, nil
+	}
+	if err := util.RemoveAll(fs, name); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File) (fi os.FileInfo, err error) {
 	// checkoutFile is the materialisation boundary for tracked entries.
 	// Remove any blocking symlink first so the subsequent OpenFile or
 	// Symlink call writes the entry itself instead of following a planted
 	// final-component link in the underlying filesystem.
 	if err := w.clearBlockingSymlinks(fs, f.Name); err != nil {
+		return nil, err
+	}
+	// A directory cannot be truncated or replaced by a symlink, so remove
+	// the subtree standing at the entry path before writing, as Git's
+	// forced checkout does.
+	if _, err := w.clearBlockingDirectory(fs, f.Name); err != nil {
 		return nil, err
 	}
 

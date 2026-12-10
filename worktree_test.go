@@ -5360,6 +5360,38 @@ func TestHardResetKeepsContentsOfStagedOnlyDirectories(t *testing.T) {
 	}
 }
 
+// A hard reset replaces a directory standing where a tracked file belongs,
+// contents included, as Git's forced checkout does via remove_subtree in
+// entry.c. Regression for #2696.
+func TestHardResetReplacesDirectoryAtTrackedFilePath(t *testing.T) {
+	t.Parallel()
+
+	fs := memfs.New()
+	r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+	require.NoError(t, err)
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	sig := &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)}
+
+	require.NoError(t, util.WriteFile(fs, "d/file.txt", []byte("tracked"), 0o644))
+	_, err = w.Add("d/file.txt")
+	require.NoError(t, err)
+	head, err := w.Commit("tracked", &CommitOptions{Author: sig})
+	require.NoError(t, err)
+
+	require.NoError(t, fs.Remove("d/file.txt"))
+	require.NoError(t, util.WriteFile(fs, "d/file.txt/untracked", []byte("x"), 0o644))
+
+	require.NoError(t, w.Reset(&ResetOptions{Commit: head, Mode: HardReset}))
+
+	body, err := util.ReadFile(fs, "d/file.txt")
+	require.NoError(t, err)
+	require.Equal(t, "tracked", string(body))
+	st, err := w.Status()
+	require.NoError(t, err)
+	require.True(t, st.IsClean(), "status: %v", st)
+}
+
 // A hard reset or forced checkout to a commit whose tree names an invalid
 // path fails before it changes anything, as Git's unpack_trees checks
 // every path with verify_path first: a tracked file the target drops keeps
