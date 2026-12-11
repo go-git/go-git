@@ -4112,6 +4112,43 @@ func TestResolveRevisionSHA256(t *testing.T) {
 	assert.Equal(t, head.Hash(), *h)
 }
 
+func TestResolveRevisionRegexpWalksByCommitDate(t *testing.T) {
+	t.Parallel()
+
+	r, err := Init(memory.NewStorage())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+
+	mk := func(msg string, secs int64, parents ...plumbing.Hash) plumbing.Hash {
+		sig := object.Signature{Name: "n", Email: "e@x", When: time.Unix(secs, 0).UTC()}
+		c := &object.Commit{Author: sig, Committer: sig, Message: msg, ParentHashes: parents}
+		obj := r.Storer.NewEncodedObject()
+		require.NoError(t, c.Encode(obj))
+		h, err := r.Storer.SetEncodedObject(obj)
+		require.NoError(t, err)
+		return h
+	}
+
+	//   merge(5) -> older(2) -> root(1)
+	//            \-> newer(4) -> root(1)
+	root := mk("root\n", 1)
+	older := mk("pick older\n", 2, root)
+	newer := mk("pick newer\n", 4, root)
+	merge := mk("merge\n", 5, older, newer)
+	require.NoError(t, r.Storer.SetReference(plumbing.NewHashReference("refs/heads/main", merge)))
+
+	for rev, want := range map[string]plumbing.Hash{
+		"main^{/pick}":    newer,
+		"main^{/!-pick}":  merge,
+		"main^{/!-merge}": newer,
+		"main^{/root}":    root,
+	} {
+		h, err := r.ResolveRevision(plumbing.Revision(rev))
+		require.NoError(t, err, rev)
+		assert.Equal(t, want, *h, rev)
+	}
+}
+
 func (s *RepositorySuite) TestResolveRevisionWithErrors() {
 	url := s.GetLocalRepositoryURL(
 		fixtures.ByURL("https://github.com/git-fixtures/basic.git").One(),
