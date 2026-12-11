@@ -1963,6 +1963,36 @@ func (s *RemoteSuite) TestGetHaves() {
 	s.Len(l, 2)
 }
 
+func (s *RemoteSuite) TestGetHavesNewestFirst() {
+	f := fixtures.Basic().One()
+	dotgit, dotgitErr := f.DotGit()
+	s.Require().NoError(dotgitErr)
+	sto := filesystem.NewStorage(dotgit, cache.NewObjectLRUDefault())
+	defer func() { _ = sto.Close() }()
+
+	localRefs := []*plumbing.Reference{
+		// An older branch tip first, so that discovery order alone would
+		// not put the newest commit first.
+		plumbing.NewReferenceFromStrings("refs/heads/branch", "e8d3ffab552895c19b9fcf7aa264d277cde33881"),
+		plumbing.NewReferenceFromStrings("refs/heads/master", "6ecf0ef2c2dffb796033e5a02219af86ec6584e5"),
+	}
+
+	l, err := getHaves(localRefs, memory.NewStorage(), sto, 0)
+	s.Require().NoError(err)
+	s.Require().Greater(len(l), 2)
+	s.Equal(plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"), l[0])
+
+	var prev time.Time
+	for i, h := range l {
+		c, err := object.GetCommit(sto, h)
+		s.Require().NoError(err)
+		if i > 0 {
+			s.False(c.Committer.When.After(prev), "have %d (%s) is newer than the one before it", i, h)
+		}
+		prev = c.Committer.When
+	}
+}
+
 func (s *RemoteSuite) TestList() {
 	repo := fixtures.Basic().One()
 	remote := NewRemote(memory.NewStorage(), &config.RemoteConfig{
