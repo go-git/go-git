@@ -54,7 +54,17 @@ jobs:
       run: make validate-fuzz validate-dirty
 
     - name: Test
+      env:
+        GO_GIT_REPACK_DIAGNOSTICS: ${{ runner.temp }}/repack-diagnostics
       run: make test
+
+    - name: Upload failed repack diagnostics
+      if: failure()
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: repack-${{ matrix.go-version }}-${{ matrix.platform }}
+        path: ${{ runner.temp }}/repack-diagnostics
+        if-no-files-found: ignore
 
   test-wasi:
     strategy:
