@@ -195,8 +195,7 @@ func TestNegotiatePackGivesUpLikeGit(t *testing.T) {
 			for i := range haves {
 				haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
 			}
-			// Haves are offered from the end of the list.
-			common := haves[len(haves)-tc.common]
+			common := haves[tc.common-1]
 
 			reader := &answerScript{}
 			for round := 1; round <= len(tc.rounds); round++ {
@@ -274,8 +273,7 @@ func TestNegotiatePackStatefulGivesUpLikeGit(t *testing.T) {
 			for _, n := range tc.rounds[:len(tc.rounds)-1] {
 				for _, pos := range tc.common {
 					if pos > offered && pos <= offered+n {
-						// Haves are offered from the end of the list.
-						_, err := pktline.WriteString(reader, "ACK "+haves[len(haves)-pos].String()+" common\n")
+						_, err := pktline.WriteString(reader, "ACK "+haves[pos-1].String()+" common\n")
 						require.NoError(t, err)
 					}
 				}
@@ -346,8 +344,7 @@ func TestNegotiatePackStopsAtAcknowledgementWithoutStatus(t *testing.T) {
 			for i := range haves {
 				haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
 			}
-			// Haves are offered from the end of the list.
-			common := haves[len(haves)-tc.common]
+			common := haves[tc.common-1]
 
 			reader := &answerScript{}
 			for _, answer := range tc.answers {
@@ -381,8 +378,7 @@ func TestNegotiatePackStatelessRepeatsHaveAcknowledgedWithoutStatus(t *testing.T
 	t.Parallel()
 
 	haves := makeSyntheticHaves(40)
-	// Haves are offered from the end of the list.
-	common := haves[len(haves)-3]
+	common := haves[2]
 
 	reader := &answerScript{}
 	for range 2 {
@@ -415,8 +411,7 @@ func TestNegotiatePackReadsEveryAcknowledgementAheadOfThePack(t *testing.T) {
 	const pack = "PACK\x00\x00\x00\x02\x00\x00\x00\x00 and the rest of a pack"
 
 	haves := makeSyntheticHaves(100)
-	// Haves are offered from the end of the list.
-	tip, parent, grandparent := haves[99], haves[98], haves[80]
+	tip, parent, grandparent := haves[0], haves[1], haves[19]
 
 	var answers bytes.Buffer
 	for _, common := range []plumbing.Hash{tip, parent, grandparent} {
@@ -458,22 +453,6 @@ func linearHistory(t *testing.T) (*canonicalRepo, []string) {
 	return repo, history
 }
 
-// childSentFirst returns the position in history of a shared commit whose
-// hash sorts before its parent's. The haves of a round go out sorted, so this
-// commit is offered right before its parent, and git upload-pack then
-// acknowledges both without a status.
-func childSentFirst(t *testing.T, repo *canonicalRepo, history []string) int {
-	t.Helper()
-
-	for i := 19; i > 0; i-- {
-		if repo.commits[history[i]].String() < repo.commits[history[i-1]].String() {
-			return i
-		}
-	}
-	require.Fail(t, "no commit sorts before its parent")
-	return 0
-}
-
 // statelessUploadPack answers every request with a git upload-pack of its
 // own, as a smart HTTP server does: the server keeps nothing from one request
 // to the next, and what is left unread of an answer is dropped when the next
@@ -503,8 +482,9 @@ func TestNegotiatePackStatelessWithoutMultiAckFetchesOnlyWhatIsMissing(t *testin
 	t.Parallel()
 
 	repo, history := linearHistory(t)
-	child := childSentFirst(t, repo, history)
-	pair := repo.hashes(history[child-1 : child+1])
+	// A shared commit, offered right before its parent.
+	child := 19
+	pair := repo.hashes([]string{history[child], history[child-1]})
 	unknown := makeSyntheticHaves(20)
 
 	tests := []struct {
@@ -514,9 +494,9 @@ func TestNegotiatePackStatelessWithoutMultiAckFetchesOnlyWhatIsMissing(t *testin
 		commits []string
 	}{
 		// Twenty or more haves do not fit the first request, so "done" goes
-		// out in a second one. Haves are offered from the end of the list.
-		{"one have shared, done in a second request", append(slices.Clone(unknown), repo.commits["commit19"]), history[20:]},
-		{"a commit and its parent shared, done in a second request", slices.Concat(unknown, pair), history[child+1:]},
+		// out in a second one.
+		{"one have shared, done in a second request", slices.Concat([]plumbing.Hash{repo.commits["commit19"]}, unknown), history[20:]},
+		{"a commit and its parent shared, done in a second request", slices.Concat(pair, unknown), history[child+1:]},
 		{"a commit and its parent shared, done in the same request", pair, history[child+1:]},
 		{"nothing shared", unknown, history},
 	}
@@ -548,7 +528,7 @@ func TestNegotiatePackStatefulWithoutMultiAckFetchesLinearHistory(t *testing.T) 
 	t.Parallel()
 
 	repo, history := linearHistory(t)
-	child := childSentFirst(t, repo, history)
+	child := 19
 
 	tests := []struct {
 		name    string
@@ -556,7 +536,7 @@ func TestNegotiatePackStatefulWithoutMultiAckFetchesLinearHistory(t *testing.T) 
 		commits []string
 	}{
 		{"all of the shared history offered", repo.hashes(history[:20]), history[20:]},
-		{"a commit and its parent offered", repo.hashes(history[child-1 : child+1]), history[child+1:]},
+		{"a commit and its parent offered", repo.hashes([]string{history[child], history[child-1]}), history[child+1:]},
 	}
 
 	for _, tc := range tests {
@@ -615,4 +595,72 @@ func TestNegotiatePackStopsWaitingAfterDoneWhenContextIsCancelled(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("NegotiatePack did not return after the context was cancelled")
 	}
+}
+
+// The haves are offered in the order the caller gives them, so a caller that
+// knows which of its commits the server is likely to share can put those
+// first and reach "ready" in fewer rounds.
+func TestNegotiatePackOffersHavesInTheOrderGiven(t *testing.T) {
+	t.Parallel()
+
+	// Descending, so that haves sorted on their way out would show.
+	haves := make([]plumbing.Hash, 100)
+	for i := range haves {
+		haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", len(haves)-i))
+	}
+	reader := &answerScript{}
+	for range 4 {
+		_, err := pktline.WriteString(reader, "NAK\n")
+		require.NoError(t, err)
+	}
+
+	writer := newMockWriteCloser(nil)
+	req := &FetchRequest{
+		Wants: []plumbing.Hash{plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")},
+		Haves: slices.Clone(haves),
+	}
+	_, err := NegotiatePack(context.Background(), memory.NewStorage(), capability.List{}, true, reader, writer, req)
+	require.NoError(t, err)
+	requireAllAnswersRead(t, reader)
+
+	var offered []plumbing.Hash
+	s := pktline.NewScanner(bytes.NewReader(writer.writeBuf.Bytes()))
+	for s.Scan() {
+		if line, ok := strings.CutPrefix(string(s.Bytes()), "have "); ok {
+			offered = append(offered, plumbing.NewHash(strings.TrimSuffix(line, "\n")))
+		}
+	}
+	require.NoError(t, s.Err())
+	assert.Equal(t, haves, offered)
+	assert.Equal(t, haves, req.Haves)
+}
+
+// Encoding the upload request sorts its wants in place. When the wants and
+// the haves share an array, that must not change which haves are offered,
+// or the client would offer an object it only wants and the server would
+// leave it out of the pack.
+func TestNegotiatePackOffersHavesOfSliceSharedWithWants(t *testing.T) {
+	t.Parallel()
+
+	shared := makeSyntheticHaves(17)
+	wantOnly := plumbing.NewHash("0000000000000000000000000000000000000001")
+	shared = append(shared, wantOnly)
+	last := shared[16]
+	reader := &answerScript{}
+	for range 2 {
+		_, err := pktline.WriteString(reader, "NAK\n")
+		require.NoError(t, err)
+	}
+
+	writer := newMockWriteCloser(nil)
+	req := &FetchRequest{
+		Wants: shared[16:18],
+		Haves: shared[:17],
+	}
+	_, err := NegotiatePack(context.Background(), memory.NewStorage(), capability.List{}, true, reader, writer, req)
+	require.NoError(t, err)
+
+	out := writer.writeBuf.String()
+	assert.Contains(t, out, "have "+last.String())
+	assert.NotContains(t, out, "have "+wantOnly.String())
 }
