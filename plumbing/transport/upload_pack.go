@@ -14,6 +14,7 @@ import (
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/reference"
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/object"
@@ -498,6 +499,19 @@ func serveUploadPackV2(ctx context.Context, st storage.Storer, rd *bufio.Reader,
 
 		if err := req.Decode(rd); err != nil {
 			return fmt.Errorf("decoding %s request: %w", cmd, err)
+		}
+
+		repo, err := repositoryObjectFormat(st)
+		if err != nil {
+			return err
+		}
+		if err := checkCommandObjectFormat(req.Capabilities, repo); err != nil {
+			return err
+		}
+		if args, ok := req.Args.(*packp.FetchArgs); ok {
+			if err := checkFetchArgsFormat(args, repo); err != nil {
+				return err
+			}
 		}
 
 		switch cmd {
@@ -1601,4 +1615,40 @@ func peelToCommit(st storage.Storer, h plumbing.Hash) (*object.Commit, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// checkCommandObjectFormat refuses a v2 command whose object-format differs
+// from the repository's. A client that sends none uses SHA-1, as
+// gitprotocol-v2(5) specifies. Git's serve.c applies each object-format line
+// in turn, so the last value wins.
+func checkCommandObjectFormat(caps capability.List, repo formatcfg.ObjectFormat) error {
+	client := formatcfg.SHA1
+	if caps.Supports(capability.ObjectFormat) {
+		v := caps.Get(capability.ObjectFormat)
+		if len(v) == 0 {
+			return fmt.Errorf("%w: object-format requires a value", ErrObjectFormatMismatch)
+		}
+		client = formatcfg.ObjectFormat(v[len(v)-1])
+		if client != formatcfg.SHA1 && client != formatcfg.SHA256 {
+			return fmt.Errorf("%w: object format %q is not supported", ErrObjectFormatMismatch, client)
+		}
+	}
+	if client != repo {
+		return fmt.Errorf("%w: client %q, repository %q", ErrObjectFormatMismatch, client, repo)
+	}
+	return nil
+}
+
+// checkFetchArgsFormat refuses fetch ids of the other hash length. The fetch
+// decoder takes ids of either length, and Git's upload-pack parses them with
+// the repository's hash.
+func checkFetchArgsFormat(args *packp.FetchArgs, repo formatcfg.ObjectFormat) error {
+	for _, ids := range [][]plumbing.Hash{args.Wants, args.Haves, args.Shallows} {
+		for _, id := range ids {
+			if id.Format() != repo {
+				return fmt.Errorf("%w: %s id %s in a %s repository", ErrObjectFormatMismatch, id.Format(), id, repo)
+			}
+		}
+	}
+	return nil
 }
