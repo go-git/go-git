@@ -44,7 +44,14 @@ jobs:
         ssh-keyscan -H github.com > ~/.ssh/known_hosts
 
     - name: Validate
+      if: matrix.platform == 'ubuntu-latest'
       run: make validate
+
+    # golangci-lint's install script needs unzip, which the Windows runners
+    # lack. Linting runs once on Linux instead.
+    - name: Validate (without lint)
+      if: matrix.platform != 'ubuntu-latest'
+      run: make validate-fuzz validate-dirty
 
     - name: Test
       run: make test
