@@ -42,12 +42,55 @@ func (s *ServerResponseSuite) TestDecodeNewLine() {
 	s.Regexp(regexp.MustCompile("invalid pkt-len found.*"), err.Error())
 }
 
+// An answer that ends before its NAK or its final acknowledgement was cut
+// short.
 func (s *ServerResponseSuite) TestDecodeEmpty() {
 	raw := ""
 
 	sr := &ServerResponse{}
 	err := sr.Decode(bytes.NewBufferString(raw))
-	s.NoError(err)
+	s.ErrorIs(err, io.ErrUnexpectedEOF)
+}
+
+func (s *ServerResponseSuite) TestDecodeEndsBeforeNAK() {
+	raw := "003aACK 1111111111111111111111111111111111111111 continue\n"
+
+	sr := &ServerResponse{}
+	err := sr.Decode(bytes.NewBufferString(raw))
+	s.ErrorIs(err, io.ErrUnexpectedEOF)
+}
+
+func (s *ServerResponseSuite) TestDecodeEndsInsidePacket() {
+	for _, raw := range []string{
+		"003aACK 1111111111111111111111111111111111111111 continue\n00",
+		"003aACK 1111111111111111111111111111111111111111 continue\n0008",
+		"003aACK 1111111111111111111111111111111111111111 continue\n0008NA",
+	} {
+		sr := &ServerResponse{}
+		err := sr.Decode(bytes.NewBufferString(raw))
+		s.ErrorIs(err, io.ErrUnexpectedEOF, "raw = %q", raw)
+	}
+}
+
+func (s *ServerResponseSuite) TestDecodeMalformedHash() {
+	raw := "0038ACK 6ecf0ef2c2dffb796033e5a02219af86ec6584zz common\n"
+
+	sr := &ServerResponse{}
+	err := sr.Decode(bytes.NewBufferString(raw))
+	s.ErrorContains(err, "malformed ACK")
+}
+
+func (s *ServerResponseSuite) TestDecodeSHA256ACK() {
+	const id = "8c8b1a4e2a1f6c0e9f5d2b7a3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f"
+	raw := fmt.Sprintf("%04xACK %s common\n0008NAK\n", 4+len("ACK  common\n")+len(id), id)
+
+	sr := &ServerResponse{}
+	s.Require().NoError(sr.Decode(bytes.NewBufferString(raw)))
+	s.Require().Len(sr.ACKs, 1)
+	want, ok := plumbing.FromHex(id)
+	s.Require().True(ok)
+	s.Equal(want, sr.ACKs[0].Hash)
+	s.Equal(ACKCommon, sr.ACKs[0].Status)
 }
 
 func (s *ServerResponseSuite) TestDecodePartial() {

@@ -33,6 +33,55 @@ func (e *MalformedResponseError) Error() string {
 	return "malformed v2 fetch response: " + e.Reason
 }
 
+// ErrNoPackfile is matched, along with MalformedResponseError, by the error
+// for a response that committed to sending a packfile, by "ready" or a
+// section that only precedes one, and then ended without it. The protocol
+// grammar in gitprotocol-v2 puts a packfile section after every
+// "acknowledgments" section that holds "ready" and after every other
+// metadata section. When the response was cut short, the error matches
+// io.ErrUnexpectedEOF as well.
+var ErrNoPackfile = errors.New("expected packfile section")
+
+// noPackfileError is the error of a response that ended without the
+// packfile it committed to. It matches both its MalformedResponseError and
+// ErrNoPackfile, and reads as the former. cutShort, when set, is the error
+// of the read that found the response cut short, and is matched as well.
+type noPackfileError struct {
+	malformed *MalformedResponseError
+	cutShort  error
+}
+
+func newNoPackfileError(reason string) error {
+	return &noPackfileError{malformed: &MalformedResponseError{Reason: reason}}
+}
+
+// cutShortBeforePackfile returns err, matching MalformedResponseError and
+// ErrNoPackfile as well when it reports a response cut short after
+// committing to a packfile.
+func cutShortBeforePackfile(err error) error {
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	return &noPackfileError{
+		malformed: &MalformedResponseError{Reason: "expected packfile section"},
+		cutShort:  err,
+	}
+}
+
+func (e *noPackfileError) Error() string {
+	if e.cutShort != nil {
+		return e.malformed.Error() + ": " + e.cutShort.Error()
+	}
+	return e.malformed.Error()
+}
+
+func (e *noPackfileError) Unwrap() []error {
+	if e.cutShort != nil {
+		return []error{e.malformed, ErrNoPackfile, e.cutShort}
+	}
+	return []error{e.malformed, ErrNoPackfile}
+}
+
 // FetchArgs represents the arguments for the v2 fetch command.
 type FetchArgs struct {
 	// Wants is the list of object IDs the client wants.
@@ -70,7 +119,10 @@ type FetchArgs struct {
 }
 
 // Encode writes the v2 fetch command arguments to a writer.
-// Each argument is written as a separate pkt-line.
+// Each argument is written as a separate pkt-line, in the order git sends
+// them: "wait-for-done" first, then the options, the shallow and deepen
+// lines, the filter, the wants, the haves and "done" last. The wants and
+// haves are written in the order given, as git does not sort them either.
 // The caller is responsible for writing the delim-pkt before and
 // the flush-pkt after these arguments.
 func (r *FetchArgs) Encode(w io.Writer) error {
@@ -78,25 +130,9 @@ func (r *FetchArgs) Encode(w io.Writer) error {
 		return fmt.Errorf("empty wants provided")
 	}
 
-	wants := append([]plumbing.Hash(nil), r.Wants...)
-	plumbing.HashesSort(wants)
-	for _, h := range wants {
-		if _, err := pktline.Writef(w, "want %s\n", h); err != nil {
-			return fmt.Errorf("encoding want %q: %w", h, err)
-		}
-	}
-
-	haves := append([]plumbing.Hash(nil), r.Haves...)
-	plumbing.HashesSort(haves)
-	for _, h := range haves {
-		if _, err := pktline.Writef(w, "have %s\n", h); err != nil {
-			return fmt.Errorf("encoding have %q: %w", h, err)
-		}
-	}
-
-	if r.Done {
-		if _, err := pktline.WriteString(w, "done\n"); err != nil {
-			return fmt.Errorf("encoding done: %w", err)
+	if r.WaitForDone {
+		if _, err := pktline.WriteString(w, "wait-for-done\n"); err != nil {
+			return fmt.Errorf("encoding wait-for-done: %w", err)
 		}
 	}
 
@@ -138,14 +174,6 @@ func (r *FetchArgs) Encode(w io.Writer) error {
 		}
 	}
 
-	if r.DeepenRelative {
-		// deepen-relative is a flag: the depth is carried by the "deepen <n>"
-		// line above. Matches git's fetch-pack.c (packet "deepen-relative\n").
-		if _, err := pktline.WriteString(w, "deepen-relative\n"); err != nil {
-			return fmt.Errorf("encoding deepen-relative: %w", err)
-		}
-	}
-
 	if !r.DeepenSince.IsZero() {
 		if _, err := pktline.Writef(w, "deepen-since %d\n", r.DeepenSince.UTC().Unix()); err != nil {
 			return fmt.Errorf("encoding deepen-since %s: %w", r.DeepenSince, err)
@@ -158,15 +186,35 @@ func (r *FetchArgs) Encode(w io.Writer) error {
 		}
 	}
 
+	if r.DeepenRelative {
+		// deepen-relative is a flag: the depth is carried by the "deepen <n>"
+		// line above. Matches git's fetch-pack.c (packet "deepen-relative\n").
+		if _, err := pktline.WriteString(w, "deepen-relative\n"); err != nil {
+			return fmt.Errorf("encoding deepen-relative: %w", err)
+		}
+	}
+
 	if r.Filter != "" {
 		if _, err := pktline.Writef(w, "filter %s\n", r.Filter); err != nil {
 			return fmt.Errorf("encoding filter %s: %w", r.Filter, err)
 		}
 	}
 
-	if r.WaitForDone {
-		if _, err := pktline.WriteString(w, "wait-for-done\n"); err != nil {
-			return fmt.Errorf("encoding wait-for-done: %w", err)
+	for _, h := range r.Wants {
+		if _, err := pktline.Writef(w, "want %s\n", h); err != nil {
+			return fmt.Errorf("encoding want %q: %w", h, err)
+		}
+	}
+
+	for _, h := range r.Haves {
+		if _, err := pktline.Writef(w, "have %s\n", h); err != nil {
+			return fmt.Errorf("encoding have %q: %w", h, err)
+		}
+	}
+
+	if r.Done {
+		if _, err := pktline.WriteString(w, "done\n"); err != nil {
+			return fmt.Errorf("encoding done: %w", err)
 		}
 	}
 
@@ -387,6 +435,15 @@ type FetchOutput struct {
 // packfile data, leaving the caller to stream it (demultiplexing the
 // sideband as needed).
 //
+// Decode clears r before it reads, so a reused FetchOutput holds only what
+// this response sent. A response without a single byte, which a server
+// sends to a request without wants, leaves r empty and returns nil. Only the caller knows
+// whether it sent wants, so a caller that did has to take such a response
+// for one cut short. Input that runs out inside a section fails with
+// io.ErrUnexpectedEOF. A flush-pkt before the first section header fails
+// with a MalformedResponseError. A response that commits to a packfile and
+// ends without one fails with an error that matches ErrNoPackfile.
+//
 // For HTTP, the transport layer consumes response-end (0002) after
 // Decode returns.
 func (r *FetchOutput) Decode(rd io.Reader) error {
@@ -397,32 +454,34 @@ func (r *FetchOutput) Decode(rd io.Reader) error {
 	// fetch-pack.c rejects via die(). expectPackfile records that a metadata
 	// section committed the response to the packfile shape, so a premature
 	// terminator is also rejected.
+	*r = FetchOutput{}
 	lastRank := 0
 	expectPackfile := false
 
 	for {
 		l, pkt, err := pktline.ReadLine(rd)
+		// Decode returns as soon as a response ends, after an acknowledgments
+		// section without "ready" or at the packfile section header. Reaching
+		// the end of the input here means the response either holds nothing
+		// at all or committed to a packfile it never sent.
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				// A premature EOF after a metadata section committed the
-				// response to the packfile shape is a truncated response, not
-				// a clean end. Match the flush/response-end handling below.
+			if !errors.Is(err, io.EOF) {
 				if expectPackfile {
-					return &MalformedResponseError{Reason: "expected packfile section"}
+					return cutShortBeforePackfile(err)
 				}
+				return err
+			}
+			if lastRank == 0 {
 				return nil
 			}
-			return err
+			return cutShortBeforePackfile(io.ErrUnexpectedEOF)
 		}
 
-		// A flush-pkt at the top level ends the response. It is only valid
-		// before the packfile shape was committed to (a negotiation round, an
-		// empty response, or a clone that turned out to need nothing).
 		if l == pktline.Flush || l == pktline.ResponseEnd {
 			if expectPackfile {
-				return &MalformedResponseError{Reason: "expected packfile section"}
+				return newNoPackfileError("expected packfile section")
 			}
-			return nil
+			return &MalformedResponseError{Reason: "expected a section header"}
 		}
 
 		header := strings.TrimSpace(string(pkt))
@@ -446,6 +505,9 @@ func (r *FetchOutput) Decode(rd io.Reader) error {
 			r.Acknowledgments = &Acknowledgments{}
 			term, err := r.decodeAcknowledgments(rd)
 			if err != nil {
+				if r.Acknowledgments.Ready {
+					return cutShortBeforePackfile(err)
+				}
 				return err
 			}
 			// ready commits to the packfile shape and must be followed by a
@@ -453,7 +515,7 @@ func (r *FetchOutput) Decode(rd io.Reader) error {
 			// end the response with a flush-pkt (upstream process_ack).
 			if r.Acknowledgments.Ready {
 				if term != pktline.Delim {
-					return &MalformedResponseError{Reason: "ready acknowledgment must be followed by a delim-pkt"}
+					return newNoPackfileError("ready acknowledgment must be followed by a delim-pkt")
 				}
 				expectPackfile = true
 			} else {
@@ -512,10 +574,10 @@ func fetchSectionRank(header string) int {
 func (r *FetchOutput) decodeMetadataSection(rd io.Reader, decode func(io.Reader) (int, error)) error {
 	term, err := decode(rd)
 	if err != nil {
-		return err
+		return cutShortBeforePackfile(err)
 	}
 	if term != pktline.Delim {
-		return &MalformedResponseError{Reason: "metadata section must be followed by a delim-pkt"}
+		return newNoPackfileError("metadata section must be followed by a delim-pkt")
 	}
 	return nil
 }
@@ -609,9 +671,20 @@ func (r *FetchOutput) Encode(w io.Writer) error {
 	return nil
 }
 
+// readSectionLine reads the next pkt-line of a fetch response section. Every
+// section ends with a delim-pkt or a flush-pkt, so a response that stops
+// inside one was cut short and is reported as io.ErrUnexpectedEOF.
+func readSectionLine(rd io.Reader) (int, []byte, error) {
+	l, pkt, err := pktline.ReadLine(rd)
+	if errors.Is(err, io.EOF) {
+		return l, pkt, io.ErrUnexpectedEOF
+	}
+	return l, pkt, err
+}
+
 func (r *FetchOutput) decodeAcknowledgments(rd io.Reader) (int, error) {
 	for {
-		l, pkt, err := pktline.ReadLine(rd)
+		l, pkt, err := readSectionLine(rd)
 		if err != nil {
 			return 0, err
 		}
@@ -651,7 +724,7 @@ func (r *FetchOutput) decodeAcknowledgments(rd io.Reader) (int, error) {
 
 func (r *FetchOutput) decodeShallowInfo(rd io.Reader) (int, error) {
 	for {
-		l, pkt, err := pktline.ReadLine(rd)
+		l, pkt, err := readSectionLine(rd)
 		if err != nil {
 			return 0, err
 		}
@@ -691,7 +764,7 @@ func (r *FetchOutput) decodeShallowInfo(rd io.Reader) (int, error) {
 
 func (r *FetchOutput) decodeWantedRefs(rd io.Reader) (int, error) {
 	for {
-		l, pkt, err := pktline.ReadLine(rd)
+		l, pkt, err := readSectionLine(rd)
 		if err != nil {
 			return 0, err
 		}
@@ -723,7 +796,7 @@ func (r *FetchOutput) decodeWantedRefs(rd io.Reader) (int, error) {
 
 func (r *FetchOutput) decodePackfileURIs(rd io.Reader) (int, error) {
 	for {
-		l, pkt, err := pktline.ReadLine(rd)
+		l, pkt, err := readSectionLine(rd)
 		if err != nil {
 			return 0, err
 		}

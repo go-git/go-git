@@ -273,6 +273,13 @@ func FetchV2(ctx context.Context, st storage.Storer, req *FetchRequest, round Fe
 			return err
 		}
 
+		// A response without a section is the answer to a request without
+		// wants. This one had wants, so its response was cut short.
+		if out.Acknowledgments == nil && !out.Packfile {
+			closeReader(packReader)
+			return fmt.Errorf("transport: fetch response ended before its first section: %w", io.ErrUnexpectedEOF)
+		}
+
 		if out.ShallowInfo != nil {
 			shallowInfo = &packp.ShallowUpdate{
 				Shallows:   out.ShallowInfo.Shallows,

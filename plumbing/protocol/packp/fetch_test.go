@@ -364,18 +364,6 @@ func TestFetchOutputDecode(t *testing.T) {
 		assert.Equal(t, "https://example.com/pack-123.pack", got.PackfileURIs.URIs[0])
 	})
 
-	t.Run("empty response", func(t *testing.T) {
-		t.Parallel()
-		var buf bytes.Buffer
-		pktline.WriteFlush(&buf)
-
-		got := &FetchOutput{}
-		require.NoError(t, got.Decode(&buf))
-		assert.Nil(t, got.Acknowledgments)
-		assert.Nil(t, got.ShallowInfo)
-		assert.False(t, got.Packfile)
-	})
-
 	t.Run("packfile reader is live", func(t *testing.T) {
 		t.Parallel()
 		var buf bytes.Buffer
@@ -612,4 +600,293 @@ func TestFetchArgsDecodeRejectsEOFBeforeFlush(t *testing.T) {
 
 	got := &FetchArgs{}
 	require.ErrorContains(t, got.Decode(&buf), "expected flush after fetch arguments")
+}
+
+// The expected lines follow the requests git sends, as GIT_TRACE_PACKET
+// shows them. Each request is one git upload-pack accepts, which refuses
+// "deepen" together with "deepen-since" or "deepen-not".
+func TestFetchArgsEncodeFollowsGitArgumentOrder(t *testing.T) {
+	t.Parallel()
+
+	want := plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")
+	have := plumbing.NewHash("a6930aaee06755d1bdcfd943fbf614e4d92bb0c7")
+	shallow := plumbing.NewHash("1111111111111111111111111111111111111111")
+
+	for name, tc := range map[string]struct {
+		req   *FetchArgs
+		lines []string
+	}{
+		"deepen by depth": {
+			req: &FetchArgs{
+				Wants:          []plumbing.Hash{want},
+				Haves:          []plumbing.Hash{have},
+				Done:           true,
+				ThinPack:       true,
+				NoProgress:     true,
+				IncludeTag:     true,
+				OFSDelta:       true,
+				Shallows:       []plumbing.Hash{shallow},
+				Deepen:         3,
+				DeepenRelative: true,
+				Filter:         FilterBlobNone(),
+			},
+			lines: []string{
+				"thin-pack\n",
+				"no-progress\n",
+				"include-tag\n",
+				"ofs-delta\n",
+				"shallow " + shallow.String() + "\n",
+				"deepen 3\n",
+				"deepen-relative\n",
+				"filter blob:none\n",
+				"want " + want.String() + "\n",
+				"have " + have.String() + "\n",
+				"done\n",
+			},
+		},
+		"deepen by date and ref": {
+			req: &FetchArgs{
+				Wants:       []plumbing.Hash{want},
+				Haves:       []plumbing.Hash{have},
+				OFSDelta:    true,
+				Shallows:    []plumbing.Hash{shallow},
+				DeepenSince: time.Unix(1700000000, 0),
+				DeepenNot:   []string{"refs/heads/old"},
+				WaitForDone: true,
+			},
+			lines: []string{
+				"wait-for-done\n",
+				"ofs-delta\n",
+				"shallow " + shallow.String() + "\n",
+				"deepen-since 1700000000\n",
+				"deepen-not refs/heads/old\n",
+				"want " + want.String() + "\n",
+				"have " + have.String() + "\n",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			require.NoError(t, tc.req.Encode(&buf))
+
+			var lines []string
+			for {
+				_, line, err := pktline.ReadLine(&buf)
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+				lines = append(lines, string(line))
+			}
+			assert.Equal(t, tc.lines, lines)
+		})
+	}
+}
+
+func TestFetchArgsEncodeKeepsWantAndHaveOrder(t *testing.T) {
+	t.Parallel()
+
+	req := &FetchArgs{
+		Wants: []plumbing.Hash{
+			plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"),
+			plumbing.NewHash("1111111111111111111111111111111111111111"),
+		},
+		Haves: []plumbing.Hash{
+			plumbing.NewHash("e8d3ffab552895c19b9fcf7aa264d277cde33881"),
+			plumbing.NewHash("a6930aaee06755d1bdcfd943fbf614e4d92bb0c7"),
+		},
+	}
+
+	var buf bytes.Buffer
+	require.NoError(t, req.Encode(&buf))
+
+	assert.Equal(t,
+		"0032want 6ecf0ef2c2dffb796033e5a02219af86ec6584e5\n"+
+			"0032want 1111111111111111111111111111111111111111\n"+
+			"0032have e8d3ffab552895c19b9fcf7aa264d277cde33881\n"+
+			"0032have a6930aaee06755d1bdcfd943fbf614e4d92bb0c7\n",
+		buf.String())
+}
+
+func TestFetchOutputDecodeReportsResponseCutShortInsideSection(t *testing.T) {
+	t.Parallel()
+
+	for _, section := range []string{"acknowledgments", "shallow-info", "wanted-refs", "packfile-uris"} {
+		t.Run(section, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			pktline.WriteString(&buf, section+"\n")
+
+			got := &FetchOutput{}
+			assert.ErrorIs(t, got.Decode(&buf), io.ErrUnexpectedEOF)
+		})
+	}
+}
+
+func TestFetchOutputDecodeReportsResponseCutShortInsidePacket(t *testing.T) {
+	t.Parallel()
+
+	for _, tail := range []string{"00", "003", "0009", "0009AC"} {
+		t.Run(tail, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			pktline.WriteString(&buf, "acknowledgments\n")
+			buf.WriteString(tail)
+
+			got := &FetchOutput{}
+			assert.ErrorIs(t, got.Decode(&buf), io.ErrUnexpectedEOF)
+		})
+	}
+}
+
+func TestFetchOutputDecodeReportsMissingPackfile(t *testing.T) {
+	t.Parallel()
+
+	const oid = "6ecf0ef2c2dffb796033e5a02219af86ec6584e5"
+	ends := map[string]func(io.Writer) error{
+		"flush":        pktline.WriteFlush,
+		"response-end": pktline.WriteResponseEnd,
+	}
+	openings := map[string]func(io.Writer){
+		"ready": func(w io.Writer) {
+			pktline.WriteString(w, "acknowledgments\n")
+			pktline.WriteString(w, "ready\n")
+		},
+		"ready and delim": func(w io.Writer) {
+			pktline.WriteString(w, "acknowledgments\n")
+			pktline.WriteString(w, "ready\n")
+			pktline.WriteDelim(w)
+		},
+		"shallow-info": func(w io.Writer) {
+			pktline.WriteString(w, "shallow-info\n")
+			pktline.WriteString(w, "shallow "+oid+"\n")
+		},
+		"shallow-info and delim": func(w io.Writer) {
+			pktline.WriteString(w, "shallow-info\n")
+			pktline.WriteString(w, "shallow "+oid+"\n")
+			pktline.WriteDelim(w)
+		},
+	}
+
+	for opening, open := range openings {
+		for end, write := range ends {
+			t.Run(opening+" then "+end, func(t *testing.T) {
+				t.Parallel()
+				var buf bytes.Buffer
+				open(&buf)
+				require.NoError(t, write(&buf))
+
+				err := (&FetchOutput{}).Decode(&buf)
+				assert.ErrorIs(t, err, ErrNoPackfile)
+				var malformed *MalformedResponseError
+				assert.ErrorAs(t, err, &malformed)
+			})
+		}
+	}
+}
+
+// Once "ready" or a section that only precedes a packfile commits the
+// response to one, a response cut short is missing its packfile as well.
+func TestFetchOutputDecodeReportsMissingPackfileWhenCutShort(t *testing.T) {
+	t.Parallel()
+
+	const oid = "6ecf0ef2c2dffb796033e5a02219af86ec6584e5"
+	for name, lines := range map[string][]string{
+		"after ready":                                    {"acknowledgments", "ready"},
+		"inside a packet after ready":                    {"acknowledgments", "ready", "<00>"},
+		"after ready and delim":                          {"acknowledgments", "ready", "<delim>"},
+		"inside shallow-info":                            {"shallow-info", "shallow " + oid},
+		"after shallow-info and delim":                   {"shallow-info", "shallow " + oid, "<delim>"},
+		"inside the header after ready and delim":        {"acknowledgments", "ready", "<delim>", "<00>"},
+		"inside the header after shallow-info and delim": {"shallow-info", "shallow " + oid, "<delim>", "<00>"},
+		"inside wanted-refs":                             {"wanted-refs"},
+		"inside packfile-uris":                           {"packfile-uris"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			for _, line := range lines {
+				switch line {
+				case "<delim>":
+					require.NoError(t, pktline.WriteDelim(&buf))
+				case "<00>":
+					buf.WriteString("00")
+				default:
+					_, err := pktline.WriteString(&buf, line+"\n")
+					require.NoError(t, err)
+				}
+			}
+
+			err := (&FetchOutput{}).Decode(&buf)
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			assert.ErrorIs(t, err, ErrNoPackfile)
+			var malformed *MalformedResponseError
+			assert.ErrorAs(t, err, &malformed)
+		})
+	}
+}
+
+func TestFetchOutputDecodeReportsCutShortWithoutReady(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	_, err := pktline.WriteString(&buf, "acknowledgments\n")
+	require.NoError(t, err)
+	_, err = pktline.WriteString(&buf, "NAK\n")
+	require.NoError(t, err)
+
+	err = (&FetchOutput{}).Decode(&buf)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.NotErrorIs(t, err, ErrNoPackfile)
+}
+
+func TestFetchOutputDecodeRejectsResponseWithoutSection(t *testing.T) {
+	t.Parallel()
+
+	for name, end := range map[string]func(io.Writer) error{
+		"flush":        pktline.WriteFlush,
+		"response-end": pktline.WriteResponseEnd,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			require.NoError(t, end(&buf))
+
+			err := (&FetchOutput{}).Decode(&buf)
+			var malformed *MalformedResponseError
+			assert.ErrorAs(t, err, &malformed)
+			assert.NotErrorIs(t, err, ErrNoPackfile)
+		})
+	}
+}
+
+// A server answers a fetch without wants with no bytes at all. Only the
+// caller knows whether it sent wants, so Decode leaves the output empty.
+func TestFetchOutputDecodeAcceptsEmptyResponse(t *testing.T) {
+	t.Parallel()
+
+	got := &FetchOutput{}
+	require.NoError(t, got.Decode(&bytes.Buffer{}))
+	assert.Equal(t, &FetchOutput{}, got)
+}
+
+func TestFetchOutputDecodeClearsReusedOutput(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	_, err := pktline.WriteString(&buf, "acknowledgments\n")
+	require.NoError(t, err)
+	_, err = pktline.WriteString(&buf, "ready\n")
+	require.NoError(t, err)
+	require.NoError(t, pktline.WriteDelim(&buf))
+	_, err = pktline.WriteString(&buf, "packfile\n")
+	require.NoError(t, err)
+
+	got := &FetchOutput{}
+	require.NoError(t, got.Decode(&buf))
+	require.True(t, got.Packfile)
+
+	require.NoError(t, got.Decode(&bytes.Buffer{}))
+	assert.Equal(t, &FetchOutput{}, got)
 }

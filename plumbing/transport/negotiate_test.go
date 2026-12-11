@@ -269,30 +269,6 @@ func TestApplyServerACKs(t *testing.T) {
 	}
 }
 
-func TestNegotiatePackStopsImmediatelyOnACKReady(t *testing.T) {
-	t.Parallel()
-
-	haves := makeSyntheticHaves(40)
-	// Haves are offered from the end of the list.
-	readyHash := haves[len(haves)-1]
-	reader := bytes.NewBuffer(nil)
-	_, err := pktline.WriteString(reader, "ACK "+readyHash.String()+" ready\n")
-	require.NoError(t, err)
-
-	writer := newMockWriteCloser(nil)
-	req := &FetchRequest{
-		Wants: []plumbing.Hash{plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5")},
-		Haves: haves,
-	}
-
-	_, err = NegotiatePack(context.TODO(), memory.NewStorage(), capability.List{}, true, reader, writer, req)
-	require.NoError(t, err)
-
-	out := writer.writeBuf.String()
-	assert.Equal(t, 2, strings.Count(out, "want "), "ACK_ready should send only the terminal done request after the first round")
-	assert.Equal(t, firstHaveBatch, strings.Count(out, "have "), "ACK_ready should stop after the first batch")
-}
-
 // A fetch traced from git 2.54.0 over smart HTTP with protocol.version=0,
 // against a server that does not advertise no-done. The server acknowledges
 // one have of the first request as common and answers "ready" for a later
@@ -323,11 +299,15 @@ func TestNegotiatePackRepeatsCommonHavesAfterReady(t *testing.T) {
 		Haves: haves,
 	}
 
-	_, err := NegotiatePack(context.Background(), memory.NewStorage(), capability.List{}, true, reader, writer, req)
+	caps := capability.List{}
+	caps.Set(capability.MultiACKDetailed)
+
+	_, err := NegotiatePack(context.Background(), memory.NewStorage(), caps, true, reader, writer, req)
 	require.NoError(t, err)
 
 	requests := strings.SplitAfter(writer.writeBuf.String(), "0000")
 	require.Len(t, requests, 4, "two requests, each a want section and a have section")
+	assert.Equal(t, firstHaveBatch, strings.Count(requests[1], "have "), "ready ends the negotiation after the first batch of haves")
 	assert.Equal(t, "0032have "+common.String()+"\n0009done\n", requests[3])
 }
 
