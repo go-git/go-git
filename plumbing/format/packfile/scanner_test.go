@@ -148,6 +148,28 @@ func TestScannerOffsetAfterWriteObject(t *testing.T) {
 	assert.Equal(t, entries[1].CRC32, second.Crc32)
 }
 
+func TestScannerWriteObjectEmptyFromStream(t *testing.T) {
+	t.Parallel()
+
+	pack, _ := buildTestPack(t, testPackObject{
+		typ:     plumbing.BlobObject,
+		content: nil,
+	})
+	// Hide Seek, as a network stream would, so the scanner keeps the
+	// object's content instead of re-inflating it from the pack.
+	s := NewScanner(struct{ io.Reader }{bytes.NewReader(pack)})
+	require.True(t, s.Scan())
+	require.Equal(t, HeaderSection, s.Data().Section)
+
+	require.True(t, s.Scan())
+	oh := s.Data().Value().(ObjectHeader)
+	require.Equal(t, int64(0), oh.Size)
+
+	var content bytes.Buffer
+	require.NoError(t, s.WriteObject(&oh, &content))
+	assert.Equal(t, 0, content.Len())
+}
+
 func BenchmarkScannerBasic(b *testing.B) {
 	f := mustPackfile(b, fixtures.Basic().One())
 	scanner := NewScanner(f)
