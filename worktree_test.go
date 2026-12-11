@@ -681,7 +681,7 @@ func (s *WorktreeSuite) TestCheckoutReplacesBlockingFinalSymlink() {
 		blob, err := object.DecodeBlob(blobObj)
 		require.NoError(t, err)
 
-		_, err = w.checkoutFile(&config.Config{}, w.filesystem, object.NewFile("tracked.txt", filemode.Regular, blob))
+		_, err = w.checkoutFile(&config.Config{}, w.filesystem, object.NewFile("tracked.txt", filemode.Regular, blob), false)
 		require.NoError(t, err)
 
 		got, err := fs.Open("tracked.txt")
@@ -6303,5 +6303,104 @@ func TestCleanRefusesRemovalThroughSwappedSymlink(t *testing.T) {
 			require.NoError(t, err)
 			require.NotZero(t, fi.Mode()&os.ModeSymlink)
 		})
+	}
+}
+
+// TestResetHardReplacesDirectoryInTheWay covers a directory standing where a
+// hard reset restores a tracked file. Upstream Git's checkout_entry removes
+// it, with whatever is in it, under --force:
+// https://github.com/git/git/blob/v2.54.0/entry.c
+//
+// What is in the directory is untracked, named by listing it, so names that
+// the path policy refuses for tracked entries, such as git~1 or .git, are
+// removed too, as remove_subtree does. A symlink inside is removed, never
+// followed.
+func TestResetHardReplacesDirectoryInTheWay(t *testing.T) {
+	t.Parallel()
+
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required")
+	}
+
+	contents := []struct {
+		name string
+		// fill populates the directory at path; outside is a directory
+		// outside the repository that must be left as it is.
+		fill func(t *testing.T, path, outside string)
+	}{
+		{name: "empty", fill: func(*testing.T, string, string) {}},
+		{name: "not empty", fill: func(t *testing.T, path, _ string) {
+			require.NoError(t, os.WriteFile(filepath.Join(path, "untracked"), []byte("x"), 0o644))
+		}},
+		{name: "untracked git~1", fill: func(t *testing.T, path, _ string) {
+			require.NoError(t, os.WriteFile(filepath.Join(path, "a"), []byte("x"), 0o644))
+			require.NoError(t, os.MkdirAll(filepath.Join(path, "git~1"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(path, "git~1", "f"), []byte("x"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(path, "z"), []byte("x"), 0o644))
+		}},
+		{name: "untracked .git", fill: func(t *testing.T, path, _ string) {
+			require.NoError(t, os.MkdirAll(filepath.Join(path, ".git", "objects"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(path, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644))
+		}},
+		{name: "symlink out of the tree", fill: func(t *testing.T, path, outside string) {
+			if runtime.GOOS == "windows" {
+				t.Skip("symlinks")
+			}
+			require.NoError(t, os.Symlink(outside, filepath.Join(path, "link")))
+		}},
+	}
+
+	for _, c := range contents {
+		for _, implementation := range []string{"go-git", "git"} {
+			t.Run(c.name+"/"+implementation, func(t *testing.T) {
+				t.Parallel()
+
+				gitRun := func(dir string, args ...string) string {
+					t.Helper()
+					out, err := gitenv.CommandContext(t.Context(), "git",
+						append([]string{"-C", dir}, args...)...).CombinedOutput()
+					require.NoError(t, err, "git %q: %s", args, out)
+					return strings.TrimSpace(string(out))
+				}
+
+				repo := t.TempDir()
+				outside := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(outside, "keep"), []byte("keep"), 0o644))
+
+				gitRun(repo, "init", "-q")
+				path := filepath.Join(repo, "d", "file.txt")
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				require.NoError(t, os.WriteFile(path, []byte("tracked\n"), 0o644))
+				gitRun(repo, "add", ".")
+				gitRun(repo, "commit", "-qm", "base")
+				head := plumbing.NewHash(gitRun(repo, "rev-parse", "HEAD"))
+
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.Mkdir(path, 0o755))
+				c.fill(t, path, outside)
+
+				if implementation == "git" {
+					gitRun(repo, "reset", "-q", "--hard", head.String())
+				} else {
+					r, err := PlainOpen(repo)
+					require.NoError(t, err)
+					t.Cleanup(func() { require.NoError(t, r.Close()) })
+					w, err := r.Worktree()
+					require.NoError(t, err)
+					require.NoError(t, w.Reset(&ResetOptions{Mode: HardReset, Commit: head}))
+				}
+
+				fi, err := os.Lstat(path)
+				require.NoError(t, err)
+				require.True(t, fi.Mode().IsRegular(), "mode %s", fi.Mode())
+				content, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.Equal(t, "tracked\n", string(content))
+
+				kept, err := os.ReadFile(filepath.Join(outside, "keep"))
+				require.NoError(t, err, "the removal must not reach outside the repository")
+				require.Equal(t, "keep", string(kept))
+			})
+		}
 	}
 }
