@@ -271,10 +271,19 @@ func TestWritePostCancel(t *testing.T) {
 	}
 }
 
+// panickingReadWriter panics from Go code rather than faulting on a nil
+// dereference. On windows/amd64 a hardware fault is dispatched on the
+// goroutine stack and can overrun it on hosts with large CPU extended state,
+// which crashes the test binary. See golang/go#81238.
+type panickingReadWriter struct{}
+
+func (panickingReadWriter) Read([]byte) (int, error)  { panic("underlying read failed") }
+func (panickingReadWriter) Write([]byte) (int, error) { panic("underlying write failed") }
+
 func TestReadUnderlyingPanics(t *testing.T) {
 	t.Parallel()
 
-	r := NewContextReader(context.Background(), nil)
+	r := NewContextReader(context.Background(), panickingReadWriter{})
 
 	done := make(chan struct{}, 1)
 
@@ -296,7 +305,7 @@ func TestReadUnderlyingPanics(t *testing.T) {
 func TestWriteUnderlyingPanics(t *testing.T) {
 	t.Parallel()
 
-	r := NewContextWriter(context.Background(), nil)
+	r := NewContextWriter(context.Background(), panickingReadWriter{})
 
 	done := make(chan struct{}, 1)
 
