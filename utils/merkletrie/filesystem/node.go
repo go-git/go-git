@@ -60,6 +60,12 @@ type Options struct {
 	// Without it only .git is skipped, and a .GIT is walked like any
 	// other entry, as Git lists it.
 	IgnoreCase bool
+
+	// IgnoreExecutableBit hashes executable files as regular ones, so a
+	// change of only the executable bit is not reported, as Git does under
+	// core.fileMode=false. It must match the index noder's
+	// UpholdExecutableBit, negated, for the two sides to compare equal.
+	IgnoreExecutableBit bool
 }
 
 // The node represents a file or a directory in a billy.Filesystem. It
@@ -377,7 +383,7 @@ func (n *node) calculateHash() {
 		n.hash = make([]byte, 24)
 		return
 	}
-	mode, err := filemode.NewFromOSFileMode(n.mode)
+	mode, err := n.fileMode()
 	if err != nil {
 		n.hash = plumbing.ZeroHash.Bytes()
 		return
@@ -405,6 +411,23 @@ func (n *node) calculateHash() {
 	n.hash = append(hash.Bytes(), mode.Bytes()...)
 }
 
+// fileMode is the mode the node hashes with: the file's mode on disk, with
+// the executable bit dropped when IgnoreExecutableBit is set.
+func (n *node) fileMode() (filemode.FileMode, error) {
+	mode, err := filemode.NewFromOSFileMode(n.mode)
+	if err != nil {
+		return mode, err
+	}
+	return n.maskExecutable(mode), nil
+}
+
+func (n *node) maskExecutable(mode filemode.FileMode) filemode.FileMode {
+	if mode == filemode.Executable && n.options != nil && n.options.IgnoreExecutableBit {
+		return filemode.Regular
+	}
+	return mode
+}
+
 func (n *node) metadataMatches(entry *index.Entry) bool {
 	if entry == nil {
 		return false
@@ -418,12 +441,12 @@ func (n *node) metadataMatches(entry *index.Entry) bool {
 		return false
 	}
 
-	mode, err := filemode.NewFromOSFileMode(n.mode)
+	mode, err := n.fileMode()
 	if err != nil {
 		return false
 	}
 
-	if mode != entry.Mode {
+	if mode != n.maskExecutable(entry.Mode) {
 		return false
 	}
 
