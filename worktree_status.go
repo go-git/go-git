@@ -166,6 +166,8 @@ func (w *Worktree) diffIndexWithWorktree(cfg *config.Config, idx *index.Index, r
 		Index:        idx,
 		ObjectFormat: cfg.Extensions.ObjectFormat,
 		IgnoreCase:   cfg.Core.IgnoreCase.IsTrue(),
+
+		IgnoreExecutableBit: !cfg.Core.FileMode,
 	}
 
 	// When ignored changes are to be filtered out, hand the noder the ignore
@@ -540,7 +542,7 @@ func (w *Worktree) doAddFile(cfg *config.Config, idx *index.Index, s Status, pat
 		return added, h, err
 	}
 
-	if err := w.addOrUpdateFileToIndex(idx, path, h); err != nil {
+	if err := w.addOrUpdateFileToIndex(idx, path, h, cfg.Core.FileMode); err != nil {
 		return false, h, err
 	}
 
@@ -617,39 +619,52 @@ func (w *Worktree) fillEncodedObjectFromSymlink(dst io.Writer, path string, _ os
 	return err
 }
 
-func (w *Worktree) addOrUpdateFileToIndex(idx *index.Index, filename string, h plumbing.Hash) error {
+func (w *Worktree) addOrUpdateFileToIndex(idx *index.Index, filename string, h plumbing.Hash, trustExecutableBit bool) error {
 	e, err := idx.Entry(filename)
 	if err != nil && !errors.Is(err, index.ErrEntryNotFound) {
 		return err
 	}
 
 	if errors.Is(err, index.ErrEntryNotFound) {
-		return w.doAddFileToIndex(idx, filename, h)
+		return w.doAddFileToIndex(idx, filename, h, trustExecutableBit)
 	}
 
-	return w.doUpdateFileToIndex(e, filename, h)
+	return w.doUpdateFileToIndex(e, filename, h, trustExecutableBit)
 }
 
-func (w *Worktree) doAddFileToIndex(idx *index.Index, filename string, h plumbing.Hash) error {
+func (w *Worktree) doAddFileToIndex(idx *index.Index, filename string, h plumbing.Hash, trustExecutableBit bool) error {
 	e, err := idx.Add(filename)
 	if err != nil {
 		return err
 	}
-	return w.doUpdateFileToIndex(e, filename, h)
+	return w.doUpdateFileToIndex(e, filename, h, trustExecutableBit)
 }
 
-func (w *Worktree) doUpdateFileToIndex(e *index.Entry, filename string, h plumbing.Hash) error {
+func (w *Worktree) doUpdateFileToIndex(e *index.Entry, filename string, h plumbing.Hash, trustExecutableBit bool) error {
 	info, err := w.filesystem.Lstat(filename)
 	if err != nil {
 		return err
 	}
 
-	e.Hash = h
-	e.ModifiedAt = info.ModTime()
-	e.Mode, err = filemode.NewFromOSFileMode(info.Mode())
+	mode, err := filemode.NewFromOSFileMode(info.Mode())
 	if err != nil {
 		return err
 	}
+
+	// Under core.fileMode=false the executable bit on disk is not trusted.
+	// Like Git, keep the mode the index already has, and add a new file as
+	// regular.
+	if !trustExecutableBit && isRegularOrExecutable(mode) {
+		if isRegularOrExecutable(e.Mode) {
+			mode = e.Mode
+		} else {
+			mode = filemode.Regular
+		}
+	}
+
+	e.Hash = h
+	e.ModifiedAt = info.ModTime()
+	e.Mode = mode
 
 	// The entry size must always reflect the current state, otherwise
 	// it will cause go-git's Worktree.Status() to divert from "git status".
@@ -659,6 +674,10 @@ func (w *Worktree) doUpdateFileToIndex(e *index.Entry, filename string, h plumbi
 
 	fillSystemInfo(e, info.Sys())
 	return nil
+}
+
+func isRegularOrExecutable(m filemode.FileMode) bool {
+	return m == filemode.Regular || m == filemode.Executable
 }
 
 // Remove removes files from the working tree and from the index.
@@ -817,7 +836,7 @@ func (w *Worktree) Move(from, to string) (plumbing.Hash, error) {
 		return hash, err
 	}
 
-	if err := w.addOrUpdateFileToIndex(idx, to, hash); err != nil {
+	if err := w.addOrUpdateFileToIndex(idx, to, hash, true); err != nil {
 		return hash, err
 	}
 
