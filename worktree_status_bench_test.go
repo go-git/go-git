@@ -409,3 +409,78 @@ func BenchmarkStatusIgnoredDir(b *testing.B) {
 		})
 	}
 }
+
+// setupNestedTreeRepo commits 10000 files in three levels of directories,
+// the shape of a source tree, and returns the worktree. The commit leaves a
+// cache-tree behind.
+func setupNestedTreeRepo(b *testing.B) *Worktree {
+	b.Helper()
+
+	const (
+		packages = 100
+		modules  = 10
+		files    = 10
+	)
+
+	repo, err := PlainInit(filepath.Join(b.TempDir(), "repo"), false)
+	require.NoError(b, err)
+	b.Cleanup(func() { _ = repo.Close() })
+
+	wt, err := repo.Worktree()
+	require.NoError(b, err)
+
+	for p := range packages {
+		for m := range modules {
+			dir := fmt.Sprintf("pkg%03d/mod%d", p, m)
+			require.NoError(b, wt.Filesystem().MkdirAll(dir, 0o755))
+			for f := range files {
+				require.NoError(b, util.WriteFile(wt.Filesystem(), fmt.Sprintf("%s/file%d.go", dir, f), []byte("package x\n"), 0o644))
+			}
+		}
+	}
+	_, err = wt.Add(".")
+	require.NoError(b, err)
+
+	sig := &object.Signature{Name: "Benchmark", Email: "benchmark@test.com", When: time.Now()}
+	_, err = wt.Commit("Add the tree", &CommitOptions{Author: sig, Committer: sig})
+	require.NoError(b, err)
+
+	return wt
+}
+
+// BenchmarkStatusNestedTree measures Status on a clean worktree of the
+// nested tree. The commit that set it up left a cache-tree behind, so Status
+// checks it against the index entries before using it.
+func BenchmarkStatusNestedTree(b *testing.B) {
+	wt := setupNestedTreeRepo(b)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		status, err := wt.Status()
+		if err != nil {
+			b.Fatalf("status: %v", err)
+		}
+		if !status.IsClean() {
+			b.Fatalf("expected clean status, got %d entries", len(status))
+		}
+	}
+}
+
+// BenchmarkAddAndCommitOneFile measures changing one file of the nested tree,
+// adding it and committing, the loop of a tool that commits as it goes.
+func BenchmarkAddAndCommitOneFile(b *testing.B) {
+	wt := setupNestedTreeRepo(b)
+	sig := &object.Signature{Name: "Benchmark", Email: "benchmark@test.com", When: time.Now()}
+	const file = "pkg042/mod7/file3.go"
+
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		require.NoError(b, util.WriteFile(wt.Filesystem(), file, []byte(fmt.Sprintf("package x // %d\n", i)), 0o644))
+		if _, err := wt.Add(file); err != nil {
+			b.Fatalf("add: %v", err)
+		}
+		if _, err := wt.Commit("Change a file", &CommitOptions{Author: sig, Committer: sig}); err != nil {
+			b.Fatalf("commit: %v", err)
+		}
+	}
+}
