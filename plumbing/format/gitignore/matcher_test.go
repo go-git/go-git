@@ -1,6 +1,21 @@
 package gitignore
 
-func (s *MatcherSuite) TestMatcher_Match() {
+import (
+	"testing"
+
+	"github.com/stretchr/testify/suite"
+)
+
+type PatternMatcherSuite struct {
+	suite.Suite
+}
+
+func TestPatternMatcherSuite(t *testing.T) {
+	t.Parallel()
+	suite.Run(t, new(PatternMatcherSuite))
+}
+
+func (s *PatternMatcherSuite) TestMatcher_Match() {
 	ps := []Pattern{
 		ParsePattern("**/middle/v[uo]l?ano", nil),
 		ParsePattern("!volcano", nil),
@@ -21,7 +36,7 @@ func (s *MatcherSuite) TestMatcher_Match() {
 //	!/foo
 //	/foo/*
 //	!/foo/bar
-func (s *MatcherSuite) TestMatcher_EverythingExceptExample() {
+func (s *PatternMatcherSuite) TestMatcher_EverythingExceptExample() {
 	ps := []Pattern{
 		ParsePattern("/*", nil),
 		ParsePattern("!/foo", nil),
