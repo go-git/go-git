@@ -322,20 +322,16 @@ func diffTreeIsEquals(a, b noder.Hasher) bool {
 // no error is returned. When path is a file, the blob.Hash is returned.
 func (w *Worktree) Add(path string) (plumbing.Hash, error) {
 	// TODO(mcuadros): deprecate in favor of AddWithOption in v6.
-	return w.doAdd(path, make([]gitignore.Pattern, 0), false)
+	return w.doAdd(path, false)
 }
 
-func (w *Worktree) doAddDirectory(cfg *config.Config, idx *index.Index, s Status, directory string, ignorePattern []gitignore.Pattern) (added bool, err error) {
-	if len(ignorePattern) > 0 {
-		m := gitignore.NewMatcher(ignorePattern)
-		matchPath := strings.Split(directory, string(os.PathSeparator))
-		if m.Match(matchPath, true) {
-			// ignore
-			return false, nil
-		}
-	}
-
+func (w *Worktree) doAddDirectory(cfg *config.Config, idx *index.Index, s Status, directory string) (added bool, err error) {
 	directory = filepath.ToSlash(filepath.Clean(directory))
+
+	if e, err := idx.Entry(directory); err == nil && e.Mode == filemode.Submodule {
+		added, _, err = w.doAddFile(cfg, idx, s, directory)
+		return added, err
+	}
 
 	for name := range s {
 		if !isPathInDirectory(name, directory) {
@@ -343,7 +339,7 @@ func (w *Worktree) doAddDirectory(cfg *config.Config, idx *index.Index, s Status
 		}
 
 		var a bool
-		a, _, err = w.doAddFile(cfg, idx, s, name, ignorePattern)
+		a, _, err = w.doAddFile(cfg, idx, s, name)
 		if err != nil {
 			return added, err
 		}
@@ -372,7 +368,7 @@ func (w *Worktree) AddWithOptions(opts *AddOptions) error {
 	}
 
 	if opts.All {
-		_, err := w.doAdd(".", w.Excludes, false)
+		_, err := w.doAdd(".", false)
 		return err
 	}
 
@@ -380,11 +376,11 @@ func (w *Worktree) AddWithOptions(opts *AddOptions) error {
 		return w.AddGlob(opts.Glob)
 	}
 
-	_, err := w.doAdd(opts.Path, make([]gitignore.Pattern, 0), opts.SkipStatus)
+	_, err := w.doAdd(opts.Path, opts.SkipStatus)
 	return err
 }
 
-func (w *Worktree) doAdd(path string, ignorePattern []gitignore.Pattern, skipStatus bool) (plumbing.Hash, error) {
+func (w *Worktree) doAdd(path string, skipStatus bool) (plumbing.Hash, error) {
 	if trace.Performance.Enabled() {
 		start := time.Now()
 		defer func() {
@@ -432,9 +428,9 @@ func (w *Worktree) doAdd(path string, ignorePattern []gitignore.Pattern, skipSta
 	path = filepath.ToSlash(path)
 
 	if err != nil || !fi.IsDir() {
-		added, h, err = w.doAddFile(cfg, idx, s, path, ignorePattern)
+		added, h, err = w.doAddFile(cfg, idx, s, path)
 	} else {
-		added, err = w.doAddDirectory(cfg, idx, s, path, ignorePattern)
+		added, err = w.doAddDirectory(cfg, idx, s, path)
 	}
 
 	if err != nil {
@@ -486,6 +482,7 @@ func (w *Worktree) AddGlob(pattern string) error {
 
 	var saveIndex bool
 	for _, file := range files {
+		file = filepath.ToSlash(file)
 		fi, err := w.filesystem.Lstat(file)
 		if err != nil {
 			return err
@@ -493,9 +490,9 @@ func (w *Worktree) AddGlob(pattern string) error {
 
 		var added bool
 		if fi.IsDir() {
-			added, err = w.doAddDirectory(cfg, idx, s, file, make([]gitignore.Pattern, 0))
+			added, err = w.doAddDirectory(cfg, idx, s, file)
 		} else {
-			added, _, err = w.doAddFile(cfg, idx, s, file, make([]gitignore.Pattern, 0))
+			added, _, err = w.doAddFile(cfg, idx, s, file)
 		}
 
 		if err != nil {
@@ -517,15 +514,37 @@ func (w *Worktree) AddGlob(pattern string) error {
 // doAddFile create a new blob from path and update the index, added is true if
 // the file added is different from the index.
 // if s status is nil will skip the status check and update the index anyway
-func (w *Worktree) doAddFile(cfg *config.Config, idx *index.Index, s Status, path string, ignorePattern []gitignore.Pattern) (added bool, h plumbing.Hash, err error) {
+func (w *Worktree) doAddFile(cfg *config.Config, idx *index.Index, s Status, path string) (added bool, h plumbing.Hash, err error) {
 	if s != nil && s.File(path).Worktree == Unmodified {
 		return false, h, nil
 	}
-	if len(ignorePattern) > 0 {
-		m := gitignore.NewMatcher(ignorePattern)
-		matchPath := strings.Split(path, string(os.PathSeparator))
-		if m.Match(matchPath, true) {
-			// ignore
+	tracked, entryErr := idx.Entry(path)
+	if entryErr != nil && !errors.Is(entryErr, index.ErrEntryNotFound) {
+		return false, h, entryErr
+	}
+
+	if tracked != nil && tracked.Mode == filemode.Submodule {
+		if fi, err := w.filesystem.Lstat(path); err == nil && fi.IsDir() {
+			// A submodule is staged at the commit its repository has checked
+			// out; the entry keeps its mode.
+			submodules, err := w.submodulesWithConfig(cfg)
+			if err != nil {
+				return false, h, err
+			}
+			for _, sm := range submodules {
+				if sm.Config().Path != path {
+					continue
+				}
+				status, err := sm.Status()
+				if err != nil {
+					return false, h, err
+				}
+				if status.Current.IsZero() || status.Current == tracked.Hash {
+					return false, h, nil
+				}
+				tracked.Hash = status.Current
+				return true, status.Current, nil
+			}
 			return false, h, nil
 		}
 	}
