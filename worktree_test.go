@@ -3260,6 +3260,86 @@ func (s *WorktreeSuite) TestStatusFileMode() {
 	})
 }
 
+// TestStatusFileModeFalseIgnoresExecutableBit matches git with
+// core.fileMode=false: a change of only the executable bit, either way, is
+// not a modification, and Add keeps the mode already in the index.
+func (s *WorktreeSuite) TestStatusFileModeFalseIgnoresExecutableBit() {
+	tests := []struct {
+		name          string
+		committed     os.FileMode
+		worktree      os.FileMode
+		expectedIndex filemode.FileMode
+	}{
+		{"gained executable bit", 0o644, 0o755, filemode.Regular},
+		{"lost executable bit", 0o755, 0o644, filemode.Executable},
+		{"executable unchanged", 0o755, 0o755, filemode.Executable},
+	}
+
+	for _, tc := range tests {
+		s.Run(tc.name, func() {
+			t := s.T()
+			fs := memfs.New()
+			r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+			require.NoError(t, err)
+			defer func() { _ = r.Close() }()
+
+			w, err := r.Worktree()
+			require.NoError(t, err)
+
+			require.NoError(t, util.WriteFile(fs, "run.bash", []byte("#!/bin/bash\n"), tc.committed))
+			_, err = w.Add("run.bash")
+			require.NoError(t, err)
+			_, err = w.Commit("Add run.bash", defaultTestCommitOptions())
+			require.NoError(t, err)
+
+			cfg, err := r.Config()
+			require.NoError(t, err)
+			cfg.Core.FileMode = false
+			require.NoError(t, r.SetConfig(cfg))
+
+			require.NoError(t, util.RemoveAll(fs, "run.bash"))
+			require.NoError(t, util.WriteFile(fs, "run.bash", []byte("#!/bin/bash\n"), tc.worktree))
+
+			status, err := w.Status()
+			require.NoError(t, err)
+			assert.Equal(t, "", status.String())
+
+			_, err = w.Add("run.bash")
+			require.NoError(t, err)
+			idx, err := r.Storer.Index()
+			require.NoError(t, err)
+			e, err := idx.Entry("run.bash")
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedIndex, e.Mode)
+		})
+	}
+
+	s.Run("new executable file is added as regular", func() {
+		t := s.T()
+		fs := memfs.New()
+		r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+		require.NoError(t, err)
+		defer func() { _ = r.Close() }()
+
+		cfg, err := r.Config()
+		require.NoError(t, err)
+		cfg.Core.FileMode = false
+		require.NoError(t, r.SetConfig(cfg))
+
+		w, err := r.Worktree()
+		require.NoError(t, err)
+		require.NoError(t, util.WriteFile(fs, "run.bash", []byte("#!/bin/bash\n"), 0o755))
+		_, err = w.Add("run.bash")
+		require.NoError(t, err)
+
+		idx, err := r.Storer.Index()
+		require.NoError(t, err)
+		e, err := idx.Entry("run.bash")
+		require.NoError(t, err)
+		assert.Equal(t, filemode.Regular, e.Mode)
+	})
+}
+
 func (s *WorktreeSuite) TestSubmodule() {
 	fs, err := fixtures.ByTag("submodule").One().Worktree()
 	s.Require().NoError(err)
