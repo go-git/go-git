@@ -7,18 +7,12 @@ import (
 
 	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/memfs"
+	"github.com/go-git/go-billy/v6/util"
 	"github.com/stretchr/testify/suite"
 )
 
 type MatcherSuite struct {
 	suite.Suite
-	GFS  billy.Filesystem // git repository root
-	RFS  billy.Filesystem // root that contains user home
-	MCFS billy.Filesystem // root that contains user home, but missing ~/.gitattributes
-	MEFS billy.Filesystem // root that contains user home, but missing attributesfile entry
-	MIFS billy.Filesystem // root that contains user home, but missing .gitattributes
-
-	SFS billy.Filesystem // root that contains /etc/gitattributes
 }
 
 func TestMatcherSuite(t *testing.T) {
@@ -26,125 +20,29 @@ func TestMatcherSuite(t *testing.T) {
 	suite.Run(t, new(MatcherSuite))
 }
 
-func (s *MatcherSuite) SetupTest() {
+const globalAttributes = "# IntelliJ\n.idea/** text\n*.iml -text\n"
+
+func (s *MatcherSuite) globalPaths(fs billy.Filesystem) (config, attributes string) {
+	s.T().Helper()
 	home, err := os.UserHomeDir()
-	s.NoError(err)
+	s.Require().NoError(err)
+	return fs.Join(home, gitconfigFile), fs.Join(home, ".gitattributes_global")
+}
 
-	gitAttributesGlobal := func(fs billy.Filesystem, filename string) {
-		f, err := fs.Create(filename)
-		s.NoError(err)
-		_, err = f.Write([]byte("# IntelliJ\n"))
-		s.NoError(err)
-		_, err = f.Write([]byte(".idea/** text\n"))
-		s.NoError(err)
-		_, err = f.Write([]byte("*.iml -text\n"))
-		s.NoError(err)
-		err = f.Close()
-		s.NoError(err)
-	}
-
-	// setup generic git repository root
-	fs := memfs.New()
-	f, err := fs.Create(".gitattributes")
-	s.NoError(err)
-	_, err = f.Write([]byte("vendor/g*/** foo=bar\n"))
-	s.NoError(err)
-	err = f.Close()
-	s.NoError(err)
-
-	err = fs.MkdirAll("vendor", os.ModePerm)
-	s.NoError(err)
-	f, err = fs.Create("vendor/.gitattributes")
-	s.NoError(err)
-	_, err = f.Write([]byte("github.com/** -foo\n"))
-	s.NoError(err)
-	err = f.Close()
-	s.NoError(err)
-
-	fs.MkdirAll("another", os.ModePerm)
-	fs.MkdirAll("vendor/github.com", os.ModePerm)
-	fs.MkdirAll("vendor/gopkg.in", os.ModePerm)
-
-	gitAttributesGlobal(fs, fs.Join(home, ".gitattributes_global"))
-
-	s.GFS = fs
-
-	fs = memfs.New()
-	err = fs.MkdirAll(home, os.ModePerm)
-	s.NoError(err)
-
-	f, err = fs.Create(fs.Join(home, gitconfigFile))
-	s.NoError(err)
-	_, err = f.Write([]byte("[core]\n"))
-	s.NoError(err)
-	_, err = f.Write([]byte("	attributesfile = " + strconv.Quote(fs.Join(home, ".gitattributes_global")) + "\n"))
-	s.NoError(err)
-	err = f.Close()
-	s.NoError(err)
-
-	gitAttributesGlobal(fs, fs.Join(home, ".gitattributes_global"))
-
-	s.RFS = fs
-
-	// root that contains user home, but missing ~/.gitconfig
-	fs = memfs.New()
-	gitAttributesGlobal(fs, fs.Join(home, ".gitattributes_global"))
-
-	s.MCFS = fs
-
-	// setup root that contains user home, but missing attributesfile entry
-	fs = memfs.New()
-	err = fs.MkdirAll(home, os.ModePerm)
-	s.NoError(err)
-
-	f, err = fs.Create(fs.Join(home, gitconfigFile))
-	s.NoError(err)
-	_, err = f.Write([]byte("[core]\n"))
-	s.NoError(err)
-	err = f.Close()
-	s.NoError(err)
-
-	gitAttributesGlobal(fs, fs.Join(home, ".gitattributes_global"))
-
-	s.MEFS = fs
-
-	// setup root that contains user home, but missing .gitattributes
-	fs = memfs.New()
-	err = fs.MkdirAll(home, os.ModePerm)
-	s.NoError(err)
-
-	f, err = fs.Create(fs.Join(home, gitconfigFile))
-	s.NoError(err)
-	_, err = f.Write([]byte("[core]\n"))
-	s.NoError(err)
-	_, err = f.Write([]byte("	attributesfile = " + strconv.Quote(fs.Join(home, ".gitattributes_global")) + "\n"))
-	s.NoError(err)
-	err = f.Close()
-	s.NoError(err)
-
-	s.MIFS = fs
-
-	// setup root that contains user home
-	fs = memfs.New()
-	err = fs.MkdirAll("etc", os.ModePerm)
-	s.NoError(err)
-
-	f, err = fs.Create(systemFile)
-	s.NoError(err)
-	_, err = f.Write([]byte("[core]\n"))
-	s.NoError(err)
-	_, err = f.Write([]byte("	attributesfile = /etc/gitattributes_global\n"))
-	s.NoError(err)
-	err = f.Close()
-	s.NoError(err)
-
-	gitAttributesGlobal(fs, "/etc/gitattributes_global")
-
-	s.SFS = fs
+func (s *MatcherSuite) writeFile(fs billy.Filesystem, path, content string) {
+	s.T().Helper()
+	s.Require().NoError(util.WriteFile(fs, path, []byte(content), 0o644))
 }
 
 func (s *MatcherSuite) TestDir_ReadPatterns() {
-	ps, err := ReadPatterns(s.GFS, nil)
+	fs := memfs.New()
+	s.writeFile(fs, ".gitattributes", "vendor/g*/** foo=bar\n")
+	s.writeFile(fs, "vendor/.gitattributes", "github.com/** -foo\n")
+	s.Require().NoError(fs.MkdirAll("another", os.ModePerm))
+	s.Require().NoError(fs.MkdirAll("vendor/github.com", os.ModePerm))
+	s.Require().NoError(fs.MkdirAll("vendor/gopkg.in", os.ModePerm))
+
+	ps, err := ReadPatterns(fs, nil)
 	s.NoError(err)
 	s.Len(ps, 2)
 
@@ -157,7 +55,12 @@ func (s *MatcherSuite) TestDir_ReadPatterns() {
 }
 
 func (s *MatcherSuite) TestDir_LoadGlobalPatterns() {
-	ps, err := LoadGlobalPatterns(s.RFS)
+	fs := memfs.New()
+	config, attributes := s.globalPaths(fs)
+	s.writeFile(fs, config, "[core]\n\tattributesfile = "+strconv.Quote(attributes)+"\n")
+	s.writeFile(fs, attributes, globalAttributes)
+
+	ps, err := LoadGlobalPatterns(fs)
 	s.NoError(err)
 	s.Len(ps, 2)
 
@@ -171,25 +74,42 @@ func (s *MatcherSuite) TestDir_LoadGlobalPatterns() {
 }
 
 func (s *MatcherSuite) TestDir_LoadGlobalPatternsMissingGitconfig() {
-	ps, err := LoadGlobalPatterns(s.MCFS)
+	fs := memfs.New()
+	_, attributes := s.globalPaths(fs)
+	s.writeFile(fs, attributes, globalAttributes)
+
+	ps, err := LoadGlobalPatterns(fs)
 	s.NoError(err)
 	s.Len(ps, 0)
 }
 
 func (s *MatcherSuite) TestDir_LoadGlobalPatternsMissingAttributesfile() {
-	ps, err := LoadGlobalPatterns(s.MEFS)
+	fs := memfs.New()
+	config, attributes := s.globalPaths(fs)
+	s.writeFile(fs, config, "[core]\n")
+	s.writeFile(fs, attributes, globalAttributes)
+
+	ps, err := LoadGlobalPatterns(fs)
 	s.NoError(err)
 	s.Len(ps, 0)
 }
 
 func (s *MatcherSuite) TestDir_LoadGlobalPatternsMissingGitattributes() {
-	ps, err := LoadGlobalPatterns(s.MIFS)
+	fs := memfs.New()
+	config, attributes := s.globalPaths(fs)
+	s.writeFile(fs, config, "[core]\n\tattributesfile = "+strconv.Quote(attributes)+"\n")
+
+	ps, err := LoadGlobalPatterns(fs)
 	s.NoError(err)
 	s.Len(ps, 0)
 }
 
 func (s *MatcherSuite) TestDir_LoadSystemPatterns() {
-	ps, err := LoadSystemPatterns(s.SFS)
+	fs := memfs.New()
+	s.writeFile(fs, systemFile, "[core]\n\tattributesfile = /etc/gitattributes_global\n")
+	s.writeFile(fs, "/etc/gitattributes_global", globalAttributes)
+
+	ps, err := LoadSystemPatterns(fs)
 	s.NoError(err)
 	s.Len(ps, 2)
 
