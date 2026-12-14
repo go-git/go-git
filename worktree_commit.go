@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -70,7 +71,9 @@ func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error
 	}
 
 	// First handle the case of the first commit in the repository being empty.
-	if len(opts.Parents) == 0 && len(idx.Entries) == 0 && !opts.AllowEmptyCommits {
+	// Intent-to-add entries are not committed, so they do not count.
+	if len(opts.Parents) == 0 && !opts.AllowEmptyCommits &&
+		!slices.ContainsFunc(idx.Entries, func(e *index.Entry) bool { return !e.IntentToAdd }) {
 		return plumbing.ZeroHash, ErrEmptyCommit
 	}
 
@@ -120,6 +123,7 @@ func (w *Worktree) autoAddModifiedAndDeleted() error {
 	if err != nil {
 		return err
 	}
+	markIntentToAdd(idx, s)
 
 	for path, fs := range s {
 		if fs.Worktree != Modified && fs.Worktree != Deleted {
@@ -231,6 +235,12 @@ func (h *buildTreeHelper) commitIndexEntry(e *index.Entry) error {
 	// behavior of #1773 was to accept the entry but never reach a
 	// healthy tree. Skip them here so the resulting tree is well-formed.
 	if e.Hash.IsZero() {
+		return nil
+	}
+
+	// "git add -N" entries only record that the path will be added later.
+	// Git leaves them out of the tree, it does not commit an empty blob.
+	if e.IntentToAdd {
 		return nil
 	}
 
