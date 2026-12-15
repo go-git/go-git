@@ -5,6 +5,11 @@ import (
 	"sync"
 )
 
+// maxBytesBufferCap is the largest buffer capacity kept in the bytesBuffer
+// pool, matching the 64 KiB cap used by the Go standard library (see
+// https://go.dev/issue/23199).
+const maxBytesBufferCap = 64 << 10
+
 var (
 	size = 32 * 1024
 
@@ -57,10 +62,13 @@ func GetBytesBuffer() *bytes.Buffer {
 	return buf
 }
 
-// PutBytesBuffer puts buf back into its sync.Pool.
+// PutBytesBuffer puts buf back into its sync.Pool. Buffers whose capacity
+// exceeds maxBytesBufferCap are discarded so occasional large objects do not
+// retain oversized backing arrays in the pool.
 func PutBytesBuffer(buf *bytes.Buffer) {
-	if buf == nil {
+	if buf == nil || buf.Cap() > maxBytesBufferCap {
 		return
 	}
+	buf.Reset()
 	bytesBuffer.Put(buf)
 }
