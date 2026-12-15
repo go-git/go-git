@@ -11,6 +11,7 @@ import (
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/reference"
 	"github.com/go-git/go-git/v6/internal/repository"
+	xtransport "github.com/go-git/go-git/v6/internal/transport"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/client"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
@@ -180,9 +181,36 @@ func (r *Remote) sendPack(ctx context.Context, sess transport.Session, remoteRef
 	}
 
 	// TODO: support delete-refs
-	caps := sess.Capabilities() // server capabilities
-	if isDelete && !caps.Supports(capability.DeleteRefs) {
-		return ErrDeleteRefNotSupported
+	var caps capability.List // server capabilities
+	if c := sess.Capabilities(); c != nil {
+		caps = *c
+	}
+
+	haves, err := referencesToHashes(remoteRefs)
+	if err != nil {
+		return err
+	}
+
+	// `git push` to a server that cannot store the local object format
+	// prints the hash algorithm error even when there is nothing to push or
+	// the update would be rejected, so the server is checked before the refs
+	// are compared. The exception is a remote that advertises no refs when
+	// no refspec matched anything: that is only known once the commands are
+	// built, and Push returns NoErrAlreadyUpToDate there without checking.
+	checkServer := func() error {
+		if _, err := xtransport.PushObjectFormat(r.s, caps); err != nil {
+			return err
+		}
+		if isDelete && !caps.Supports(capability.DeleteRefs) {
+			return ErrDeleteRefNotSupported
+		}
+		return nil
+	}
+	remoteHasNoRefs := len(haves) == 0
+	if !remoteHasNoRefs {
+		if err := checkServer(); err != nil {
+			return err
+		}
 	}
 
 	if o.Force {
@@ -238,15 +266,20 @@ func (r *Remote) sendPack(ctx context.Context, sess transport.Session, remoteRef
 		}
 	}
 
+	if remoteHasNoRefs {
+		if len(cmds) == 0 && !isDelete {
+			return NoErrAlreadyUpToDate
+		}
+		if err := checkServer(); err != nil {
+			return err
+		}
+	}
+
 	if len(cmds) == 0 {
 		return NoErrAlreadyUpToDate
 	}
 
 	objects := objectsToPush(cmds)
-	haves, err := referencesToHashes(remoteRefs)
-	if err != nil {
-		return err
-	}
 
 	stop, err := r.s.Shallow()
 	if err != nil {
