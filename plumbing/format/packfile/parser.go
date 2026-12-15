@@ -450,14 +450,15 @@ func (p *Parser) resolveEntry(
 				ready = append(ready, child)
 			}
 
+			if err := checkDeltaChainDepth(child); err != nil {
+				return ready, err
+			}
+
 			// A child resolved ahead of obj is already hashed and stored.
 			if child.SHA1 != plumbing.ZeroHash {
 				continue
 			}
 
-			if err := checkDeltaChainDepth(child); err != nil {
-				return ready, err
-			}
 			// Even though we are discarding the output, we still need to read it to
 			// so that the scanner can advance to the next object, and the SHA1 can be
 			// calculated.
@@ -485,12 +486,24 @@ func (p *Parser) awaitsBase(o *objectInfo) bool {
 		root = root.Parent
 	}
 
-	// The type of an external base is set once it is read from the storage.
+	// The type of an external base is known once it is read from the storage.
 	if !root.ExternalRef || root.Type != plumbing.AnyObject {
 		return false
 	}
 
-	return p.storage == nil || p.storage.HasEncodedObject(root.SHA1) != nil
+	if p.storage == nil {
+		return true
+	}
+
+	// Look the base up the way get reads it, as a storage may be able to
+	// read objects that HasEncodedObject does not report.
+	base, err := p.storage.EncodedObject(plumbing.AnyObject, root.SHA1)
+	if err != nil {
+		return true
+	}
+
+	root.Type = base.Type()
+	return false
 }
 
 func checkDeltaChainDepth(o *objectInfo) error {

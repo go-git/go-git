@@ -136,23 +136,82 @@ func TestParserResolvesThinPackRefDeltaWrittenBeforeItsBase(t *testing.T) {
 	}
 	pack := buildTestPack(t, ref(2), ref(1))
 
+	t.Run("base in storage", func(t *testing.T) {
+		t.Parallel()
+
+		storage := memory.NewStorage()
+		storeBlob(t, storage, blobs[0])
+
+		parser, err := NewParserWithStorage(NewScanner(bytes.NewReader(pack)), storage)
+		require.NoError(t, err)
+
+		_, err = parser.Parse()
+		require.NoError(t, err)
+		requireBlobs(t, storage, blobs)
+	})
+
+	// The filesystem storage reads objects from alternates, but does not
+	// report them through HasEncodedObject.
+	t.Run("base only reachable by reading it", func(t *testing.T) {
+		t.Parallel()
+
+		storage := memory.NewStorage()
+		storeBlob(t, storage, blobs[0])
+
+		parser, err := NewParserWithStorage(NewScanner(bytes.NewReader(pack)), readOnlyLookupStorage{storage})
+		require.NoError(t, err)
+
+		_, err = parser.Parse()
+		require.NoError(t, err)
+		requireBlobs(t, storage, blobs)
+	})
+}
+
+type readOnlyLookupStorage struct {
+	*memory.Storage
+}
+
+func (readOnlyLookupStorage) HasEncodedObject(plumbing.Hash) error {
+	return plumbing.ErrObjectNotFound
+}
+
+// A REF delta resolved against a copy of its base in the storage joins the
+// chain of the pack entry that later resolves to the same object.
+func TestParserRejectsDeepDeltaChainJoinedThroughStorage(t *testing.T) {
+	t.Parallel()
+
+	chain := linearDeltaChain(maxDeltaChainDepth)
+	last := []byte{maxDeltaChainDepth & 0xff, maxDeltaChainDepth >> 8}
+	extra := testPackObject{
+		typ:       plumbing.REFDeltaObject,
+		content:   buildDelta(2, 2, insertOp([]byte("zz"))),
+		reference: plumbing.ComputeHash(plumbing.BlobObject, last),
+	}
+	pack := buildTestPack(t, append([]testPackObject{extra}, chain...)...)
+
 	storage := memory.NewStorage()
-	base := storage.NewEncodedObject()
-	base.SetType(plumbing.BlobObject)
-	w, err := base.Writer()
-	require.NoError(t, err)
-	_, err = w.Write(blobs[0])
-	require.NoError(t, err)
-	require.NoError(t, w.Close())
-	_, err = storage.SetEncodedObject(base)
-	require.NoError(t, err)
+	storeBlob(t, storage, last)
 
 	parser, err := NewParserWithStorage(NewScanner(bytes.NewReader(pack)), storage)
 	require.NoError(t, err)
 
 	_, err = parser.Parse()
+	require.ErrorIs(t, err, ErrMalformedPackFile)
+	require.ErrorContains(t, err, "delta chain depth")
+}
+
+func storeBlob(t *testing.T, storage *memory.Storage, content []byte) {
+	t.Helper()
+
+	obj := storage.NewEncodedObject()
+	obj.SetType(plumbing.BlobObject)
+	w, err := obj.Writer()
 	require.NoError(t, err)
-	requireBlobs(t, storage, blobs)
+	_, err = w.Write(content)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	_, err = storage.SetEncodedObject(obj)
+	require.NoError(t, err)
 }
 
 func requireBlobs(t *testing.T, storage *memory.Storage, blobs [][]byte) {
@@ -191,6 +250,10 @@ func (*hashRecorder) OnFooter(plumbing.Hash) error { return nil }
 func buildLinearDeltaChainPack(t *testing.T, deltaCount int) []byte {
 	t.Helper()
 
+	return buildTestPack(t, linearDeltaChain(deltaCount)...)
+}
+
+func linearDeltaChain(deltaCount int) []testPackObject {
 	objects := make([]testPackObject, 0, deltaCount+1)
 	objects = append(objects, testPackObject{
 		typ:     plumbing.BlobObject,
@@ -205,7 +268,7 @@ func buildLinearDeltaChainPack(t *testing.T, deltaCount int) []byte {
 			offsetDeltaDistance: -1,
 		})
 	}
-	return buildTestPack(t, objects...)
+	return objects
 }
 
 type testPackObject struct {
