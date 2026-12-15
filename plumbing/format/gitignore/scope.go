@@ -25,7 +25,6 @@ import (
 type Scope struct {
 	// patterns is ancestors-then-own, in ascending order of priority.
 	patterns []Pattern
-	matcher  Matcher
 	// excluded reports whether this directory, or an ancestor of it, matched
 	// an exclude rule.
 	excluded bool
@@ -41,7 +40,7 @@ func NewScope(base []Pattern) *Scope {
 	// every Scope derived from it, including concurrently. Descend already
 	// copies, so this is the only place the caller's memory could be shared.
 	base = slices.Clone(base)
-	return &Scope{patterns: base, matcher: NewMatcher(base)}
+	return &Scope{patterns: base}
 }
 
 // Descend returns the Scope for the subdirectory of s at dir. dir is the full
@@ -56,10 +55,10 @@ func NewScope(base []Pattern) *Scope {
 // when the subdirectory has no ignore file, which callers already know from
 // the directory listing they hold.
 func (s *Scope) Descend(dir []string, readOwn func() ([]Pattern, error)) (*Scope, error) {
-	if s.excluded || s.matches(dir, true) {
+	if s.excluded || matchesItself(s.patterns, dir, true) {
 		// Nothing below an excluded directory can change an outcome, so the
 		// pattern set is frozen here and readOwn is never called.
-		return &Scope{patterns: s.patterns, matcher: s.matcher, excluded: true}, nil
+		return &Scope{patterns: s.patterns, excluded: true}, nil
 	}
 
 	if readOwn == nil {
@@ -75,7 +74,7 @@ func (s *Scope) Descend(dir []string, readOwn func() ([]Pattern, error)) (*Scope
 	}
 
 	patterns := slices.Concat(s.patterns, own)
-	return &Scope{patterns: patterns, matcher: NewMatcher(patterns)}, nil
+	return &Scope{patterns: patterns}, nil
 }
 
 // Excluded reports whether the directory this Scope belongs to, or an ancestor
@@ -88,27 +87,19 @@ func (s *Scope) Excluded() bool {
 // ordered sequence of the components of a complete path from the root of the
 // walk, and isDir reports whether its final component is a directory.
 //
-// Unlike a Matcher built from a flat pattern list, Match honours excluded
-// ancestors: below an excluded directory it reports true without consulting
-// any pattern, so a negation there cannot re-include the entry.
+// Below an excluded directory, Match returns true without consulting the
+// patterns, so a negation there cannot re-include the entry.
 func (s *Scope) Match(path []string, isDir bool) bool {
 	if s.excluded {
 		return true
 	}
-	return s.matches(path, isDir)
+	return matchesItself(s.patterns, path, isDir)
 }
 
 // Patterns returns the patterns in effect, ancestors first. The result must
 // not be modified.
 func (s *Scope) Patterns() []Pattern {
 	return s.patterns
-}
-
-func (s *Scope) matches(path []string, isDir bool) bool {
-	if s.matcher == nil {
-		return false
-	}
-	return s.matcher.Match(path, isDir)
 }
 
 // DirPatterns returns the patterns declared by the .gitignore of a single
