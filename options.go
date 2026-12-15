@@ -246,6 +246,11 @@ type FetchOptions struct {
 	// Filter requests that the server to send only a subset of the objects.
 	// See https://git-scm.com/docs/git-clone#Documentation/git-clone.txt-code--filterltfilter-specgtcode
 	Filter packp.Filter
+
+	// adoptEmptyRemoteObjectFormat makes a fetch from an empty remote take
+	// the object format the remote advertises. It is set by clones that
+	// accept an empty remote, the only fetch that may still pick a format.
+	adoptEmptyRemoteObjectFormat bool
 }
 
 // Validate validates the fields and sets the default values.

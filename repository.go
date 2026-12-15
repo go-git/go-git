@@ -205,8 +205,7 @@ func initStorer(s storer.Storer) error {
 
 func (r *Repository) setWorktreeAndStoragePaths() error {
 	if r.wt == nil {
-		_ = r.setIsBare(true)
-		return nil
+		return r.setIsBare(true)
 	}
 
 	type fsBased interface {
@@ -1168,11 +1167,20 @@ func (r *Repository) clone(ctx context.Context, o *CloneOptions) error {
 		Tags:          o.Tags,
 		RemoteName:    o.RemoteName,
 		Filter:        o.Filter,
+
+		adoptEmptyRemoteObjectFormat: o.AllowEmptyRepo,
 	}, o.ReferenceName)
 
-	hr, err1 := r.Storer.Reference(plumbing.HEAD)
-	if err1 == nil && hr.Target() == plumbing.Invalid {
-		_ = r.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.Master))
+	hr, headErr := r.Storer.Reference(plumbing.HEAD)
+	if headErr == nil && hr.Target() == plumbing.Invalid {
+		headErr = r.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.Master))
+	}
+
+	// A clone that is about to be reported as usable must not keep the
+	// placeholder HEAD. Any other fetch error takes precedence.
+	accepted := err == nil || (o.AllowEmptyRepo && errors.Is(err, transport.ErrEmptyRemoteRepository))
+	if accepted && headErr != nil {
+		return headErr
 	}
 
 	if err != nil {
