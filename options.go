@@ -99,10 +99,6 @@ type CloneOptions struct {
 	// will not return an error. The resulting repository will be initialized
 	// with the remote configured but no commits.
 	AllowEmptyRepo bool
-
-	// worktree defines the worktree filesystem for non-bare clone operations.
-	// This is only used internally due to partial inits.
-	worktree billy.Filesystem
 }
 
 // MergeOptions describes how a merge should be performed.

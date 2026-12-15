@@ -323,7 +323,7 @@ func CloneContext(
 	if o == nil {
 		o = &CloneOptions{}
 	}
-	o.worktree = worktree
+	r.wt = worktree
 
 	return r, r.clone(ctx, o)
 }
@@ -1114,13 +1114,6 @@ func (r *Repository) clone(ctx context.Context, o *CloneOptions) error {
 
 	if err := o.Validate(); err != nil {
 		return err
-	}
-
-	// PlainClone and Clone have two different execution paths, the former
-	// populates r.wt, while the latter doesn't. A refactoring is in order to
-	// better align both approaches.
-	if r.wt == nil {
-		r.wt = o.worktree
 	}
 
 	c := &config.RemoteConfig{

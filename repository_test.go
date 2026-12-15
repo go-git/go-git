@@ -842,6 +842,32 @@ func TestClone_RejectedEmptyRemoteKeepsStorerObjectFormat(t *testing.T) {
 	}
 }
 
+func TestPlainClone_ReusedCloneOptionsDoNotCarryWorktree(t *testing.T) {
+	t.Parallel()
+
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	remoteRepo, err := PlainInit(remote, true)
+	require.NoError(t, err)
+	require.NoError(t, remoteRepo.Close())
+
+	opts := &CloneOptions{URL: remote, AllowEmptyRepo: true}
+
+	earlierWorktree := t.TempDir()
+	_, err = Clone(memory.NewStorage(), osfs.New(earlierWorktree), opts)
+	require.ErrorIs(t, err, transport.ErrEmptyRemoteRepository)
+
+	opts.Bare = true
+	bare, err := PlainClone(filepath.Join(t.TempDir(), "clone.git"), opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = bare.Close() })
+
+	assert.NoFileExists(t, filepath.Join(earlierWorktree, GitDirName))
+
+	cfg, err := bare.Config()
+	require.NoError(t, err)
+	assert.True(t, cfg.Core.IsBare)
+}
+
 // emptyRemoteTransport answers every ref discovery as an empty remote.
 type emptyRemoteTransport struct {
 	caps        *capability.List
