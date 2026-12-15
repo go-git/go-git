@@ -27,8 +27,8 @@ var ErrFunnyRefname = errors.New("funny refname")
 
 // ErrObjectFormatMismatch is returned when a request uses an object format
 // other than the repository's, either in its object-format capability or in
-// the length of an object id it sends.
-var ErrObjectFormatMismatch = errors.New("object format mismatch")
+// the length of an object id it sends. It is config.ErrObjectFormatMismatch.
+var ErrObjectFormatMismatch = config.ErrObjectFormatMismatch
 
 // ErrDuplicateRefname is reported for every command of a push whose command
 // list updates one reference more than once.

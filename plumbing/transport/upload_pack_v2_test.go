@@ -369,6 +369,10 @@ func TestUploadPackV2ObjectFormat(t *testing.T) {
 		{name: "valueless object-format", repoFormat: formatcfg.SHA1, headers: []string{"object-format"}, wantErr: "object-format requires a value"},
 		{name: "empty object-format", repoFormat: formatcfg.SHA1, headers: []string{"object-format="}, wantErr: `object format "" is not supported`},
 		{name: "unknown object format", repoFormat: formatcfg.SHA1, headers: []string{"object-format=md5"}, wantErr: `object format "md5" is not supported`},
+		{name: "unknown object format before a matching one", repoFormat: formatcfg.SHA256, headers: []string{"object-format=md5", "object-format=sha256"}, wantErr: `object format "md5" is not supported`},
+		{name: "unknown object format after a matching one", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha256", "object-format=md5"}, wantErr: `object format "md5" is not supported`},
+		{name: "valueless object-format before a matching one", repoFormat: formatcfg.SHA256, headers: []string{"object-format", "object-format=sha256"}, wantErr: "object-format requires a value"},
+		{name: "valueless object-format after a matching one", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha256", "object-format"}, wantErr: "object-format requires a value"},
 		{name: "two formats on one object-format line", repoFormat: formatcfg.SHA256, headers: []string{"object-format=sha1 sha256"}, wantErr: `object format "sha1 sha256" is not supported`},
 	}
 

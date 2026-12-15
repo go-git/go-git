@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 )
@@ -151,6 +152,9 @@ func (req *UpdateRequests) Decode(r io.Reader) error {
 	}
 
 	// Extract and decode capabilities (everything after the null byte)
+	if err := checkFirstObjectFormat(after); err != nil {
+		return err
+	}
 	capability.DecodeList(after, &req.Capabilities)
 
 	// Extract the command (everything before the null byte)
@@ -186,6 +190,23 @@ func (req *UpdateRequests) Decode(r io.Reader) error {
 	}
 
 	return validateUpdateRequests(req)
+}
+
+// checkFirstObjectFormat refuses a capability list whose first object-format
+// has no value. receive-pack reads only the first object-format, so a later
+// one, with a value or without, does not matter.
+func checkFirstObjectFormat(caps []byte) error {
+	for c := range bytes.SplitSeq(bytes.TrimSpace(caps), []byte{' '}) {
+		key, _, hasValue := bytes.Cut(c, []byte{'='})
+		if string(key) != capability.ObjectFormat {
+			continue
+		}
+		if !hasValue {
+			return fmt.Errorf("%w: object-format requires a value", config.ErrObjectFormatMismatch)
+		}
+		return nil
+	}
+	return nil
 }
 
 // parseCommand preserves the complete reference name after the two object IDs.

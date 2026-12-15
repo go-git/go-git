@@ -1660,14 +1660,14 @@ func TestReceivePackObjectFormat(t *testing.T) {
 			repoFormat:   formatcfg.SHA256,
 			clientFormat: []string{"sha256"},
 			cmd:          &packp.Command{Name: ref, Old: sha256Old, New: plumbing.ZeroHash},
-			wantErr:      "sha1 id for refs/heads/main in a sha256 repository",
+			wantErr:      `sha1 id for "refs/heads/main" in a sha256 repository`,
 		},
 		{
 			name:         "sha256 repository refuses sha1 old id",
 			repoFormat:   formatcfg.SHA256,
 			clientFormat: []string{"sha256"},
 			cmd:          &packp.Command{Name: ref, Old: sha1Old, New: plumbing.ZeroID(formatcfg.SHA256)},
-			wantErr:      "sha1 id for refs/heads/main in a sha256 repository",
+			wantErr:      `sha1 id for "refs/heads/main" in a sha256 repository`,
 		},
 		{
 			name:         "sha1 repository refuses sha256 client",
@@ -1680,7 +1680,7 @@ func TestReceivePackObjectFormat(t *testing.T) {
 			name:       "sha1 repository refuses sha256 ids",
 			repoFormat: formatcfg.SHA1,
 			cmd:        &packp.Command{Name: ref, Old: sha256Old, New: plumbing.ZeroID(formatcfg.SHA256)},
-			wantErr:    "sha256 id for refs/heads/main in a sha1 repository",
+			wantErr:    `sha256 id for "refs/heads/main" in a sha1 repository`,
 		},
 	}
 
@@ -1719,13 +1719,94 @@ func TestReceivePackObjectFormat(t *testing.T) {
 				assert.ErrorIs(t, refErr, plumbing.ErrReferenceNotFound)
 				return
 			}
-			require.ErrorIs(t, err, ErrObjectFormatMismatch)
+			require.ErrorIs(t, err, formatcfg.ErrObjectFormatMismatch)
 			require.ErrorContains(t, err, tc.wantErr)
 			assert.Empty(t, out.String())
 			require.NoError(t, refErr)
 			assert.Equal(t, current, got.Hash())
 		})
 	}
+}
+
+func TestReceivePackObjectFormatFirstDeclaration(t *testing.T) {
+	t.Parallel()
+
+	ref := plumbing.ReferenceName("refs/heads/main")
+	old := plumbing.NewHash(strings.Repeat("01", 32))
+
+	tests := []struct {
+		name    string
+		caps    string
+		wantErr string
+	}{
+		{name: "valueless after a value", caps: "report-status object-format=sha256 object-format"},
+		{name: "valueless before a value", caps: "report-status object-format object-format=sha256", wantErr: "object-format requires a value"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			st := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+			require.NoError(t, st.SetReference(plumbing.NewHashReference(ref, old)))
+
+			var body bytes.Buffer
+			_, err := pktline.Writef(&body, "%s %s %s\x00%s", old, plumbing.ZeroID(formatcfg.SHA256), ref, tc.caps)
+			require.NoError(t, err)
+			require.NoError(t, pktline.WriteFlush(&body))
+
+			var out bytes.Buffer
+			err = ReceivePack(
+				context.Background(),
+				st,
+				io.NopCloser(&body),
+				ioutil.WriteNopCloser(&out),
+				&ReceivePackRequest{StatelessRPC: true},
+			)
+
+			got, refErr := st.Reference(ref)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				assert.Contains(t, out.String(), "ok refs/heads/main")
+				assert.ErrorIs(t, refErr, plumbing.ErrReferenceNotFound)
+				return
+			}
+			require.ErrorIs(t, err, ErrObjectFormatMismatch)
+			require.ErrorContains(t, err, tc.wantErr)
+			assert.Empty(t, out.String())
+			require.NoError(t, refErr)
+			assert.Equal(t, old, got.Hash())
+		})
+	}
+}
+
+func TestReceivePackObjectFormatErrorQuotesRefname(t *testing.T) {
+	t.Parallel()
+
+	st := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	caps := capability.List{}
+	caps.Set(capability.ObjectFormat, "sha256")
+	var body bytes.Buffer
+	require.NoError(t, (&packp.UpdateRequests{
+		Capabilities: caps,
+		Commands: []*packp.Command{{
+			Name: "refs/heads/a\nforged log line",
+			Old:  plumbing.ZeroHash,
+			New:  plumbing.NewHash(receivePackTestHash),
+		}},
+	}).Encode(&body))
+
+	err := ReceivePack(
+		context.Background(),
+		st,
+		io.NopCloser(&body),
+		ioutil.WriteNopCloser(io.Discard),
+		&ReceivePackRequest{StatelessRPC: true},
+	)
+
+	require.ErrorIs(t, err, ErrObjectFormatMismatch)
+	assert.NotContains(t, err.Error(), "\n")
+	assert.Contains(t, err.Error(), `"refs/heads/a\nforged log line"`)
 }
 
 func TestReceivePackShallowOnlyRequestToSHA256Repository(t *testing.T) {

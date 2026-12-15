@@ -1619,19 +1619,13 @@ func peelToCommit(st storage.Storer, h plumbing.Hash) (*object.Commit, bool) {
 
 // checkCommandObjectFormat refuses a v2 command whose object-format differs
 // from the repository's. A client that sends none uses SHA-1, as
-// gitprotocol-v2(5) specifies. Git's serve.c applies each object-format line
-// in turn, so the last value wins.
+// gitprotocol-v2(5) specifies. The decoder has already refused any
+// object-format line without a supported value. Git applies each
+// line in turn, so the last value wins.
 func checkCommandObjectFormat(caps capability.List, repo formatcfg.ObjectFormat) error {
 	client := formatcfg.SHA1
-	if caps.Supports(capability.ObjectFormat) {
-		v := caps.Get(capability.ObjectFormat)
-		if len(v) == 0 {
-			return fmt.Errorf("%w: object-format requires a value", ErrObjectFormatMismatch)
-		}
+	if v := caps.Get(capability.ObjectFormat); len(v) > 0 {
 		client = formatcfg.ObjectFormat(v[len(v)-1])
-		if client != formatcfg.SHA1 && client != formatcfg.SHA256 {
-			return fmt.Errorf("%w: object format %q is not supported", ErrObjectFormatMismatch, client)
-		}
 	}
 	if client != repo {
 		return fmt.Errorf("%w: client %q, repository %q", ErrObjectFormatMismatch, client, repo)

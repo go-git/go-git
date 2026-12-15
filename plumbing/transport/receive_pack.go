@@ -609,12 +609,9 @@ func checkUpdateRequestsFormat(st storage.Storer, req *packp.UpdateRequests) err
 		return err
 	}
 
+	// The decoder refuses a first object-format without a value.
 	client := formatcfg.SHA1
-	if req.Capabilities.Supports(capability.ObjectFormat) {
-		v := req.Capabilities.Get(capability.ObjectFormat)
-		if len(v) == 0 {
-			return fmt.Errorf("%w: object-format requires a value", ErrObjectFormatMismatch)
-		}
+	if v := req.Capabilities.Get(capability.ObjectFormat); len(v) > 0 {
 		client = formatcfg.ObjectFormat(v[0])
 	}
 	if client != repo {
@@ -624,7 +621,7 @@ func checkUpdateRequestsFormat(st storage.Storer, req *packp.UpdateRequests) err
 	for _, cmd := range req.Commands {
 		for _, id := range []plumbing.ObjectID{cmd.Old, cmd.New} {
 			if id.Format() != repo {
-				return fmt.Errorf("%w: %s id for %s in a %s repository", ErrObjectFormatMismatch, id.Format(), cmd.Name, repo)
+				return fmt.Errorf("%w: %s id for %q in a %s repository", ErrObjectFormatMismatch, id.Format(), cmd.Name, repo)
 			}
 		}
 	}
