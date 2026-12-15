@@ -181,11 +181,11 @@ func benchCommit(tb testing.TB, st *memory.Storage, when int64, parents ...plumb
 	return h
 }
 
-// BenchmarkCommonHavesManyCommonHaves measures negotiation when a stateless
+// BenchmarkSharedHavesManyCommonHaves measures negotiation when a stateless
 // request names many commits the server has that the want does not reach,
 // each followed by one it lacks: every new common commit lowers the cutoff,
 // so each answer needs a walk from the want.
-func BenchmarkCommonHavesManyCommonHaves(b *testing.B) {
+func BenchmarkSharedHavesManyCommonHaves(b *testing.B) {
 	for _, n := range []int{100, 1000} {
 		b.Run(fmt.Sprintf("commits=%d", n), func(b *testing.B) {
 			st := memory.NewStorage()
@@ -202,15 +202,15 @@ func BenchmarkCommonHavesManyCommonHaves(b *testing.B) {
 			ctx := context.Background()
 			b.ReportAllocs()
 			for b.Loop() {
-				c := mustCommonHaves(b, st, []plumbing.Hash{want}, nil)
+				c := mustSharedHaves(b, st, []plumbing.Hash{want}, nil)
 				for _, h := range slices.Backward(haves) {
-					if _, err := c.add(h); err != nil {
+					if _, err := c.receive(h); err != nil {
 						b.Fatal(err)
 					}
-					if _, err := c.add(unknown); err != nil {
+					if _, err := c.receive(unknown); err != nil {
 						b.Fatal(err)
 					}
-					if _, err := c.okToGiveUp(ctx); err != nil {
+					if _, err := c.knowsEnough(ctx); err != nil {
 						b.Fatal(err)
 					}
 				}

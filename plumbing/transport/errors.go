@@ -48,6 +48,22 @@ var (
 	ErrShallowNotSupported = errors.New("server does not support shallow clients")
 )
 
+// ErrNoCommitsSelected is returned for a fetch whose deepen-since or
+// deepen-not arguments leave no commit to send. The text is the one
+// git upload-pack reports for the same request.
+var ErrNoCommitsSelected = errors.New("no commits selected for shallow requests")
+
+// Errors that refuse a deepen-not argument of a fetch. The texts are those
+// git upload-pack reports for the same requests.
+var (
+	// ErrDeepenNotNotARef is returned when the argument names no ref. An
+	// object id is not a ref name.
+	ErrDeepenNotNotARef = errors.New("deepen-not is not a ref")
+	// ErrDeepenNotAmbiguous is returned when the argument names more than
+	// one ref, such as a branch and a tag.
+	ErrDeepenNotAmbiguous = errors.New("ambiguous deepen-not")
+)
+
 // CredentialsDroppedError reports that a redirect chain left the origin
 // credentials were issued for, so they were not sent to the origin the chain
 // ended at. Withholding is sticky: a chain that leaves the origin and returns
