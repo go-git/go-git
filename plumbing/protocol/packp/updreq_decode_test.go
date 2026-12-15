@@ -7,10 +7,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
+	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 )
 
 type UpdReqDecodeSuite struct {
@@ -487,4 +491,44 @@ func (s *UpdReqDecodeSuite) testDecodeOkExpected(expected *UpdateRequests, paylo
 	// req.Packfile = nil
 	// expected.Packfile = nil
 	s.Equal(expected, req)
+}
+
+func TestUpdReqDecodeObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	const command = "1ecf0ef2c2dffb796033e5a02219af86ec6584e5 2ecf0ef2c2dffb796033e5a02219af86ec6584e5 myref\x00"
+
+	tests := []struct {
+		name       string
+		caps       string
+		wantValues []string
+		wantErr    string
+	}{
+		{name: "value", caps: "report-status object-format=sha1", wantValues: []string{"sha1"}},
+		{name: "valueless after a value", caps: "object-format=sha1 object-format", wantValues: []string{"sha1"}},
+		{name: "valueless", caps: "report-status object-format", wantErr: "object-format requires a value"},
+		{name: "valueless before a value", caps: "object-format object-format=sha1", wantErr: "object-format requires a value"},
+		{name: "similar name is not object-format", caps: "object-formats object-format=sha1", wantValues: []string{"sha1"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			_, err := pktline.WriteString(&buf, command+tc.caps)
+			require.NoError(t, err)
+			require.NoError(t, pktline.WriteFlush(&buf))
+
+			req := &UpdateRequests{}
+			err = req.Decode(&buf)
+			if tc.wantErr != "" {
+				require.ErrorIs(t, err, formatcfg.ErrObjectFormatMismatch)
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantValues, req.Capabilities.Get(capability.ObjectFormat))
+		})
+	}
 }

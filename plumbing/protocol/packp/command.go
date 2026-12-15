@@ -49,7 +49,7 @@ func (c *CommandRequest) Encode(w io.Writer) error {
 		return err
 	}
 
-	if err := EncodeListV2(w, &c.Capabilities); err != nil {
+	if err := encodeListV2(w, &c.Capabilities, true); err != nil {
 		return err
 	}
 
@@ -92,7 +92,7 @@ func (c *CommandRequest) Decode(r io.Reader) error {
 	c.Command = string(line[len(prefix):])
 
 	// Read capabilities until delim-pkt.
-	length, err = DecodeListV2(r, &c.Capabilities)
+	length, err = decodeListV2(r, &c.Capabilities, true)
 	if err != nil {
 		return err
 	}

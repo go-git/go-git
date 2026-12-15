@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 )
@@ -114,6 +115,82 @@ func TestCommandRequestDecodeWithArgs(t *testing.T) {
 	assert.True(t, args.Done)
 }
 
+func TestCommandRequestDecodeKeepsCapabilityValuesWhole(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		line       string
+		wantValues []string
+	}{
+		{name: "valueless", line: "server-option", wantValues: nil},
+		{name: "empty value", line: "server-option=", wantValues: []string{""}},
+		{name: "value with spaces", line: "server-option=first option", wantValues: []string{"first option"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			pktline.WriteString(&buf, "command=ls-refs\n")
+			pktline.WriteString(&buf, tc.line+"\n")
+			pktline.WriteDelim(&buf)
+			pktline.WriteFlush(&buf)
+
+			cmd := &CommandRequest{}
+			require.NoError(t, cmd.Decode(&buf))
+			assert.True(t, cmd.Capabilities.Supports(capability.ServerOption))
+			assert.Equal(t, tc.wantValues, cmd.Capabilities.Get(capability.ServerOption))
+		})
+	}
+}
+
+func TestCommandRequestDecodeObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		lines      []string
+		wantValues []string
+		wantErr    string
+	}{
+		{name: "one value", lines: []string{"object-format=sha256"}, wantValues: []string{"sha256"}},
+		{name: "several values are kept in order", lines: []string{"object-format=sha1", "object-format=sha256"}, wantValues: []string{"sha1", "sha256"}},
+		{name: "valueless", lines: []string{"object-format"}, wantErr: "object-format requires a value"},
+		{name: "valueless before a value", lines: []string{"object-format", "object-format=sha256"}, wantErr: "object-format requires a value"},
+		{name: "valueless after a value", lines: []string{"object-format=sha256", "object-format"}, wantErr: "object-format requires a value"},
+		{name: "empty value", lines: []string{"object-format="}, wantErr: `object format "" is not supported`},
+		{name: "unknown before a known value", lines: []string{"object-format=md5", "object-format=sha256"}, wantErr: `object format "md5" is not supported`},
+		{name: "unknown after a known value", lines: []string{"object-format=sha256", "object-format=md5"}, wantErr: `object format "md5" is not supported`},
+		{name: "two formats on one line", lines: []string{"object-format=sha1 sha256"}, wantErr: `object format "sha1 sha256" is not supported`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var buf bytes.Buffer
+			pktline.WriteString(&buf, "command=ls-refs\n")
+			for _, l := range tc.lines {
+				pktline.WriteString(&buf, l+"\n")
+			}
+			pktline.WriteDelim(&buf)
+			pktline.WriteFlush(&buf)
+
+			cmd := &CommandRequest{}
+			err := cmd.Decode(&buf)
+			if tc.wantErr != "" {
+				require.ErrorIs(t, err, formatcfg.ErrObjectFormatMismatch)
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantValues, cmd.Capabilities.Get(capability.ObjectFormat))
+		})
+	}
+}
+
 func TestCommandRequestDecodeNoArgs(t *testing.T) {
 	t.Parallel()
 
@@ -138,6 +215,7 @@ func TestCommandRequestRoundTrip(t *testing.T) {
 		Capabilities: func() capability.List {
 			var caps capability.List
 			caps.Add(capability.Agent, "go-git/6.x")
+			caps.Add(capability.ServerOption, "first option", "second")
 			return caps
 		}(),
 		Args: &FetchArgs{
@@ -153,6 +231,7 @@ func TestCommandRequestRoundTrip(t *testing.T) {
 	require.NoError(t, got.Decode(&buf))
 	assert.Equal(t, cmd.Command, got.Command)
 	assert.Equal(t, cmd.Capabilities.Get(capability.Agent), got.Capabilities.Get(capability.Agent))
+	assert.Equal(t, []string{"first option", "second"}, got.Capabilities.Get(capability.ServerOption))
 
 	args, ok := got.Args.(*FetchArgs)
 	require.True(t, ok)
