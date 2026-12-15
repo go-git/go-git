@@ -1212,6 +1212,42 @@ func TestResetAcceptsLegitPaths(t *testing.T) {
 	}
 }
 
+// TestResetHardReplacesDirectoryWithTrackedFile pins that a hard reset
+// removes a directory standing where a tracked file belongs, contents
+// included, and restores the file, as `git reset --hard` does.
+func TestResetHardReplacesDirectoryWithTrackedFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	r, err := PlainInit(dir, false)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+
+	w, err := r.Worktree()
+	require.NoError(t, err)
+
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "d"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "d", "file.txt"), []byte("tracked\n"), 0o644))
+	_, err = w.Add("d/file.txt")
+	require.NoError(t, err)
+
+	hash, err := w.Commit("base\n", &CommitOptions{Author: defaultSignature()})
+	require.NoError(t, err)
+
+	// Replace the tracked file with a directory holding untracked content.
+	require.NoError(t, os.Remove(filepath.Join(dir, "d", "file.txt")))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "d", "file.txt", "nested"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "d", "file.txt", "nested", "untracked"), []byte("x"), 0o644))
+
+	err = w.Reset(&ResetOptions{Commit: hash, Mode: HardReset})
+	require.NoError(t, err)
+
+	contents, err := os.ReadFile(filepath.Join(dir, "d", "file.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "tracked\n", string(contents))
+}
+
 // TestCheckoutMaterialisesPOSIXTrailingNames drives a checkout of the
 // names the Win32 component rules refuse and the host gate now
 // allows. Off Windows every one has to reach the filesystem with its

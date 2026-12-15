@@ -1101,9 +1101,16 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 		idx.Remove(name)
 
 		// to apply perm changes the file is deleted, billy doesn't implement
-		// chmod
-		if err := fs.Remove(name); err != nil {
+		// chmod. A directory standing where the file belongs is removed
+		// with its contents, as Git's forced checkout does.
+		removed, err := removeBlockingDirectory(fs, name)
+		if err != nil {
 			return err
+		}
+		if !removed {
+			if err := fs.Remove(name); err != nil {
+				return err
+			}
 		}
 
 		fallthrough
@@ -1165,12 +1172,47 @@ func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) er
 	return nil
 }
 
+// removeBlockingDirectory removes name recursively when a directory stands
+// there, contents included, as remove_subtree does in Git's forced checkout
+// when a directory is in the way of writing an entry. Anything else at name
+// is left in place. Symlinks inside the directory are unlinked, never
+// followed. It reports whether a directory was removed.
+func removeBlockingDirectory(fs *worktreeFilesystem, name string) (bool, error) {
+	fi, err := fs.Lstat(name)
+	if err != nil || !fi.IsDir() {
+		return false, nil
+	}
+
+	entries, err := fs.ReadDir(name)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		child := filepath.Join(name, entry.Name())
+		if entry.IsDir() && entry.Type()&os.ModeSymlink == 0 {
+			if _, err := removeBlockingDirectory(fs, child); err != nil {
+				return false, err
+			}
+		}
+		if err := fs.Remove(child); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+	}
+	return true, fs.Remove(name)
+}
+
 func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File) (fi os.FileInfo, err error) {
 	// checkoutFile is the materialisation boundary for tracked entries.
 	// Remove any blocking symlink first so the subsequent OpenFile or
 	// Symlink call writes the entry itself instead of following a planted
 	// final-component link in the underlying filesystem.
 	if err := w.clearBlockingSymlinks(fs, f.Name); err != nil {
+		return nil, err
+	}
+
+	// A directory standing where the tracked file belongs is removed with
+	// its contents, mirroring remove_subtree in Git's forced checkout.
+	if _, err := removeBlockingDirectory(fs, f.Name); err != nil {
 		return nil, err
 	}
 
