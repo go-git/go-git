@@ -172,6 +172,77 @@ func (s *FsSuite) TestGetSizeOfObjectFile(c *C) {
 	c.Assert(size, Equals, int64(2412))
 }
 
+// TestGetSizeOfObjectFileClosesFile checks that the size lookup of a loose
+// object closes the object file it opens, so that a repository can be removed
+// right after, even on Windows.
+func (s *FsSuite) TestGetSizeOfObjectFileClosesFile(c *C) {
+	dir := c.MkDir()
+	var opened, closed int
+	lfs := &closingFS{Filesystem: osfs.New(dir), opened: &opened, closed: &closed}
+	o := NewObjectStorage(dotgit.New(lfs), cache.NewObjectLRUDefault())
+
+	obj := o.NewEncodedObject()
+	obj.SetType(plumbing.BlobObject)
+	w, err := obj.Writer()
+	c.Assert(err, IsNil)
+	_, err = w.Write([]byte("loose\n"))
+	c.Assert(err, IsNil)
+	c.Assert(w.Close(), IsNil)
+	h, err := o.SetEncodedObject(obj)
+	c.Assert(err, IsNil)
+
+	for i := 0; i < 3; i++ {
+		size, err := o.EncodedObjectSize(h)
+		c.Assert(err, IsNil)
+		c.Assert(size, Equals, int64(len("loose\n")))
+	}
+	c.Assert(opened, Equals, 3)
+	c.Assert(closed, Equals, 3)
+	c.Assert(o.Close(), IsNil)
+
+	c.Assert(os.RemoveAll(dir), IsNil)
+}
+
+// closingFS counts the object files opened through it, and those closed.
+type closingFS struct {
+	billy.Filesystem
+	opened, closed *int
+}
+
+func (f *closingFS) Open(path string) (billy.File, error) {
+	file, err := f.Filesystem.Open(path)
+	if err != nil || len(filepath.Base(path)) != 38 {
+		return file, err
+	}
+
+	*f.opened++
+	return &closingFile{File: file, fs: f}, nil
+}
+
+func (f *closingFS) Chroot(path string) (billy.Filesystem, error) {
+	fs, err := f.Filesystem.Chroot(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return &closingFS{Filesystem: fs, opened: f.opened, closed: f.closed}, nil
+}
+
+type closingFile struct {
+	billy.File
+	fs     *closingFS
+	closed bool
+}
+
+func (f *closingFile) Close() error {
+	if !f.closed {
+		f.closed = true
+		*f.fs.closed++
+	}
+
+	return f.File.Close()
+}
+
 func (s *FsSuite) TestGetSizeFromPackfile(c *C) {
 	fixtures.Basic().ByTag(".git").Test(c, func(f *fixtures.Fixture) {
 		fs := f.DotGit()
