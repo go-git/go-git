@@ -373,6 +373,10 @@ func (p *Parser) resolveDeltas() error {
 
 			var err error
 			ready, err = p.resolveEntry(next, buf, ready)
+			var missing *missingBaseError
+			if errors.As(err, &missing) {
+				return missing.err
+			}
 			if err != nil {
 				return err
 			}
@@ -383,7 +387,8 @@ func (p *Parser) resolveDeltas() error {
 	for _, obj := range p.oi {
 		var err error
 		ready, err = p.resolveEntry(obj, buf, ready[:0])
-		if awaitsBase(obj, err) {
+		var missing *missingBaseError
+		if errors.As(err, &missing) {
 			obj.Deferred = true
 			continue
 		}
@@ -435,7 +440,9 @@ func (p *Parser) resolveEntry(
 	}
 
 	buf.Reset()
-	buf.Grow(growHint(obj.Length))
+	if !obj.DiskType.IsDelta() {
+		buf.Grow(growHint(obj.Length))
+	}
 	err := p.get(obj, buf)
 	if err != nil {
 		return ready, err
@@ -487,23 +494,15 @@ func (p *Parser) resolveEntry(
 	return ready, nil
 }
 
-// awaitsBase reports whether resolving o failed with err because its delta
-// chain ends in a REF delta base that is not available: one that is not a
-// resolved entry of the pack and is not in the storage either. Any other
-// error is not a reason to defer o.
-func awaitsBase(o *objectInfo, err error) bool {
-	if !errors.Is(err, ErrReferenceDeltaNotFound) && !errors.Is(err, plumbing.ErrObjectNotFound) {
-		return false
-	}
-
-	root := o
-	for root.Parent != nil {
-		root = root.Parent
-	}
-
-	// The type of an external base is known once it is read from the storage.
-	return root.ExternalRef && root.Type == plumbing.AnyObject
+// missingBaseError is returned by get when the external base of a REF delta
+// is not available: it is not a resolved entry of the pack and is not in
+// the storage either. It carries the error to report if the base never
+// shows up.
+type missingBaseError struct {
+	err error
 }
+
+func (e *missingBaseError) Error() string { return e.err.Error() }
 
 func checkDeltaChainDepth(o *objectInfo) error {
 	var depth int
@@ -540,6 +539,9 @@ func (p *Parser) get(o *objectInfo, buf *bytes.Buffer) (err error) {
 	if p.storage != nil && !o.Type.IsDelta() {
 		var e plumbing.EncodedObject
 		e, err = p.storage.EncodedObject(plumbing.AnyObject, o.SHA1)
+		if o.ExternalRef && errors.Is(err, plumbing.ErrObjectNotFound) {
+			return &missingBaseError{err: err}
+		}
 		if err != nil {
 			return err
 		}
@@ -559,17 +561,17 @@ func (p *Parser) get(o *objectInfo, buf *bytes.Buffer) (err error) {
 
 	if o.ExternalRef {
 		// we were not able to resolve a ref in a thin pack
-		return ErrReferenceDeltaNotFound
+		return &missingBaseError{err: ErrReferenceDeltaNotFound}
 	}
 
 	if o.DiskType.IsDelta() {
 		b := sync.GetBytesBuffer()
 		defer sync.PutBytesBuffer(b)
-		buf.Grow(growHint(o.Length))
 		err := p.get(o.Parent, b)
 		if err != nil {
 			return err
 		}
+		buf.Grow(growHint(o.Length))
 
 		err = p.resolveObject(buf, o, bytes.NewReader(b.Bytes()))
 		if err != nil {

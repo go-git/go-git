@@ -248,14 +248,25 @@ func TestParserReturnsStorageErrorWhenReadingThinPackBase(t *testing.T) {
 		reference: plumbing.ComputeHash(plumbing.BlobObject, base),
 	})
 
-	storage := &failFirstReadStorage{Storage: memory.NewStorage(), err: errors.New("storage unavailable")}
-	storeBlob(t, storage.Storage, base)
+	failures := map[string]error{
+		"unrelated error":                         errors.New("storage unavailable"),
+		"error wrapping a missing REF delta base": fmt.Errorf("storage unavailable: %w", ErrReferenceDeltaNotFound),
+	}
 
-	parser, err := NewParserWithStorage(NewScanner(bytes.NewReader(pack)), storage)
-	require.NoError(t, err)
+	for name, failure := range failures {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	_, err = parser.Parse()
-	require.ErrorIs(t, err, storage.err)
+			storage := &failFirstReadStorage{Storage: memory.NewStorage(), err: failure}
+			storeBlob(t, storage.Storage, base)
+
+			parser, err := NewParserWithStorage(NewScanner(bytes.NewReader(pack)), storage)
+			require.NoError(t, err)
+
+			_, err = parser.Parse()
+			require.ErrorIs(t, err, failure)
+		})
+	}
 }
 
 type failFirstReadStorage struct {
