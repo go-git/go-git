@@ -5,6 +5,8 @@ import (
 	"compress/zlib"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -176,28 +178,144 @@ func (readOnlyLookupStorage) HasEncodedObject(plumbing.Hash) error {
 }
 
 // A REF delta resolved against a copy of its base in the storage joins the
-// chain of the pack entry that later resolves to the same object.
+// chain of the pack entry that later resolves to the same object, and so do
+// the deltas that depend on it.
 func TestParserRejectsDeepDeltaChainJoinedThroughStorage(t *testing.T) {
 	t.Parallel()
 
-	chain := linearDeltaChain(maxDeltaChainDepth)
-	last := []byte{maxDeltaChainDepth & 0xff, maxDeltaChainDepth >> 8}
-	extra := testPackObject{
-		typ:       plumbing.REFDeltaObject,
-		content:   buildDelta(2, 2, insertOp([]byte("zz"))),
-		reference: plumbing.ComputeHash(plumbing.BlobObject, last),
+	joining := func(base []byte) testPackObject {
+		return testPackObject{
+			typ:       plumbing.REFDeltaObject,
+			content:   buildDelta(2, 2, insertOp([]byte("zz"))),
+			reference: plumbing.ComputeHash(plumbing.BlobObject, base),
+		}
 	}
-	pack := buildTestPack(t, append([]testPackObject{extra}, chain...)...)
+	dependent := testPackObject{
+		typ:                 plumbing.OFSDeltaObject,
+		content:             buildDelta(2, 2, insertOp([]byte("yy"))),
+		offsetDeltaDistance: -1,
+	}
 
-	storage := memory.NewStorage()
-	storeBlob(t, storage, last)
+	tests := []struct {
+		name       string
+		chainDepth int
+		resolved   func(base []byte) []testPackObject
+	}{
+		{
+			name:       "joining delta exceeds the limit",
+			chainDepth: maxDeltaChainDepth,
+			resolved: func(base []byte) []testPackObject {
+				return []testPackObject{joining(base)}
+			},
+		},
+		{
+			name:       "dependent of the joining delta exceeds the limit",
+			chainDepth: maxDeltaChainDepth - 1,
+			resolved: func(base []byte) []testPackObject {
+				return []testPackObject{joining(base), dependent}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			last := []byte{byte(tc.chainDepth & 0xff), byte(tc.chainDepth >> 8)}
+			pack := buildTestPack(t, append(tc.resolved(last), linearDeltaChain(tc.chainDepth)...)...)
+
+			storage := memory.NewStorage()
+			storeBlob(t, storage, last)
+
+			parser, err := NewParserWithStorage(NewScanner(bytes.NewReader(pack)), storage)
+			require.NoError(t, err)
+
+			_, err = parser.Parse()
+			require.ErrorIs(t, err, ErrMalformedPackFile)
+			require.ErrorContains(t, err, "delta chain depth")
+		})
+	}
+}
+
+func TestParserReturnsStorageErrorWhenReadingThinPackBase(t *testing.T) {
+	t.Parallel()
+
+	base := []byte("version zero of the blob\n")
+	target := []byte("version one of the blob\n")
+	pack := buildTestPack(t, testPackObject{
+		typ:       plumbing.REFDeltaObject,
+		content:   DiffDelta(base, target),
+		reference: plumbing.ComputeHash(plumbing.BlobObject, base),
+	})
+
+	storage := &failFirstReadStorage{Storage: memory.NewStorage(), err: errors.New("storage unavailable")}
+	storeBlob(t, storage.Storage, base)
 
 	parser, err := NewParserWithStorage(NewScanner(bytes.NewReader(pack)), storage)
 	require.NoError(t, err)
 
 	_, err = parser.Parse()
-	require.ErrorIs(t, err, ErrMalformedPackFile)
-	require.ErrorContains(t, err, "delta chain depth")
+	require.ErrorIs(t, err, storage.err)
+}
+
+type failFirstReadStorage struct {
+	*memory.Storage
+	err    error
+	failed bool
+}
+
+func (s *failFirstReadStorage) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	if !s.failed {
+		s.failed = true
+		return nil, s.err
+	}
+	return s.Storage.EncodedObject(t, h)
+}
+
+// b3 is a delta that is resolved late, as its base b2 is written at the
+// end. By then it has an offset delta child, b4, and a REF delta child
+// waiting for its hash, b5. b6 is a REF delta on b4 written before it, so
+// it is only resolved if b4 is still known as a child of b3.
+func TestParserKeepsOffsetAndRefDeltaChildrenOfLateBase(t *testing.T) {
+	t.Parallel()
+
+	blobs := make([][]byte, 7)
+	hashes := make([]plumbing.Hash, len(blobs))
+	for i := range blobs {
+		blobs[i] = fmt.Appendf(nil, "version %d of the blob\n", i)
+		hashes[i] = plumbing.ComputeHash(plumbing.BlobObject, blobs[i])
+	}
+	ofs := func(base, target int, objectsBack int64) testPackObject {
+		return testPackObject{
+			typ:                 plumbing.OFSDeltaObject,
+			content:             DiffDelta(blobs[base], blobs[target]),
+			offsetDeltaDistance: -objectsBack,
+		}
+	}
+	ref := func(base, target int) testPackObject {
+		return testPackObject{
+			typ:       plumbing.REFDeltaObject,
+			content:   DiffDelta(blobs[base], blobs[target]),
+			reference: hashes[base],
+		}
+	}
+	pack := buildTestPack(t,
+		testPackObject{typ: plumbing.BlobObject, content: blobs[0]},
+		ref(4, 6),
+		ref(2, 3),
+		ofs(3, 4, 1),
+		ref(3, 5),
+		ofs(0, 1, 5),
+		ofs(1, 2, 1),
+	)
+
+	seen := &hashRecorder{}
+	parser, err := NewParser(NewScanner(bytes.NewReader(pack)), seen)
+	require.NoError(t, err)
+
+	_, err = parser.Parse()
+	require.NoError(t, err)
+	require.ElementsMatch(t, hashes, seen.hashes)
 }
 
 func storeBlob(t *testing.T, storage *memory.Storage, content []byte) {

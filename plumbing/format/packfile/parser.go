@@ -366,8 +366,7 @@ func (p *Parser) resolveDeltas() error {
 	defer sync.PutBytesBuffer(buf)
 
 	var ready []*objectInfo
-	resolve := func(obj *objectInfo) error {
-		ready = append(ready[:0], obj)
+	resolveReady := func() error {
 		for len(ready) > 0 {
 			next := ready[len(ready)-1]
 			ready = ready[:len(ready)-1]
@@ -382,16 +381,17 @@ func (p *Parser) resolveDeltas() error {
 	}
 
 	for _, obj := range p.oi {
-		if err := checkDeltaChainDepth(obj); err != nil {
-			return err
-		}
-
-		if p.awaitsBase(obj) {
+		var err error
+		ready, err = p.resolveEntry(obj, buf, ready[:0])
+		if awaitsBase(obj, err) {
 			obj.Deferred = true
 			continue
 		}
+		if err != nil {
+			return err
+		}
 
-		if err := resolve(obj); err != nil {
+		if err := resolveReady(); err != nil {
 			return err
 		}
 	}
@@ -404,7 +404,17 @@ func (p *Parser) resolveDeltas() error {
 		}
 
 		obj.Deferred = false
-		if err := resolve(obj); err != nil {
+		ready = append(ready[:0], obj)
+		if err := resolveReady(); err != nil {
+			return err
+		}
+	}
+
+	// An entry resolved against a copy of its base in the storage joins a
+	// longer chain when a pack entry later resolves to that base. Its own
+	// dependents were resolved before that, so check where they ended up.
+	for _, obj := range p.oi {
+		if err := checkDeltaChainDepth(obj); err != nil {
 			return err
 		}
 	}
@@ -477,33 +487,22 @@ func (p *Parser) resolveEntry(
 	return ready, nil
 }
 
-// awaitsBase reports whether the delta chain of o ends in a base that is
-// not available: a REF delta base that is not a resolved entry of the pack
-// and is not in the storage either.
-func (p *Parser) awaitsBase(o *objectInfo) bool {
+// awaitsBase reports whether resolving o failed with err because its delta
+// chain ends in a REF delta base that is not available: one that is not a
+// resolved entry of the pack and is not in the storage either. Any other
+// error is not a reason to defer o.
+func awaitsBase(o *objectInfo, err error) bool {
+	if !errors.Is(err, ErrReferenceDeltaNotFound) && !errors.Is(err, plumbing.ErrObjectNotFound) {
+		return false
+	}
+
 	root := o
 	for root.Parent != nil {
 		root = root.Parent
 	}
 
 	// The type of an external base is known once it is read from the storage.
-	if !root.ExternalRef || root.Type != plumbing.AnyObject {
-		return false
-	}
-
-	if p.storage == nil {
-		return true
-	}
-
-	// Look the base up the way get reads it, as a storage may be able to
-	// read objects that HasEncodedObject does not report.
-	base, err := p.storage.EncodedObject(plumbing.AnyObject, root.SHA1)
-	if err != nil {
-		return true
-	}
-
-	root.Type = base.Type()
-	return false
+	return root.ExternalRef && root.Type == plumbing.AnyObject
 }
 
 func checkDeltaChainDepth(o *objectInfo) error {
