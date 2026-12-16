@@ -112,7 +112,7 @@ func TestGetShallowCommitsByRevListInvariants(t *testing.T) {
 	require.NoError(t, err)
 	since := c.Committer.When
 
-	shallows, err := getShallowCommitsByRevList(context.Background(), st, []plumbing.Hash{head.Hash()}, since, nil)
+	shallows, err := getShallowCommitsByRevList(context.Background(), st, []plumbing.Hash{head.Hash()}, since, nil, nil)
 	require.NoError(t, err)
 
 	require.NotEmpty(t, shallows)
