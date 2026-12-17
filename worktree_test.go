@@ -6311,16 +6311,17 @@ func TestCleanRefusesRemovalThroughSwappedSymlink(t *testing.T) {
 func openWithInfoExclude(t *testing.T) (*Worktree, billy.Filesystem) {
 	t.Helper()
 
-	dotGit, fs := memfs.New(), memfs.New()
-	st := filesystem.NewStorage(dotGit, cache.NewObjectLRUDefault())
-	_, err := Init(st)
+	fs := memfs.New()
+	dotGit, err := fs.Chroot(GitDirName)
 	require.NoError(t, err)
+	r, err := Init(filesystem.NewStorage(dotGit, cache.NewObjectLRUDefault()), WithWorkTree(fs))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+
 	require.NoError(t, util.WriteFile(dotGit, "info/exclude", []byte("scratch/\n"), 0o644))
 	require.NoError(t, util.WriteFile(fs, "kept", []byte("x\n"), 0o644))
 	require.NoError(t, util.WriteFile(fs, "scratch/f", []byte("x\n"), 0o644))
 
-	r, err := Open(st, fs)
-	require.NoError(t, err)
 	w, err := r.Worktree()
 	require.NoError(t, err)
 	return w, fs

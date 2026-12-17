@@ -628,6 +628,7 @@ func TestStatusWithStorerWithoutFilesystem(t *testing.T) {
 
 	r, err := Open(nilFilesystemStorer{storage}, fs)
 	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
 
 	w, err := r.Worktree()
 	require.NoError(t, err)
