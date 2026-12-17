@@ -28,10 +28,21 @@ type Reader struct {
 
 	remaining int64
 	end       error
+	closed    bool
+
+	// The result of the first Header call, returned by every later call.
+	headerRead bool
+	typ        plumbing.ObjectType
+	size       int64
+	headerErr  error
 }
 
 // NewReader returns a new Reader reading from r.
 func NewReader(r io.Reader) (*Reader, error) {
+	if r == nil {
+		return nil, packfile.ErrZLib.AddDetails("source reader is nil")
+	}
+
 	zlib, err := sync.GetZlibReader(r)
 	if err != nil {
 		return nil, packfile.ErrZLib.AddDetails("%s", err.Error())
@@ -43,8 +54,29 @@ func NewReader(r io.Reader) (*Reader, error) {
 	}, nil
 }
 
-// Header reads the type and the size of object, and prepares the reader for read
+// Header reads the type and the size of object, and prepares the reader for read.
+// Like canonical Git, it accepts only a size written as plain decimal digits,
+// and returns ErrHeader for a sign, a leading zero or any other byte. It
+// returns ErrClosed if the Reader has been closed.
+//
+// Header reads the header only once. Later calls return the result of the
+// first call, so a header-like sequence in the object data cannot replace
+// the declared size.
 func (r *Reader) Header() (t plumbing.ObjectType, size int64, err error) {
+	if r.closed {
+		return t, size, ErrClosed
+	}
+	if !r.headerRead {
+		r.headerRead = true
+		r.typ, r.size, r.headerErr = r.readHeader()
+		if r.headerErr == nil {
+			r.prepareForRead(r.typ, r.size)
+		}
+	}
+	return r.typ, r.size, r.headerErr
+}
+
+func (r *Reader) readHeader() (t plumbing.ObjectType, size int64, err error) {
 	var raw []byte
 	raw, err = r.readUntil(' ')
 	if err != nil {
@@ -61,18 +93,19 @@ func (r *Reader) Header() (t plumbing.ObjectType, size int64, err error) {
 		return
 	}
 
+	if len(raw) == 0 || (raw[0] == '0' && len(raw) > 1) {
+		return t, 0, ErrHeader
+	}
+	for _, c := range raw {
+		if c < '0' || c > '9' {
+			return t, 0, ErrHeader
+		}
+	}
 	size, err = strconv.ParseInt(string(raw), 10, 64)
 	if err != nil {
-		err = ErrHeader
-		return
+		return t, 0, ErrHeader
 	}
-	if size < 0 {
-		err = ErrNegativeSize
-		return
-	}
-
-	defer r.prepareForRead(t, size)
-	return
+	return t, size, nil
 }
 
 // readSlice reads one byte at a time from r until it encounters delim or an
@@ -110,11 +143,15 @@ func (r *Reader) prepareForRead(t plumbing.ObjectType, size int64) {
 // If Read encounters the end of the data stream it will return err == io.EOF,
 // either in the current call if n > 0 or in a subsequent call.
 //
-// Read returns ErrHeaderNotRead if Header has not been called successfully.
+// Read returns ErrHeaderNotRead if Header has not been called successfully,
+// and ErrClosed if the Reader has been closed.
 // The data stream must hold exactly the number of bytes declared in the
 // header: Read returns io.ErrUnexpectedEOF if it ends early and ErrOverflow
 // if it continues past them.
 func (r *Reader) Read(p []byte) (n int, err error) {
+	if r.closed {
+		return 0, ErrClosed
+	}
 	if r.multi == nil {
 		return 0, ErrHeaderNotRead
 	}
@@ -169,8 +206,13 @@ func (r *Reader) Hash() plumbing.Hash {
 }
 
 // Close releases any resources consumed by the Reader. Calling Close does not
-// close the wrapped io.Reader originally passed to NewReader.
+// close the wrapped io.Reader originally passed to NewReader. Calling Close
+// more than once has no effect.
 func (r *Reader) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
 	sync.PutZlibReader(r.zlibref)
 	return nil
 }

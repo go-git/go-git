@@ -8,6 +8,8 @@ import (
 	"io"
 
 	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/format/packfile"
+	"github.com/go-git/go-git/v5/utils/sync"
 
 	. "gopkg.in/check.v1"
 )
@@ -160,11 +162,83 @@ func (s *SuiteReader) TestReadHashCoversDeclaredSizeOnly(c *C) {
 	c.Assert(r.Hash(), Equals, plumbing.NewHash("8c7e5a667f1b771847fe88c01c3de34413a1b220"))
 }
 
-func (s *SuiteReader) TestHeaderRejectsNegativeSize(c *C) {
-	r, err := NewReader(deflateObject(c, "blob -1\x00"))
+func (s *SuiteReader) TestHeaderRejectsNonDecimalSize(c *C) {
+	for _, size := range []string{"-1", "+1", "01", "00", " 1", "1 ", "0x1", ""} {
+		r, err := NewReader(deflateObject(c, "blob "+size+"\x00A"))
+		c.Assert(err, IsNil, Commentf("size %q", size))
+
+		_, _, err = r.Header()
+		c.Assert(err, Equals, ErrHeader, Commentf("size %q", size))
+		c.Assert(r.Close(), IsNil)
+	}
+}
+
+func (s *SuiteReader) TestHeaderReturnsFirstResult(c *C) {
+	r, err := NewReader(deflateObject(c, "blob 0\x00blob 3\x00XYZ"))
 	c.Assert(err, IsNil)
 	defer r.Close()
 
+	for i := 0; i < 2; i++ {
+		typ, size, err := r.Header()
+		c.Assert(err, IsNil)
+		c.Assert(typ, Equals, plumbing.BlobObject)
+		c.Assert(size, Equals, int64(0))
+	}
+
+	_, err = io.ReadAll(r)
+	c.Assert(err, Equals, ErrOverflow)
+}
+
+func (s *SuiteReader) TestHeaderReturnsFirstError(c *C) {
+	r, err := NewReader(deflateObject(c, "blob x\x00blob 3\x00XYZ"))
+	c.Assert(err, IsNil)
+	defer r.Close()
+
+	for i := 0; i < 2; i++ {
+		_, _, err := r.Header()
+		c.Assert(err, Equals, ErrHeader)
+	}
+
+	_, err = r.Read(make([]byte, 3))
+	c.Assert(err, Equals, ErrHeaderNotRead)
+}
+
+func (s *SuiteReader) TestNewReaderNilSource(c *C) {
+	r, err := NewReader(nil)
+	c.Assert(r, IsNil)
+	c.Assert(err, ErrorMatches, packfile.ErrZLib.Error()+".*")
+}
+
+func (s *SuiteReader) TestUseAfterClose(c *C) {
+	r, err := NewReader(deflateObject(c, "blob 5\x00hello"))
+	c.Assert(err, IsNil)
+	c.Assert(r.Close(), IsNil)
+
 	_, _, err = r.Header()
-	c.Assert(err, Equals, ErrNegativeSize)
+	c.Assert(err, Equals, ErrClosed)
+
+	r, err = NewReader(deflateObject(c, "blob 5\x00hello"))
+	c.Assert(err, IsNil)
+	_, _, err = r.Header()
+	c.Assert(err, IsNil)
+	c.Assert(r.Close(), IsNil)
+
+	_, err = r.Read(make([]byte, 5))
+	c.Assert(err, Equals, ErrClosed)
+}
+
+func (s *SuiteReader) TestCloseTwiceReturnsReaderToPoolOnce(c *C) {
+	r, err := NewReader(deflateObject(c, "blob 5\x00hello"))
+	c.Assert(err, IsNil)
+	c.Assert(r.Close(), IsNil)
+	c.Assert(r.Close(), IsNil)
+
+	a, err := sync.GetZlibReader(deflateObject(c, "blob 1\x00A"))
+	c.Assert(err, IsNil)
+	defer sync.PutZlibReader(a)
+	b, err := sync.GetZlibReader(deflateObject(c, "blob 1\x00B"))
+	c.Assert(err, IsNil)
+	defer sync.PutZlibReader(b)
+
+	c.Assert(a.Reader, Not(Equals), b.Reader)
 }
