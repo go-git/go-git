@@ -7,6 +7,7 @@ import (
 
 	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/memfs"
+	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/go-git/go-billy/v6/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -243,6 +244,30 @@ func TestInfoExcludePatterns(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ps, 1)
 	assert.Equal(t, Exclude, ps[0].Match([]string{"excluded"}, true))
+}
+
+// TestInfoExcludePatternsInfoNotADirectory checks that an info that is a
+// regular file counts as a missing exclude file. Opening info/exclude then
+// fails with ENOTDIR, which git treats like ENOENT for exclude files and
+// carries on without a warning.
+func TestInfoExcludePatternsInfoNotADirectory(t *testing.T) {
+	t.Parallel()
+
+	for name, gitDir := range map[string]billy.Filesystem{
+		"memfs":      memfs.New(),
+		"osfs":       osfs.New(t.TempDir()),
+		"osfs bound": osfs.New(t.TempDir(), osfs.WithBoundOS()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			require.NoError(t, util.WriteFile(gitDir, "info", []byte("x\n"), 0o644))
+
+			ps, err := InfoExcludePatterns(gitDir)
+			require.NoError(t, err)
+			assert.Empty(t, ps)
+		})
+	}
 }
 
 func TestDirPatternsMissingFile(t *testing.T) {

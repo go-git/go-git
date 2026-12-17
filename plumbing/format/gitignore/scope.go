@@ -1,8 +1,10 @@
 package gitignore
 
 import (
+	"errors"
 	"os"
 	"slices"
+	"syscall"
 
 	"github.com/go-git/go-billy/v6"
 )
@@ -127,10 +129,11 @@ func DirPatterns(fs billy.Filesystem, path []string) ([]Pattern, error) {
 // a repository. fs is rooted at the repository's git directory, which need not
 // be .git in the worktree. Git reads the file from the common directory, so for
 // a linked worktree fs must resolve info/ there, as dotgit.RepositoryFilesystem
-// does. A missing file is not an error and yields no patterns.
+// does. A missing file is not an error and yields no patterns, and neither is
+// an info that is not a directory, as git treats ENOTDIR like ENOENT here.
 func InfoExcludePatterns(fs billy.Filesystem) ([]Pattern, error) {
 	ps, err := readIgnoreFile(fs, nil, infoExclude)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
 		return nil, err
 	}
 	return ps, nil
