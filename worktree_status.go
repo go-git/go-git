@@ -205,10 +205,11 @@ func (w *Worktree) diffIndexWithWorktree(cfg *config.Config, idx *index.Index, r
 func (w *Worktree) ignoreScope() *gitignore.Scope {
 	patterns := w.infoExcludePatterns()
 
-	// A worktree whose root cannot be listed yields no patterns rather than an
-	// error, as collecting them did before: the walk itself already treats a
-	// missing root as an empty tree, and Status should not start failing for
-	// worktrees it used to report on.
+	// A root .gitignore that cannot be read adds no patterns rather than an
+	// error, and the info/exclude patterns still apply. A missing worktree
+	// root is the same as a missing file, which the walk treats as an empty
+	// tree, and Status should not start failing for worktrees it used to
+	// report on.
 	if root, err := gitignore.DirPatterns(w.filesystem, nil); err == nil {
 		patterns = append(patterns, root...)
 	}
