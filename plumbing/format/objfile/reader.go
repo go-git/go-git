@@ -45,11 +45,21 @@ type Reader struct {
 	pending      int64 // number of unread bytes of the declared size
 	readErr      error // returned by every Read after the stream ends or fails
 	closed       bool
+
+	// The result of the first Header call, returned by every later call.
+	headerRead bool
+	typ        plumbing.ObjectType
+	size       int64
+	headerErr  error
 }
 
 // NewReader returns a new Reader reading from r and hashing objects with the
 // given object format.
 func NewReader(r io.Reader, objectFormat format.ObjectFormat) (*Reader, error) {
+	if r == nil {
+		return nil, packfile.ErrZLib.AddDetails("source reader is nil")
+	}
+
 	// A zlib reader given an io.ByteReader reads no further than the end of
 	// the zlib stream, which lets checkEnd find data that follows it.
 	src := sync.GetBufioReader(r)
@@ -71,10 +81,25 @@ func NewReader(r io.Reader, objectFormat format.ObjectFormat) (*Reader, error) {
 // Like canonical Git, it accepts only a size written as plain decimal digits,
 // and returns ErrHeader for a sign, a leading zero or any other byte. It
 // returns ErrClosed if the Reader has been closed.
+//
+// Header reads the header only once. Later calls return the result of the
+// first call, so a header-like sequence in the object data cannot replace
+// the declared size.
 func (r *Reader) Header() (t plumbing.ObjectType, size int64, err error) {
 	if r.closed {
 		return t, size, ErrClosed
 	}
+	if !r.headerRead {
+		r.headerRead = true
+		r.typ, r.size, r.headerErr = r.readHeader()
+		if r.headerErr == nil {
+			r.prepareForRead(r.typ, r.size)
+		}
+	}
+	return r.typ, r.size, r.headerErr
+}
+
+func (r *Reader) readHeader() (t plumbing.ObjectType, size int64, err error) {
 	budget := maxHeaderLen
 
 	var raw []byte
@@ -105,9 +130,7 @@ func (r *Reader) Header() (t plumbing.ObjectType, size int64, err error) {
 	if err != nil {
 		return t, 0, ErrHeader
 	}
-
-	defer r.prepareForRead(t, size)
-	return t, size, err
+	return t, size, nil
 }
 
 // readUntil reads one inflated byte at a time from r.zlib until it encounters
@@ -147,8 +170,8 @@ func (r *Reader) prepareForRead(t plumbing.ObjectType, size int64) {
 // more bytes than the size declared in the header, and returns
 // io.ErrUnexpectedEOF if the data stream holds fewer.
 //
-// Once the declared size has been read, Read returns io.EOF if the object
-// ends there, ErrOverflow if the data stream holds more bytes, and
+// Once the declared size has been read, the next Read returns io.EOF if the
+// object ends there, ErrOverflow if the data stream holds more bytes, and
 // ErrTrailingData if data follows the zlib stream. A caller that stops after
 // the declared size, as io.ReadFull does, skips these checks. After an error,
 // every later call returns the same error.
@@ -182,7 +205,10 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 		if r.pending > 0 {
 			err = io.ErrUnexpectedEOF
 		} else {
-			err = r.checkEnd()
+			// The last declared bytes came with the end of the data stream.
+			// Return them now and leave checkEnd to the next Read, because
+			// it reads from the source and may block until more data comes.
+			err = nil
 		}
 	}
 	if err != nil {
@@ -191,10 +217,13 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 	return n, err
 }
 
-// checkEnd reports whether the object ends exactly at the declared size,
-// as canonical Git does when it reads a whole loose object. The data stream
-// must end there, and no data may follow the zlib stream. It reads past the
-// hasher, so any extra byte does not affect Hash.
+// checkEnd reports whether the object ends exactly at the declared size.
+// The data stream must end there, and no data may follow the zlib stream.
+// It reads past the hasher, so any extra byte does not affect Hash.
+//
+// This is stricter than canonical Git. When Git reads a whole loose object,
+// it misses an excess small enough to be inflated together with the header,
+// and its blob streaming path checks neither the size nor trailing data.
 func (r *Reader) checkEnd() error {
 	var buf [1]byte
 	n, err := io.ReadFull(r.zlib, buf[:])

@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-git/go-git/v6/plumbing"
 	format "github.com/go-git/go-git/v6/plumbing/format/config"
+	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 )
 
 type SuiteReader struct {
@@ -103,6 +104,47 @@ func (s *SuiteReader) TestReadEmptyObjfile() {
 	source := bytes.NewReader([]byte{})
 	_, err := NewReader(source, format.SHA1)
 	s.NotNil(err)
+}
+
+func (s *SuiteReader) TestNewReaderNilSource() {
+	r, err := NewReader(nil, format.SHA1)
+	s.Nil(r)
+	s.ErrorContains(err, packfile.ErrZLib.Error())
+}
+
+func (s *SuiteReader) TestHeaderReturnsFirstResult() {
+	s.Run("valid", func() {
+		data := compress(s.T(), []byte("blob 1\x00Ablob 3\x00XYZ"))
+		r, err := NewReader(bytes.NewReader(data), format.SHA1)
+		s.Require().NoError(err)
+		defer r.Close()
+
+		for range 2 {
+			typ, size, err := r.Header()
+			s.Require().NoError(err)
+			s.Equal(plumbing.BlobObject, typ)
+			s.Equal(int64(1), size)
+		}
+
+		got, err := io.ReadAll(r)
+		s.ErrorIs(err, ErrOverflow)
+		s.Equal([]byte("A"), got)
+	})
+
+	s.Run("invalid", func() {
+		data := compress(s.T(), []byte("blob x\x00blob 3\x00XYZ"))
+		r, err := NewReader(bytes.NewReader(data), format.SHA1)
+		s.Require().NoError(err)
+		defer r.Close()
+
+		for range 2 {
+			_, _, err := r.Header()
+			s.ErrorIs(err, ErrHeader)
+		}
+
+		_, err = r.Read(make([]byte, 3))
+		s.ErrorIs(err, ErrHeaderNotRead)
+	})
 }
 
 func (s *SuiteReader) TestReadGarbage() {
@@ -411,9 +453,21 @@ func (s *SuiteReader) TestReadRejectsTruncatedStream() {
 	s.ErrorIs(err, io.ErrUnexpectedEOF)
 }
 
+// endReader records whether anything read from it, so a test can tell when
+// Reader went past the end of the object it was given.
+type endReader struct {
+	read bool
+}
+
+func (e *endReader) Read([]byte) (int, error) {
+	e.read = true
+	return 0, io.EOF
+}
+
 func (s *SuiteReader) TestReadFullSkipsEndChecks() {
-	data := append(compress(s.T(), []byte("blob 5\x00hello")), 'x')
-	r, err := NewReader(bytes.NewReader(data), format.SHA1)
+	data := compress(s.T(), []byte("blob 5\x00hello"))
+	end := &endReader{}
+	r, err := NewReader(io.MultiReader(bytes.NewReader(data), end), format.SHA1)
 	s.Require().NoError(err)
 	defer r.Close()
 
@@ -424,6 +478,25 @@ func (s *SuiteReader) TestReadFullSkipsEndChecks() {
 	_, err = io.ReadFull(r, got)
 	s.Require().NoError(err)
 	s.Equal([]byte("hello"), got)
+	s.False(end.read, "io.ReadFull read past the end of the object")
+
+	_, err = r.Read(make([]byte, 1))
+	s.ErrorIs(err, io.EOF)
+	s.True(end.read)
+}
+
+func (s *SuiteReader) TestReadChecksEndOnNextRead() {
+	data := append(compress(s.T(), []byte("blob 5\x00hello")), 'x')
+	r, err := NewReader(bytes.NewReader(data), format.SHA1)
+	s.Require().NoError(err)
+	defer r.Close()
+
+	_, _, err = r.Header()
+	s.Require().NoError(err)
+
+	n, err := r.Read(make([]byte, 5))
+	s.Equal(5, n)
+	s.Require().NoError(err)
 
 	_, err = r.Read(make([]byte, 1))
 	s.ErrorIs(err, ErrTrailingData)
