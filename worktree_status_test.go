@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/memfs"
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/go-git/go-billy/v6/util"
@@ -24,6 +25,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/storage/filesystem"
+	"github.com/go-git/go-git/v6/storage/memory"
 )
 
 // For additional context: #1159.
@@ -606,4 +608,31 @@ func TestStatusReadsInfoExcludeFromGitDir(t *testing.T) {
 			assert.Equal(t, map[string]bool{"kept.txt": true}, got)
 		})
 	}
+}
+
+// nilFilesystemStorer is a storer that implements storer.FilesystemStorer
+// but has no filesystem to offer.
+type nilFilesystemStorer struct {
+	*memory.Storage
+}
+
+func (nilFilesystemStorer) Filesystem() billy.Filesystem { return nil }
+
+func TestStatusWithStorerWithoutFilesystem(t *testing.T) {
+	t.Parallel()
+
+	storage, fs := memory.NewStorage(), memfs.New()
+	_, err := Init(storage, WithWorkTree(fs))
+	require.NoError(t, err)
+	require.NoError(t, util.WriteFile(fs, "file", []byte("x\n"), 0o644))
+
+	r, err := Open(nilFilesystemStorer{storage}, fs)
+	require.NoError(t, err)
+
+	w, err := r.Worktree()
+	require.NoError(t, err)
+
+	status, err := w.Status()
+	require.NoError(t, err)
+	assert.Equal(t, Untracked, status.File("file").Worktree)
 }

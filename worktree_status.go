@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/util"
 
 	"github.com/go-git/go-git/v6/config"
@@ -21,6 +20,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/format/gitignore"
 	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/utils/convert"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 	"github.com/go-git/go-git/v6/utils/merkletrie"
@@ -224,19 +224,16 @@ func (w *Worktree) ignoreScope() *gitignore.Scope {
 
 // infoExcludePatterns returns the rules in the repository's info/exclude file.
 // They come from storage because the worktree filesystem refuses paths inside
-// .git, and because linked worktrees and submodules have no .git directory to
-// open. An unreadable file yields no patterns, as git carries on without it.
+// .git, and because in a linked worktree or with a separate git directory .git
+// is not a directory to open. A storer without a filesystem, or an unreadable
+// file, yields no patterns, as git carries on without the file.
 func (w *Worktree) infoExcludePatterns() []gitignore.Pattern {
-	type fsBased interface {
-		Filesystem() billy.Filesystem
-	}
-
-	storage, isFSBased := w.r.Storer.(fsBased)
-	if !isFSBased {
+	s, ok := w.r.Storer.(storer.FilesystemStorer)
+	if !ok || s.Filesystem() == nil {
 		return nil
 	}
 
-	patterns, err := gitignore.InfoExcludePatterns(storage.Filesystem())
+	patterns, err := gitignore.InfoExcludePatterns(s.Filesystem())
 	if err != nil {
 		return nil
 	}
