@@ -124,11 +124,12 @@ func DirPatterns(fs billy.Filesystem, path []string) ([]Pattern, error) {
 }
 
 // InfoExcludePatterns returns the patterns declared by the info/exclude file of
-// a repository. gitDir is rooted at the repository's git directory, which need
-// not be .git in the worktree. A missing file is not an error and yields no
-// patterns.
-func InfoExcludePatterns(gitDir billy.Filesystem) ([]Pattern, error) {
-	ps, err := readIgnoreFile(gitDir, nil, infoExclude)
+// a repository. fs is rooted at the repository's git directory, which need not
+// be .git in the worktree. Git reads the file from the common directory, so for
+// a linked worktree fs must resolve info/ there, as dotgit.RepositoryFilesystem
+// does. A missing file is not an error and yields no patterns.
+func InfoExcludePatterns(fs billy.Filesystem) ([]Pattern, error) {
+	ps, err := readIgnoreFile(fs, nil, infoExclude)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
