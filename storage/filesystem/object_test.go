@@ -1,6 +1,8 @@
 package filesystem
 
 import (
+	"bytes"
+	"compress/zlib"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -9,9 +11,12 @@ import (
 	"testing"
 
 	"github.com/go-git/go-billy/v5"
+	"github.com/go-git/go-billy/v5/memfs"
 	"github.com/go-git/go-billy/v5/osfs"
+	"github.com/go-git/go-billy/v5/util"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/cache"
+	"github.com/go-git/go-git/v5/plumbing/format/objfile"
 	"github.com/go-git/go-git/v5/storage/filesystem/dotgit"
 
 	fixtures "github.com/go-git/go-git-fixtures/v4"
@@ -637,4 +642,55 @@ func (s *FsSuite) TestGetFromUnpackedDoesNotCacheLargeObjects(c *C) {
 	// The object should not have been cached during the load
 	_, ok = objectCache.Get(hash)
 	c.Assert(ok, Equals, false)
+}
+
+func (s *FsSuite) TestGetFromUnpackedMalformedNotCached(c *C) {
+	tests := []struct {
+		name    string
+		size    int
+		content string
+		err     error
+	}{
+		{name: "valid", size: 5, content: "hello"},
+		{name: "longer than declared", size: 1, content: "hello", err: objfile.ErrOverflow},
+		{name: "shorter than declared", size: 9, content: "hello", err: io.ErrUnexpectedEOF},
+	}
+
+	for _, tt := range tests {
+		// Name the file after the declared content, which is what the
+		// object hashes to once Reader stops at the declared size.
+		declared := tt.content
+		if tt.size < len(declared) {
+			declared = declared[:tt.size]
+		}
+		hash := plumbing.ComputeHash(plumbing.BlobObject, []byte(declared))
+
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		_, err := fmt.Fprintf(zw, "blob %d\x00%s", tt.size, tt.content)
+		c.Assert(err, IsNil)
+		c.Assert(zw.Close(), IsNil)
+
+		fs := memfs.New()
+		path := fs.Join("objects", hash.String()[:2], hash.String()[2:])
+		c.Assert(util.WriteFile(fs, path, buf.Bytes(), 0o644), IsNil)
+
+		objectCache := cache.NewObjectLRUDefault()
+		objectStorage := NewObjectStorage(dotgit.New(fs), objectCache)
+
+		for i := 0; i < 2; i++ {
+			comment := Commentf("%s, lookup %d", tt.name, i)
+			obj, err := objectStorage.EncodedObject(plumbing.AnyObject, hash)
+			if tt.err == nil {
+				c.Assert(err, IsNil, comment)
+				c.Assert(obj.Hash(), Equals, hash, comment)
+				continue
+			}
+			c.Assert(err, Equals, tt.err, comment)
+			c.Assert(obj, IsNil, comment)
+
+			_, ok := objectCache.Get(hash)
+			c.Assert(ok, Equals, false, comment)
+		}
+	}
 }
