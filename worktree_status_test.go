@@ -567,7 +567,7 @@ func TestStatusReadsInfoExcludeFromGitDir(t *testing.T) {
 			run(t, "-c", "init.defaultBranch=main", "init", "-q", main)
 			run(t, "-C", main, "-c", "user.name=test", "-c", "user.email=test@example.com",
 				"commit", "-q", "--allow-empty", "-m", "init")
-			run(t, "-C", main, "worktree", "add", "-q", "-b", "linked", linked)
+			run(t, "-C", main, "worktree", "add", "-b", "linked", linked)
 			return linked, filepath.Join(main, GitDirName)
 		},
 	}} {
