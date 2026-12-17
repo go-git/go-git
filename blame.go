@@ -76,6 +76,7 @@ func Blame(c *object.Commit, path string) (*BlameResult, error) {
 		c,
 		path,
 		file.Mode,
+		file.Hash,
 		contents,
 		needsMap,
 		0,
@@ -245,22 +246,14 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 		curItem.Child = nil
 	}
 
-	parents, err := parentsContainingPath(curItem.path, curItem.mode, curItem.Commit)
+	parents, err := parentsContainingPath(curItem.path, curItem.mode, curItem.hash, curItem.Commit)
 	if err != nil {
 		return false, err
 	}
 
 	anyPushed := false
 	for parnetNo, prev := range parents {
-		currentHash, err := blobHash(curItem.path, curItem.Commit)
-		if err != nil {
-			return false, err
-		}
-		prevHash, err := blobHash(prev.Path, prev.Commit)
-		if err != nil {
-			return false, err
-		}
-		if currentHash == prevHash {
+		if curItem.hash == prev.Hash {
 			if len(parents) == 1 && curItem.MergedChildren == nil && curItem.IdenticalToChild {
 				// commit that has 1 parent and 1 child and is the same as both, bypass it completely
 				b.q.Push(&queueItem{
@@ -268,6 +261,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 					Commit:           prev.Commit,
 					path:             prev.Path,
 					mode:             prev.Mode,
+					hash:             prev.Hash,
 					Contents:         curItem.Contents,
 					NeedsMap:         curItem.NeedsMap, // reuse the NeedsMap as we are throwing away this item
 					IdenticalToChild: true,
@@ -279,6 +273,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 					Commit:           prev.Commit,
 					path:             prev.Path,
 					mode:             prev.Mode,
+					hash:             prev.Hash,
 					Contents:         curItem.Contents,
 					NeedsMap:         append([]lineMap(nil), curItem.NeedsMap...), // create new slice and copy
 					IdenticalToChild: true,
@@ -290,12 +285,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 			continue
 		}
 
-		// get the contents of the file
-		file, err := prev.Commit.File(prev.Path)
-		if err != nil {
-			return false, err
-		}
-		prevContents, err := file.Contents()
+		prevContents, err := prev.File.Contents()
 		if err != nil {
 			return false, err
 		}
@@ -347,6 +337,7 @@ func (b *blame) addBlames(curItems []*queueItem) (bool, error) {
 				prev.Commit,
 				prev.Path,
 				prev.Mode,
+				prev.Hash,
 				prevContents,
 				getFromParent,
 				0,
@@ -490,6 +481,7 @@ type queueItem struct {
 	Commit                  *object.Commit
 	path                    string
 	mode                    filemode.FileMode
+	hash                    plumbing.Hash // the blob of path in Commit
 	Contents                string
 	NeedsMap                []lineMap
 	numParentsNeedResolving int
@@ -538,9 +530,16 @@ type parentCommit struct {
 	Commit *object.Commit
 	Path   string
 	Mode   filemode.FileMode
+	Hash   plumbing.Hash // the blob of Path in Commit
+	// File is the file at Path in Commit. It is only read when Hash differs
+	// from the child's, as its contents are then needed for the diff.
+	File *object.File
 }
 
-func parentsContainingPath(path string, mode filemode.FileMode, c *object.Commit) ([]parentCommit, error) {
+// parentsContainingPath returns the parents of c that have the file at path,
+// or the file it was renamed from. mode and hash are the file's mode and blob
+// in c.
+func parentsContainingPath(path string, mode filemode.FileMode, hash plumbing.Hash, c *object.Commit) ([]parentCommit, error) {
 	// TODO: benchmark this method making git.object.Commit.parent public instead of using
 	// an iterator
 	var result []parentCommit
@@ -564,11 +563,12 @@ func parentsContainingPath(path string, mode filemode.FileMode, c *object.Commit
 		if err == nil && entry.Mode != filemode.Dir && entry.Mode&0o170000 != mode&0o170000 {
 			continue
 		}
-		if err == nil {
-			_, err = tree.File(path)
+		var file *object.File
+		if err == nil && entry.Hash != hash {
+			file, err = tree.File(path)
 		}
 		if err == nil {
-			result = append(result, parentCommit{parent, path, entry.Mode})
+			result = append(result, parentCommit{parent, path, entry.Mode, entry.Hash, file})
 		} else {
 			// look for renames
 			patch, err := parent.Patch(c)
@@ -578,19 +578,17 @@ func parentsContainingPath(path string, mode filemode.FileMode, c *object.Commit
 				for _, fp := range patch.FilePatches() {
 					from, to := fp.Files()
 					if from != nil && to != nil && to.Path() == path {
-						result = append(result, parentCommit{parent, from.Path(), from.Mode()})
+						var fromFile *object.File
+						if from.Hash() != hash {
+							if fromFile, err = tree.File(from.Path()); err != nil {
+								return nil, err
+							}
+						}
+						result = append(result, parentCommit{parent, from.Path(), from.Mode(), from.Hash(), fromFile})
 						break
 					}
 				}
 			}
 		}
 	}
-}
-
-func blobHash(path string, commit *object.Commit) (plumbing.Hash, error) {
-	file, err := commit.File(path)
-	if err != nil {
-		return plumbing.ZeroHash, err
-	}
-	return file.Hash, nil
 }

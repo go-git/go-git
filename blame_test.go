@@ -149,6 +149,92 @@ func (s *BlameSuite) TestBlameMergeWithFileTypeChangeInFirstParent() {
 	s.Equal([]plumbing.Hash{base, edit, base}, h.blame(merge, "p"))
 }
 
+func (s *BlameSuite) TestBlameRevertedEdit() {
+	h := newBlameHistory(s)
+	added := h.commit(h.tree(h.file("f", "a\nm\nn\n")))
+	rewritten := h.commit(h.tree(h.file("f", "a\nz\n")), added)
+	edited := h.commit(h.tree(h.file("f", "m\nn\na\nz\n")), rewritten)
+	reverted := h.commit(h.tree(h.file("f", "a\nz\n")), edited)
+
+	// reverted has the same blob as rewritten, but edited, between them,
+	// moves m and n from added before a.
+	s.Equal([]plumbing.Hash{added, rewritten}, h.blame(reverted, "f"))
+}
+
+func (s *BlameSuite) TestBlameMergeOfTwoEdits() {
+	h := newBlameHistory(s)
+	base := h.commit(h.tree(h.file("f", "a\nb\nc\n")))
+	left := h.commit(h.tree(h.file("f", "A\nb\nc\n")), base)
+	right := h.commit(h.tree(h.file("f", "a\nb\nC\n")), base)
+	merge := h.commit(h.tree(h.file("f", "A\nb\nC\n")), left, right)
+
+	s.Equal([]plumbing.Hash{left, base, right}, h.blame(merge, "f"))
+}
+
+func (s *BlameSuite) TestBlameMergeIdenticalToSecondParent() {
+	h := newBlameHistory(s)
+	base := h.commit(h.tree(h.file("f", "a\nb\nc\n"), h.file("g", "1\n")))
+	branch := h.commit(h.tree(h.file("f", "a\nB\nc\n"), h.file("g", "1\n")), base)
+	unrelated := h.commit(h.tree(h.file("f", "a\nb\nc\n"), h.file("g", "2\n")), base)
+	unrelated = h.commit(h.tree(h.file("f", "a\nb\nc\n"), h.file("g", "3\n")), unrelated)
+	merge := h.commit(h.tree(h.file("f", "a\nB\nc\n"), h.file("g", "3\n")), unrelated, branch)
+
+	s.Equal([]plumbing.Hash{base, branch, base}, h.blame(merge, "f"))
+}
+
+func (s *BlameSuite) TestBlameFileReplacingDirectory() {
+	h := newBlameHistory(s)
+	directory := h.commit(h.tree(h.dir("p", h.file("x", "x\n"))))
+	file := h.commit(h.tree(h.file("p", "a\nb\n")), directory)
+
+	s.Equal([]plumbing.Hash{file, file}, h.blame(file, "p"))
+}
+
+func (s *BlameSuite) TestBlameFileBelowFormerFile() {
+	h := newBlameHistory(s)
+	file := h.commit(h.tree(h.file("a", "x\n")))
+	below := h.commit(h.tree(h.dir("a", h.file("b", "y\n"))), file)
+
+	s.Equal([]plumbing.Hash{below}, h.blame(below, "a/b"))
+}
+
+func (s *BlameSuite) TestBlameRename() {
+	h := newBlameHistory(s)
+	added := h.commit(h.tree(h.dir("d", h.file("f", "a\nb\nc\n"))))
+	renamed := h.commit(h.tree(h.dir("d", h.file("g", "a\nb\nc\n"))), added)
+
+	s.Equal([]plumbing.Hash{added, added, added}, h.blame(renamed, "d/g"))
+}
+
+func (s *BlameSuite) TestBlameRenameWithEdit() {
+	h := newBlameHistory(s)
+	added := h.commit(h.tree(h.dir("d", h.file("f", "a\nb\nc\nd\ne\n"))))
+	renamed := h.commit(h.tree(h.dir("d", h.file("g", "a\nb\nC\nd\ne\n"))), added)
+
+	s.Equal([]plumbing.Hash{added, added, renamed, added, added}, h.blame(renamed, "d/g"))
+}
+
+func (s *BlameSuite) TestBlameReadsOnlyChangedBlobs() {
+	h := newBlameHistory(s)
+	tip := h.commit(h.tree(h.file("f", "a\n"), h.file("g", "0")))
+	for i := 1; i < 6; i++ {
+		tip = h.commit(h.tree(h.file("f", "a\n"), h.file("g", fmt.Sprint(i))), tip)
+	}
+	for i := 6; i < 12; i++ {
+		tip = h.commit(h.tree(h.file("f", "a\nb\n"), h.file("g", fmt.Sprint(i))), tip)
+	}
+
+	lookups := make(blameObjectLookups)
+	c, err := object.GetCommit(&countingObjectStorer{EncodedObjectStorer: h.storage, lookups: lookups}, tip)
+	s.Require().NoError(err)
+	clear(lookups)
+	_, err = Blame(c, "f")
+	s.Require().NoError(err)
+
+	s.Equal(12, lookups[plumbing.TreeObject], "one tree per commit")
+	s.Equal(2, lookups[plumbing.BlobObject], "f at the tip, and before it was edited")
+}
+
 // blameHistory writes a history to memory, for blaming histories that no
 // fixture has.
 type blameHistory struct {
