@@ -59,7 +59,7 @@ func FuzzWriterReaderRoundTrip(f *testing.F) {
 		if err != nil {
 			t.Fatalf("NewReader: %v", err)
 		}
-		t.Cleanup(func() { _ = r.Close() })
+		defer r.Close()
 
 		gotType, gotSize, err := r.Header()
 		if err != nil {
