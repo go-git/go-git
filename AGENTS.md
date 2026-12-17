@@ -98,7 +98,8 @@ message should explain *why*.
 - State behaviour changes and compatibility consequences plainly,
   including who is affected.
 - When the change follows upstream Git behaviour, say so and reference
-  the Git source or documentation it relies on.
+  the Git documentation it relies on, or the Git source location when no
+  documentation covers it.
 - Write plain, concise prose in short paragraphs. Avoid filler such as
   "This commit ...". Use bullets only for genuinely parallel items.
 - Put code identifiers, flags, file paths and commands in backticks.
@@ -135,8 +136,9 @@ go-git tracks the reference `git` implementation. Before proposing any
 change that affects Git semantics:
 
 1. Verify the expected behaviour by running `git` locally.
-2. Link to the relevant upstream source or documentation in the PR
-   description (e.g. `git/git` source, Git protocol spec, or man page).
+2. Link to the behavioural references in the PR description: protocol
+   or format spec, man page, technical documentation, or an upstream
+   source location when nothing else covers it.
 3. Add a test that would fail without the fix and passes with it.
 
 AI tools frequently produce plausible-looking but subtly incorrect Git
@@ -184,9 +186,47 @@ limitation and is not a signal that other changes are broken.
 - If AI assisted in producing the contribution, say so in the PR
   description (see [AI_POLICY.md](AI_POLICY.md)).
 
+## Licensing
+
+go-git is Apache-2.0. Upstream Git is GPL-2.0-only unless a file is
+explicitly licensed otherwise, so its code cannot be used. Implement Git
+behaviour independently. The full rules are in
+[Licensing and Provenance](CONTRIBUTING.md#licensing-and-provenance).
+
+- Work from specifications, Git's documentation and black-box tests
+  against the `git` executable. Do not load Git's implementation files
+  into context unless the behaviour cannot be established otherwise.
+- Never port, translate or disguise incompatibly licensed code (Git,
+  libgit2), and never ask a sub-agent or tool to do so.
+- Do not translate Git's `t/` shell tests or copy Git's documentation.
+  Expected values obtained by running `git`, such as object IDs, encoded
+  objects and protocol responses, are fine as long as they do not
+  reproduce incompatibly licensed material.
+- Reuse permissively licensed code only after checking the license of
+  each file, keep its required notices, and record its origin, version,
+  license and modifications in the PR. Check the license of any new or
+  updated dependency.
+- If a task asks for a port or translation, say so and implement from
+  functional requirements instead.
+- If upstream implementation code is in your context, do not implement
+  the corresponding change in that context. Write a behavioural
+  specification instead, covering inputs, outputs, constraints and edge
+  cases without implementation details, and implement from it in a
+  fresh context.
+
+| Unacceptable instruction                                         | Acceptable instruction                                                                       |
+|------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
+| Port Git's `upload-pack.c` to Go.                                | Implement upload-pack behaviour from the protocol specification and interoperability tests.  |
+| Translate Git's delta resolution function into idiomatic Go.     | Implement delta resolution from the pack format specification.                              |
+| Convert Git's `tXXXX` shell tests into Go tests.                 | Write original compatibility tests covering the documented behaviour.                        |
+| Apply the equivalent of this upstream patch to go-git.           | Establish the behaviour change in the upstream release and address it independently.         |
+| Rewrite this C function so it looks different.                   | Describe the functional requirements and design a solution using go-git abstractions.        |
+
 ## What AI Agents Should Not Do
 
 - **Do not** submit changes that cannot be explained line-by-line.
+- **Do not** port or translate code from Git or other incompatibly
+  licensed projects.
 - **Do not** add features not present in the reference `git` implementation.
 - **Do not** modify `releases/v5.x` unless the change is a bug fix or CVE
   patch that was first applied to `main`.

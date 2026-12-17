@@ -17,9 +17,10 @@ When reviewing pull requests in this repository, focus on correctness, maintaina
 
 ## Git compatibility
 
-- Any Git-specific behavior must be checked against the upstream Git implementation, `git/git`.
+- Any Git-specific behavior must be checked against upstream Git, preferring its documentation, protocol and format specifications, and the behavior of the `git` executable over reading its implementation.
 - Flag PRs where Git behavior appears to be assumed rather than verified.
 - Highlight any gaps, ambiguities, or behavioral differences so a human reviewer can double-check them against upstream Git.
+- Flag code, tests or comments that look ported or translated from upstream Git or other incompatibly licensed sources, and new or bumped dependencies with unclear licensing (see "Licensing and Provenance" in `CONTRIBUTING.md`).
 
 ## Repository contents
 

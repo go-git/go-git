@@ -27,7 +27,8 @@ produced:
   architectural changes. PRs that ignore established patterns will be closed.
 - **Match git behaviour.** go-git tracks the reference Git implementation.
   AI tools may produce plausible-looking but subtly incorrect Git semantics.
-  Verify correctness against `git` before submitting. Provide links to upstream code or documentation whenever possible.
+  Verify correctness against `git` before submitting. Link to the Git
+  documentation or other behavioural references you relied on.
 - **Quality over quantity.** One well-understood, well-tested PR is worth more
   than many AI-assisted drive-by fixes. A flood of low-effort PRs exhausts
   maintainer attention and delays everyone in the queue.
@@ -39,6 +40,9 @@ produced:
   - No third-party copyrighted material has been reproduced without a compatible
     open source license and proper attribution.
   - When AI tools are used, their terms do not impose restrictions incompatible with Apache 2.0.
+  - No incompatibly licensed code, such as Git's GPL-2.0-only sources, has been
+    ported or translated, by you or by an AI tool. AI output is not exempt
+    from copyright. See [Licensing and Provenance](CONTRIBUTING.md#licensing-and-provenance).
 
 ## Disclosure
 
