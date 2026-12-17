@@ -2,6 +2,7 @@ package objfile
 
 import (
 	"bytes"
+	"compress/zlib"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -100,4 +101,70 @@ func (s *SuiteReader) TestReaderReadAfterHeaderError(c *C) {
 	n, readErr := r.Read(buf[:])
 	c.Assert(readErr, NotNil)
 	c.Assert(n, Equals, 0)
+}
+
+func deflateObject(c *C, raw string) *bytes.Buffer {
+	var buf bytes.Buffer
+	w := zlib.NewWriter(&buf)
+	_, err := w.Write([]byte(raw))
+	c.Assert(err, IsNil)
+	c.Assert(w.Close(), IsNil)
+	return &buf
+}
+
+func (s *SuiteReader) TestReadEnforcesDeclaredSize(c *C) {
+	tests := []struct {
+		name    string
+		raw     string
+		content string
+		err     error
+	}{
+		{name: "exact", raw: "blob 2\x00AB", content: "AB"},
+		{name: "empty", raw: "blob 0\x00", content: ""},
+		{name: "longer than declared", raw: "blob 1\x00AB", err: ErrOverflow},
+		{name: "shorter than declared", raw: "blob 2\x00A", err: io.ErrUnexpectedEOF},
+		{name: "empty but declared", raw: "blob 1\x00", err: io.ErrUnexpectedEOF},
+		{name: "data after empty object", raw: "blob 0\x00A", err: ErrOverflow},
+	}
+
+	for _, tt := range tests {
+		r, err := NewReader(deflateObject(c, tt.raw))
+		c.Assert(err, IsNil, Commentf(tt.name))
+
+		_, _, err = r.Header()
+		c.Assert(err, IsNil, Commentf(tt.name))
+
+		content, err := io.ReadAll(r)
+		c.Assert(r.Close(), IsNil, Commentf(tt.name))
+		if tt.err != nil {
+			c.Assert(err, Equals, tt.err, Commentf(tt.name))
+			continue
+		}
+		c.Assert(err, IsNil, Commentf(tt.name))
+		c.Assert(string(content), Equals, tt.content, Commentf(tt.name))
+	}
+}
+
+func (s *SuiteReader) TestReadHashCoversDeclaredSizeOnly(c *C) {
+	r, err := NewReader(deflateObject(c, "blob 1\x00AB"))
+	c.Assert(err, IsNil)
+	defer r.Close()
+
+	_, _, err = r.Header()
+	c.Assert(err, IsNil)
+
+	p := make([]byte, 8)
+	n, err := r.Read(p)
+	c.Assert(err, IsNil)
+	c.Assert(string(p[:n]), Equals, "A")
+	c.Assert(r.Hash(), Equals, plumbing.NewHash("8c7e5a667f1b771847fe88c01c3de34413a1b220"))
+}
+
+func (s *SuiteReader) TestHeaderRejectsNegativeSize(c *C) {
+	r, err := NewReader(deflateObject(c, "blob -1\x00"))
+	c.Assert(err, IsNil)
+	defer r.Close()
+
+	_, _, err = r.Header()
+	c.Assert(err, Equals, ErrNegativeSize)
 }

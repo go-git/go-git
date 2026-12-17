@@ -25,6 +25,9 @@ type Reader struct {
 	zlib    io.Reader
 	zlibref sync.ZLibReader
 	hasher  plumbing.Hasher
+
+	remaining int64
+	end       error
 }
 
 // NewReader returns a new Reader reading from r.
@@ -63,6 +66,10 @@ func (r *Reader) Header() (t plumbing.ObjectType, size int64, err error) {
 		err = ErrHeader
 		return
 	}
+	if size < 0 {
+		err = ErrNegativeSize
+		return
+	}
 
 	defer r.prepareForRead(t, size)
 	return
@@ -92,6 +99,7 @@ func (r *Reader) readUntil(delim byte) ([]byte, error) {
 func (r *Reader) prepareForRead(t plumbing.ObjectType, size int64) {
 	r.hasher = plumbing.NewHasher(t, size)
 	r.multi = io.TeeReader(r.zlib, r.hasher)
+	r.remaining = size
 }
 
 // Read reads len(p) bytes into p from the object data stream. It returns
@@ -103,11 +111,50 @@ func (r *Reader) prepareForRead(t plumbing.ObjectType, size int64) {
 // either in the current call if n > 0 or in a subsequent call.
 //
 // Read returns ErrHeaderNotRead if Header has not been called successfully.
+// The data stream must hold exactly the number of bytes declared in the
+// header: Read returns io.ErrUnexpectedEOF if it ends early and ErrOverflow
+// if it continues past them.
 func (r *Reader) Read(p []byte) (n int, err error) {
 	if r.multi == nil {
 		return 0, ErrHeaderNotRead
 	}
-	return r.multi.Read(p)
+	if r.remaining == 0 {
+		return 0, r.checkEnd()
+	}
+	if int64(len(p)) > r.remaining {
+		p = p[:r.remaining]
+	}
+
+	n, err = r.multi.Read(p)
+	r.remaining -= int64(n)
+	if err == io.EOF {
+		if r.remaining > 0 {
+			return n, io.ErrUnexpectedEOF
+		}
+		r.end = io.EOF
+	}
+	return n, err
+}
+
+// checkEnd reports whether the data stream ends where the header says it
+// does. Bytes beyond the declared size make the object malformed, so it
+// reads one more byte to tell the end of the stream from trailing data.
+func (r *Reader) checkEnd() error {
+	if r.end != nil {
+		return r.end
+	}
+
+	var b [1]byte
+	n, err := io.ReadFull(r.zlib, b[:])
+	switch {
+	case n > 0:
+		r.end = ErrOverflow
+	case err == io.EOF:
+		r.end = io.EOF
+	default:
+		return err
+	}
+	return r.end
 }
 
 // Hash returns the hash of the object data stream that has been read so far.
