@@ -570,6 +570,15 @@ func TestStatusReadsInfoExcludeFromGitDir(t *testing.T) {
 			run(t, "-C", main, "-c", "user.name=test", "-c", "user.email=test@example.com",
 				"commit", "-q", "--allow-empty", "-m", "init")
 			run(t, "-C", main, "worktree", "add", "-b", "linked", linked)
+
+			// Git reads info/exclude only from the common directory, so a
+			// file in the worktree's own git directory must not apply.
+			dotGit, err := os.ReadFile(filepath.Join(linked, GitDirName))
+			require.NoError(t, err)
+			ownGitDir := strings.TrimSpace(strings.TrimPrefix(string(dotGit), "gitdir:"))
+			require.NoError(t, os.MkdirAll(filepath.Join(ownGitDir, "info"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(ownGitDir, "info", "exclude"), []byte("kept.txt\n"), 0o644))
+
 			return linked, filepath.Join(main, GitDirName)
 		},
 	}} {
