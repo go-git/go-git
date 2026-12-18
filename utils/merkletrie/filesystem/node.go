@@ -44,11 +44,13 @@ type Options struct {
 	// when ignored, so modifications to them are still reported.
 	//
 	// It is the scope in effect at the root of the walk, normally
-	// gitignore.NewScope of gitignore.RootPatterns plus any patterns the
-	// caller supplies. The walk derives each directory's scope from the
-	// listing it already takes, so a .gitignore is opened only in directories
-	// actually visited and never below an excluded one, and an excluded
-	// directory stays authoritative for everything under it.
+	// gitignore.NewScope of the repository's info/exclude patterns
+	// (gitignore.InfoExcludePatterns), then those of the root .gitignore
+	// (gitignore.DirPatterns), then any the caller supplies. The walk
+	// derives each directory's scope from the listing it already takes, so
+	// a .gitignore is opened only in directories actually visited and never
+	// below an excluded one, and an excluded directory stays authoritative
+	// for everything under it.
 	//
 	// Requires Index to be set: without an index there is no way to identify
 	// tracked entries, so the scope is treated as a no-op.

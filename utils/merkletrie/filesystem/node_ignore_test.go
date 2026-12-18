@@ -29,7 +29,7 @@ func blobHash(t *testing.T, content []byte) plumbing.Hash {
 }
 
 // scope builds a root gitignore.Scope from patterns declared at the top of
-// the walk, as RootPatterns would return them.
+// the walk, as info/exclude and the root .gitignore would declare them.
 func scope(patterns ...string) *gitignore.Scope {
 	ps := make([]gitignore.Pattern, 0, len(patterns))
 	for _, p := range patterns {

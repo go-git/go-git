@@ -6305,3 +6305,51 @@ func TestCleanRefusesRemovalThroughSwappedSymlink(t *testing.T) {
 		})
 	}
 }
+
+// openWithInfoExclude returns a worktree with the untracked files "kept" and
+// "scratch/f", where the repository's info/exclude excludes scratch/.
+func openWithInfoExclude(t *testing.T) (*Worktree, billy.Filesystem) {
+	t.Helper()
+
+	fs := memfs.New()
+	dotGit, err := fs.Chroot(GitDirName)
+	require.NoError(t, err)
+	r, err := Init(filesystem.NewStorage(dotGit, cache.NewObjectLRUDefault()), WithWorkTree(fs))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+
+	require.NoError(t, util.WriteFile(dotGit, "info/exclude", []byte("scratch/\n"), 0o644))
+	require.NoError(t, util.WriteFile(fs, "kept", []byte("x\n"), 0o644))
+	require.NoError(t, util.WriteFile(fs, "scratch/f", []byte("x\n"), 0o644))
+
+	w, err := r.Worktree()
+	require.NoError(t, err)
+	return w, fs
+}
+
+func TestCleanKeepsFilesExcludedByInfoExclude(t *testing.T) {
+	t.Parallel()
+
+	w, fs := openWithInfoExclude(t)
+	require.NoError(t, w.Clean(&CleanOptions{Dir: true}))
+
+	_, err := fs.Stat("scratch/f")
+	require.NoError(t, err, "git clean -fd keeps files excluded by info/exclude")
+	_, err = fs.Stat("kept")
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestAddAllSkipsFilesExcludedByInfoExclude(t *testing.T) {
+	t.Parallel()
+
+	w, _ := openWithInfoExclude(t)
+	require.NoError(t, w.AddWithOptions(&AddOptions{All: true}))
+
+	idx, err := w.r.Storer.Index()
+	require.NoError(t, err)
+	names := make([]string, 0, len(idx.Entries))
+	for _, e := range idx.Entries {
+		names = append(names, e.Name)
+	}
+	assert.Equal(t, []string{"kept"}, names)
+}

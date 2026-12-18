@@ -20,6 +20,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/format/gitignore"
 	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/utils/convert"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 	"github.com/go-git/go-git/v6/utils/merkletrie"
@@ -198,17 +199,19 @@ func (w *Worktree) diffIndexWithWorktree(cfg *config.Config, idx *index.Index, r
 }
 
 // ignoreScope builds the ignore scope in effect at the root of the worktree:
-// .git/info/exclude, the root .gitignore, then any patterns supplied by the
-// caller, in ascending order of priority. Ignore files in subdirectories are
-// read by the walk itself, only where it goes.
+// info/exclude, the root .gitignore, then any patterns supplied by the caller,
+// in ascending order of priority. Ignore files in subdirectories are read by
+// the walk itself, only where it goes.
 func (w *Worktree) ignoreScope() *gitignore.Scope {
-	// A worktree whose root cannot be listed yields no patterns rather than an
-	// error, as collecting them did before: the walk itself already treats a
-	// missing root as an empty tree, and Status should not start failing for
-	// worktrees it used to report on.
-	patterns, err := gitignore.RootPatterns(w.filesystem)
-	if err != nil {
-		patterns = nil
+	patterns := w.infoExcludePatterns()
+
+	// A root .gitignore that cannot be read adds no patterns rather than an
+	// error, and the info/exclude patterns still apply. A missing worktree
+	// root is the same as a missing file, which the walk treats as an empty
+	// tree, and Status should not start failing for worktrees it used to
+	// report on.
+	if root, err := gitignore.DirPatterns(w.filesystem, nil); err == nil {
+		patterns = append(patterns, root...)
 	}
 
 	patterns = append(patterns, w.Excludes...)
@@ -218,6 +221,25 @@ func (w *Worktree) ignoreScope() *gitignore.Scope {
 	// down; returning nil here would mean never looking.
 
 	return gitignore.NewScope(patterns)
+}
+
+// infoExcludePatterns returns the rules in the repository's info/exclude file.
+// They come from storage because the worktree filesystem refuses paths inside
+// .git, and because in a linked worktree or with a separate git directory .git
+// is not a directory to open. A storer without a filesystem, or an unreadable
+// file, yields no patterns, as git carries on without the file.
+func (w *Worktree) infoExcludePatterns() []gitignore.Pattern {
+	s, ok := w.r.Storer.(storer.FilesystemStorer)
+	if !ok || s.Filesystem() == nil {
+		return nil
+	}
+
+	patterns, err := gitignore.InfoExcludePatterns(s.Filesystem())
+	if err != nil {
+		return nil
+	}
+
+	return patterns
 }
 
 func (w *Worktree) getSubmodulesStatus(cfg *config.Config) (map[string]plumbing.Hash, error) {

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/memfs"
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/go-git/go-billy/v6/util"
@@ -24,6 +25,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/storage/filesystem"
+	"github.com/go-git/go-git/v6/storage/memory"
 )
 
 // For additional context: #1159.
@@ -276,6 +278,21 @@ func TestStatusMatchesReferenceGitForIgnoreLayouts(t *testing.T) {
 			"outer/keep.txt":           "x\n",
 		},
 	}, {
+		name: "rule in info/exclude",
+		files: map[string]string{
+			".git/info/exclude": "excluded/\n",
+			"excluded/file":     "x\n",
+			"kept.txt":          "x\n",
+		},
+	}, {
+		name: "root .gitignore overrides info/exclude",
+		files: map[string]string{
+			".git/info/exclude": "*.log\n",
+			".gitignore":        "!keep.log\n",
+			"keep.log":          "x\n",
+			"other.log":         "x\n",
+		},
+	}, {
 		name: "children excluded but one re-included",
 		files: map[string]string{
 			".gitignore":      "foo/*\n!foo/bar\n",
@@ -512,4 +529,120 @@ func TestGitReportsFilteredUntrackedNames(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestStatusReadsInfoExcludeFromGitDir checks that info/exclude is found when
+// the git directory is not at .git in the worktree. Status must match reference
+// git, which reads the file from the common git directory.
+//
+// Skipped under -short or without a git binary.
+func TestStatusReadsInfoExcludeFromGitDir(t *testing.T) {
+	t.Parallel()
+	if testing.Short() {
+		t.Skip("oracle disabled: -short")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("oracle disabled: git not found: %v", err)
+	}
+
+	run := func(t *testing.T, args ...string) {
+		t.Helper()
+		require.NoError(t, gitenv.Command("git", args...).Run())
+	}
+
+	for _, tc := range []struct {
+		name string
+		// setup returns the worktree to open and the git directory that holds
+		// info/exclude.
+		setup func(t *testing.T, base string) (worktree, gitDir string)
+	}{{
+		name: "separate git directory",
+		setup: func(t *testing.T, base string) (string, string) {
+			worktree, gitDir := filepath.Join(base, "repo"), filepath.Join(base, "storage")
+			run(t, "init", "-q", "--separate-git-dir", gitDir, worktree)
+			return worktree, gitDir
+		},
+	}, {
+		name: "linked worktree",
+		setup: func(t *testing.T, base string) (string, string) {
+			main, linked := filepath.Join(base, "main"), filepath.Join(base, "linked")
+			run(t, "-c", "init.defaultBranch=main", "init", "-q", main)
+			run(t, "-C", main, "-c", "user.name=test", "-c", "user.email=test@example.com",
+				"commit", "-q", "--allow-empty", "-m", "init")
+			run(t, "-C", main, "worktree", "add", "-b", "linked", linked)
+
+			// Git reads info/exclude only from the common directory, so a
+			// file in the worktree's own git directory must not apply.
+			dotGit, err := os.ReadFile(filepath.Join(linked, GitDirName))
+			require.NoError(t, err)
+			ownGitDir := strings.TrimSpace(strings.TrimPrefix(string(dotGit), "gitdir:"))
+			require.NoError(t, os.MkdirAll(filepath.Join(ownGitDir, "info"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(ownGitDir, "info", "exclude"), []byte("kept.txt\n"), 0o644))
+
+			return linked, filepath.Join(main, GitDirName)
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			worktree, gitDir := tc.setup(t, t.TempDir())
+
+			require.NoError(t, os.MkdirAll(filepath.Join(gitDir, "info"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(gitDir, "info", "exclude"), []byte("excluded\n"), 0o644))
+			for _, name := range []string{"excluded", "kept.txt"} {
+				require.NoError(t, os.WriteFile(filepath.Join(worktree, name), []byte("x\n"), 0o644))
+			}
+
+			out, err := gitenv.Command("git", "-C", worktree, "ls-files", "--others", "--exclude-standard").Output()
+			require.NoError(t, err)
+			require.Equal(t, "kept.txt", strings.TrimSpace(string(out)))
+
+			repo, err := PlainOpen(worktree)
+			require.NoError(t, err)
+			defer func() { _ = repo.Close() }()
+
+			wt, err := repo.Worktree()
+			require.NoError(t, err)
+
+			st, err := wt.Status()
+			require.NoError(t, err)
+
+			got := map[string]bool{}
+			for path, s := range st {
+				if s.Worktree == Untracked {
+					got[path] = true
+				}
+			}
+
+			assert.Equal(t, map[string]bool{"kept.txt": true}, got)
+		})
+	}
+}
+
+// nilFilesystemStorer is a storer that implements storer.FilesystemStorer
+// but has no filesystem to offer.
+type nilFilesystemStorer struct {
+	*memory.Storage
+}
+
+func (nilFilesystemStorer) Filesystem() billy.Filesystem { return nil }
+
+func TestStatusWithStorerWithoutFilesystem(t *testing.T) {
+	t.Parallel()
+
+	storage, fs := memory.NewStorage(), memfs.New()
+	_, err := Init(storage, WithWorkTree(fs))
+	require.NoError(t, err)
+	require.NoError(t, util.WriteFile(fs, "file", []byte("x\n"), 0o644))
+
+	r, err := Open(nilFilesystemStorer{storage}, fs)
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+
+	w, err := r.Worktree()
+	require.NoError(t, err)
+
+	status, err := w.Status()
+	require.NoError(t, err)
+	assert.Equal(t, Untracked, status.File("file").Worktree)
 }
