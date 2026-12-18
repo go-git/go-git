@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -45,8 +46,10 @@ func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error
 		return plumbing.ZeroHash, err
 	}
 
+	var idx *index.Index
 	if opts.All {
-		if err := w.autoAddModifiedAndDeleted(); err != nil {
+		var err error
+		if idx, err = w.autoAddModifiedAndDeleted(); err != nil {
 			return plumbing.ZeroHash, err
 		}
 	}
@@ -64,13 +67,17 @@ func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error
 		opts.Parents = headCommit.ParentHashes
 	}
 
-	idx, err := w.r.Storer.Index()
-	if err != nil {
-		return plumbing.ZeroHash, err
+	if idx == nil {
+		var err error
+		if idx, err = w.r.Storer.Index(); err != nil {
+			return plumbing.ZeroHash, err
+		}
 	}
 
 	// First handle the case of the first commit in the repository being empty.
-	if len(opts.Parents) == 0 && len(idx.Entries) == 0 && !opts.AllowEmptyCommits {
+	// Intent-to-add entries are not committed, so they do not count.
+	if len(opts.Parents) == 0 && !opts.AllowEmptyCommits &&
+		!slices.ContainsFunc(idx.Entries, func(e *index.Entry) bool { return !e.IntentToAdd }) {
 		return plumbing.ZeroHash, ErrEmptyCommit
 	}
 
@@ -102,36 +109,54 @@ func (w *Worktree) Commit(msg string, opts *CommitOptions) (plumbing.Hash, error
 		return plumbing.ZeroHash, err
 	}
 
+	// Like git, commit -a only keeps its staging once a commit is made.
+	if opts.All {
+		if err := w.r.Storer.SetIndex(idx); err != nil {
+			return plumbing.ZeroHash, err
+		}
+	}
+
 	return commit, w.updateHEAD(commit)
 }
 
-func (w *Worktree) autoAddModifiedAndDeleted() error {
+// autoAddModifiedAndDeleted stages modified and deleted files on a copy of
+// the index, the caller stores it once the commit is made.
+func (w *Worktree) autoAddModifiedAndDeleted() (*index.Index, error) {
 	cfg, err := w.r.Config()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	s, err := w.Status()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	idx, err := w.r.Storer.Index()
+	stored, err := w.r.Storer.Index()
 	if err != nil {
-		return err
+		return nil, err
 	}
+
+	// Some storers return their live index, so edit a copy.
+	idx := *stored
+	idx.Entries = make([]*index.Entry, len(stored.Entries))
+	for i, e := range stored.Entries {
+		c := *e
+		idx.Entries[i] = &c
+	}
+	markIntentToAdd(&idx, s)
 
 	for path, fs := range s {
 		if fs.Worktree != Modified && fs.Worktree != Deleted {
 			continue
 		}
 
-		if _, _, err := w.doAddFile(cfg, idx, s, path, nil); err != nil {
-			return err
+		if _, _, err := w.doAddFile(cfg, &idx, s, path, nil); err != nil {
+			return nil, err
 		}
 	}
 
-	return w.r.Storer.SetIndex(idx)
+	return &idx, nil
 }
 
 func (w *Worktree) updateHEAD(commit plumbing.Hash) error {
@@ -231,6 +256,12 @@ func (h *buildTreeHelper) commitIndexEntry(e *index.Entry) error {
 	// behavior of #1773 was to accept the entry but never reach a
 	// healthy tree. Skip them here so the resulting tree is well-formed.
 	if e.Hash.IsZero() {
+		return nil
+	}
+
+	// "git add -N" entries only record that the path will be added later.
+	// Git leaves them out of the tree, it does not commit an empty blob.
+	if e.IntentToAdd {
 		return nil
 	}
 

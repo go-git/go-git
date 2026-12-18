@@ -240,6 +240,121 @@ func (s *WorktreeSuite) TestNothingToCommit() {
 	s.Require().NoError(err)
 }
 
+func (s *WorktreeSuite) TestCommitSkipsIntentToAdd() {
+	fs := memfs.New()
+	r, err := Init(memory.NewStorage(), WithWorkTree(fs))
+	s.Require().NoError(err)
+	defer func() { _ = r.Close() }()
+
+	w, err := r.Worktree()
+	s.Require().NoError(err)
+
+	addIntentToAdd := func(name, content string) {
+		s.Require().NoError(util.WriteFile(fs, name, []byte(content), 0o644))
+		idx, err := r.Storer.Index()
+		s.Require().NoError(err)
+		e, err := idx.Add(name)
+		s.Require().NoError(err)
+		e.Hash = plumbing.NewHash("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+		e.Mode = filemode.Regular
+		e.IntentToAdd = true
+		s.Require().NoError(r.Storer.SetIndex(idx))
+	}
+
+	// Only an intent-to-add entry: nothing to commit, as in git.
+	addIntentToAdd("new", "later")
+	_, err = w.Commit("first\n", &CommitOptions{Author: defaultSignature()})
+	s.ErrorIs(err, ErrEmptyCommit)
+
+	s.Require().NoError(util.WriteFile(fs, "foo", []byte("foo"), 0o644))
+	_, err = w.Add("foo")
+	s.Require().NoError(err)
+	hash, err := w.Commit("first\n", &CommitOptions{Author: defaultSignature()})
+	s.Require().NoError(err)
+
+	commit, err := r.CommitObject(hash)
+	s.Require().NoError(err)
+	tree, err := commit.Tree()
+	s.Require().NoError(err)
+	s.Len(tree.Entries, 1)
+	s.Equal("foo", tree.Entries[0].Name)
+
+	_, err = w.Commit("second\n", &CommitOptions{Author: defaultSignature()})
+	s.ErrorIs(err, ErrEmptyCommit)
+
+	// Adding the path stages its content and clears the flag.
+	_, err = w.Add("new")
+	s.Require().NoError(err)
+	hash, err = w.Commit("second\n", &CommitOptions{Author: defaultSignature()})
+	s.Require().NoError(err)
+	s.assertTreeFile(r, hash, "new", "later")
+
+	// An empty file matches the intent-to-add hash, so status sees no
+	// change. Commit -a must still commit it, as git does.
+	addIntentToAdd("empty", "")
+	hash, err = w.Commit("third\n", &CommitOptions{Author: defaultSignature(), All: true})
+	s.Require().NoError(err)
+	s.assertTreeFile(r, hash, "empty", "")
+
+	// Same for Add.
+	addIntentToAdd("empty-add", "")
+	_, err = w.Add("empty-add")
+	s.Require().NoError(err)
+	hash, err = w.Commit("fourth\n", &CommitOptions{Author: defaultSignature()})
+	s.Require().NoError(err)
+	s.assertTreeFile(r, hash, "empty-add", "")
+
+	// "git rm --cached empty && git add -N empty" on a file that is
+	// already committed: the entry hash matches HEAD, and commit -a must
+	// still keep the file.
+	idx, err := r.Storer.Index()
+	s.Require().NoError(err)
+	e, err := idx.Entry("empty")
+	s.Require().NoError(err)
+	e.IntentToAdd = true
+	s.Require().NoError(r.Storer.SetIndex(idx))
+	hash, err = w.Commit("fifth\n", &CommitOptions{Author: defaultSignature(), All: true, AllowEmptyCommits: true})
+	s.Require().NoError(err)
+	s.assertTreeFile(r, hash, "empty", "")
+
+	// A deleted intent-to-add file: commit -a with nothing else to commit
+	// fails and leaves the index alone, as in git.
+	addIntentToAdd("gone", "x")
+	s.Require().NoError(fs.Remove("gone"))
+	_, err = w.Commit("sixth\n", &CommitOptions{Author: defaultSignature(), All: true})
+	s.ErrorIs(err, ErrEmptyCommit)
+	idx, err = r.Storer.Index()
+	s.Require().NoError(err)
+	e, err = idx.Entry("gone")
+	s.Require().NoError(err)
+	s.True(e.IntentToAdd)
+
+	// Once another change makes the commit, the entry is dropped.
+	s.Require().NoError(util.WriteFile(fs, "foo", []byte("foo2"), 0o644))
+	_, err = w.Commit("sixth\n", &CommitOptions{Author: defaultSignature(), All: true})
+	s.Require().NoError(err)
+	idx, err = r.Storer.Index()
+	s.Require().NoError(err)
+	_, err = idx.Entry("gone")
+	s.ErrorIs(err, index.ErrEntryNotFound)
+}
+
+func (s *WorktreeSuite) assertTreeFile(r *Repository, commitHash plumbing.Hash, name, content string) {
+	commit, err := r.CommitObject(commitHash)
+	s.Require().NoError(err)
+	f, err := commit.File(name)
+	s.Require().NoError(err)
+	got, err := f.Contents()
+	s.Require().NoError(err)
+	s.Equal(content, got)
+
+	idx, err := r.Storer.Index()
+	s.Require().NoError(err)
+	e, err := idx.Entry(name)
+	s.Require().NoError(err)
+	s.False(e.IntentToAdd)
+}
+
 func (s *WorktreeSuite) TestNothingToCommitNonEmptyRepo() {
 	fs := memfs.New()
 	r, err := Init(memory.NewStorage(), WithWorkTree(fs))

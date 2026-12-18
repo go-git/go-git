@@ -415,6 +415,7 @@ func (w *Worktree) doAdd(path string, ignorePattern []gitignore.Pattern, skipSta
 		if err2 != nil {
 			return plumbing.ZeroHash, err2
 		}
+		markIntentToAdd(idx, s)
 	}
 
 	path = filepath.Clean(path)
@@ -483,6 +484,7 @@ func (w *Worktree) AddGlob(pattern string) error {
 	if err != nil {
 		return err
 	}
+	markIntentToAdd(idx, s)
 
 	var saveIndex bool
 	for _, file := range files {
@@ -638,6 +640,17 @@ func (w *Worktree) doAddFileToIndex(idx *index.Index, filename string, h plumbin
 	return w.doUpdateFileToIndex(e, filename, h)
 }
 
+// markIntentToAdd marks the "git add -N" entries of idx as modified in s.
+// Their content is not staged yet, but status compares hashes, and an
+// empty file matches the placeholder hash, so it would look unmodified.
+func markIntentToAdd(idx *index.Index, s Status) {
+	for _, e := range idx.Entries {
+		if e.IntentToAdd {
+			s.File(e.Name).Worktree = Modified
+		}
+	}
+}
+
 func (w *Worktree) doUpdateFileToIndex(e *index.Entry, filename string, h plumbing.Hash) error {
 	info, err := w.filesystem.Lstat(filename)
 	if err != nil {
@@ -645,6 +658,7 @@ func (w *Worktree) doUpdateFileToIndex(e *index.Entry, filename string, h plumbi
 	}
 
 	e.Hash = h
+	e.IntentToAdd = false
 	e.ModifiedAt = info.ModTime()
 	e.Mode, err = filemode.NewFromOSFileMode(info.Mode())
 	if err != nil {
