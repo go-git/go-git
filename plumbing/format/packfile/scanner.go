@@ -317,7 +317,7 @@ func (r *Scanner) SeekFromStart(offset int64) error {
 
 // WriteObject writes the content of the given ObjectHeader to the provided writer.
 func (r *Scanner) WriteObject(oh *ObjectHeader, writer io.Writer) error {
-	if oh.content != nil && oh.content.Len() > 0 {
+	if oh.content != nil {
 		_, err := ioutil.CopyBufferPool(writer, oh.content)
 		return err
 	}
