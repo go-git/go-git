@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"testing/iotest"
 
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/format/packfile"
@@ -116,35 +117,129 @@ func deflateObject(c *C, raw string) *bytes.Buffer {
 
 func (s *SuiteReader) TestReadEnforcesDeclaredSize(c *C) {
 	tests := []struct {
-		name    string
-		raw     string
-		content string
-		err     error
+		name     string
+		raw      string
+		trailing string
+		content  string
+		err      error
 	}{
 		{name: "exact", raw: "blob 2\x00AB", content: "AB"},
 		{name: "empty", raw: "blob 0\x00", content: ""},
-		{name: "longer than declared", raw: "blob 1\x00AB", err: ErrOverflow},
-		{name: "shorter than declared", raw: "blob 2\x00A", err: io.ErrUnexpectedEOF},
+		{name: "longer than declared", raw: "blob 1\x00AB", content: "A", err: ErrOverflow},
+		{name: "shorter than declared", raw: "blob 2\x00A", content: "A", err: io.ErrUnexpectedEOF},
 		{name: "empty but declared", raw: "blob 1\x00", err: io.ErrUnexpectedEOF},
 		{name: "data after empty object", raw: "blob 0\x00A", err: ErrOverflow},
+		{name: "trailing data after zlib stream", raw: "blob 2\x00AB", trailing: "x", content: "AB", err: ErrTrailingData},
+		{name: "trailing data after empty object", raw: "blob 0\x00", trailing: "x", err: ErrTrailingData},
+		{name: "longer than declared with trailing data", raw: "blob 1\x00AB", trailing: "x", content: "A", err: ErrOverflow},
 	}
 
-	for _, tt := range tests {
-		r, err := NewReader(deflateObject(c, tt.raw))
-		c.Assert(err, IsNil, Commentf(tt.name))
+	wrappers := []struct {
+		name string
+		wrap func(io.Reader) io.Reader
+	}{
+		{name: "whole reads", wrap: func(r io.Reader) io.Reader { return r }},
+		{name: "one byte reads", wrap: iotest.OneByteReader},
+	}
 
-		_, _, err = r.Header()
-		c.Assert(err, IsNil, Commentf(tt.name))
+	for _, w := range wrappers {
+		for _, tt := range tests {
+			comment := Commentf("%s/%s", w.name, tt.name)
+			data := deflateObject(c, tt.raw)
+			data.WriteString(tt.trailing)
 
-		content, err := io.ReadAll(r)
-		c.Assert(r.Close(), IsNil, Commentf(tt.name))
-		if tt.err != nil {
-			c.Assert(err, Equals, tt.err, Commentf(tt.name))
-			continue
+			r, err := NewReader(w.wrap(data))
+			c.Assert(err, IsNil, comment)
+
+			_, _, err = r.Header()
+			c.Assert(err, IsNil, comment)
+
+			content, err := io.ReadAll(w.wrap(r))
+			if tt.err != nil {
+				c.Assert(err, Equals, tt.err, comment)
+			} else {
+				c.Assert(err, IsNil, comment)
+			}
+			c.Assert(string(content), Equals, tt.content, comment)
+
+			wantErr := tt.err
+			if wantErr == nil {
+				wantErr = io.EOF
+			}
+			n, err := r.Read(make([]byte, 16))
+			c.Assert(n, Equals, 0, comment)
+			c.Assert(err, Equals, wantErr, comment)
+			c.Assert(r.Close(), IsNil, comment)
 		}
-		c.Assert(err, IsNil, Commentf(tt.name))
-		c.Assert(string(content), Equals, tt.content, Commentf(tt.name))
 	}
+}
+
+// endReader records whether anything read from it, so a test can tell when
+// Reader went past the end of the object it was given.
+type endReader struct {
+	read bool
+}
+
+func (e *endReader) Read([]byte) (int, error) {
+	e.read = true
+	return 0, io.EOF
+}
+
+func (s *SuiteReader) TestReadFullSkipsEndChecks(c *C) {
+	end := &endReader{}
+	r, err := NewReader(io.MultiReader(deflateObject(c, "blob 5\x00hello"), end))
+	c.Assert(err, IsNil)
+	defer r.Close()
+
+	_, _, err = r.Header()
+	c.Assert(err, IsNil)
+
+	got := make([]byte, 5)
+	_, err = io.ReadFull(r, got)
+	c.Assert(err, IsNil)
+	c.Assert(string(got), Equals, "hello")
+	c.Assert(end.read, Equals, false, Commentf("io.ReadFull read past the end of the object"))
+
+	_, err = r.Read(make([]byte, 1))
+	c.Assert(err, Equals, io.EOF)
+	c.Assert(end.read, Equals, true)
+}
+
+func (s *SuiteReader) TestReadChecksEndOnNextRead(c *C) {
+	data := deflateObject(c, "blob 5\x00hello")
+	data.WriteByte('x')
+	r, err := NewReader(data)
+	c.Assert(err, IsNil)
+	defer r.Close()
+
+	_, _, err = r.Header()
+	c.Assert(err, IsNil)
+
+	n, err := r.Read(make([]byte, 5))
+	c.Assert(n, Equals, 5)
+	c.Assert(err, IsNil)
+
+	_, err = r.Read(make([]byte, 1))
+	c.Assert(err, Equals, ErrTrailingData)
+}
+
+func (s *SuiteReader) TestReadZeroLengthReadsNothing(c *C) {
+	data := deflateObject(c, "tree 0\x00")
+	data.WriteByte('x')
+	r, err := NewReader(data)
+	c.Assert(err, IsNil)
+	defer r.Close()
+
+	_, _, err = r.Header()
+	c.Assert(err, IsNil)
+
+	n, err := r.Read(nil)
+	c.Assert(n, Equals, 0)
+	c.Assert(err, IsNil)
+
+	got, err := io.ReadAll(r)
+	c.Assert(err, Equals, ErrTrailingData)
+	c.Assert(got, HasLen, 0)
 }
 
 func (s *SuiteReader) TestReadHashCoversDeclaredSizeOnly(c *C) {

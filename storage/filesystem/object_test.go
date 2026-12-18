@@ -646,14 +646,16 @@ func (s *FsSuite) TestGetFromUnpackedDoesNotCacheLargeObjects(c *C) {
 
 func (s *FsSuite) TestGetFromUnpackedMalformedNotCached(c *C) {
 	tests := []struct {
-		name    string
-		size    int
-		content string
-		err     error
+		name     string
+		size     int
+		content  string
+		trailing string
+		err      error
 	}{
 		{name: "valid", size: 5, content: "hello"},
 		{name: "longer than declared", size: 1, content: "hello", err: objfile.ErrOverflow},
 		{name: "shorter than declared", size: 9, content: "hello", err: io.ErrUnexpectedEOF},
+		{name: "trailing data after zlib stream", size: 5, content: "hello", trailing: "x", err: objfile.ErrTrailingData},
 	}
 
 	for _, tt := range tests {
@@ -670,6 +672,7 @@ func (s *FsSuite) TestGetFromUnpackedMalformedNotCached(c *C) {
 		_, err := fmt.Fprintf(zw, "blob %d\x00%s", tt.size, tt.content)
 		c.Assert(err, IsNil)
 		c.Assert(zw.Close(), IsNil)
+		buf.WriteString(tt.trailing)
 
 		fs := memfs.New()
 		path := fs.Join("objects", hash.String()[:2], hash.String()[2:])

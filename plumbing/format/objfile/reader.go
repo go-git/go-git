@@ -1,6 +1,7 @@
 package objfile
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	"strconv"
@@ -15,20 +16,25 @@ var (
 	ErrHeader        = errors.New("objfile: invalid header")
 	ErrHeaderNotRead = errors.New("objfile: Header must be called before Read")
 	ErrNegativeSize  = errors.New("objfile: negative object size")
+	// ErrTrailingData is returned by Reader.Read when data follows the zlib
+	// stream of a loose object. Detecting it relies on the zlib reader
+	// stopping at the end of its stream, as the standard library does.
+	ErrTrailingData = errors.New("objfile: data after end of zlib stream")
 )
 
 // Reader reads and decodes compressed objfile data from a provided io.Reader.
 // Reader implements io.ReadCloser. Close should be called when finished with
-// the Reader. Close will not close the underlying io.Reader.
+// the Reader. Close will not close the underlying io.Reader. Reader may read
+// past the end of the object from the underlying io.Reader.
 type Reader struct {
 	multi   io.Reader
+	src     *bufio.Reader // buffers the underlying io.Reader for zlib and checkEnd
 	zlib    io.Reader
 	zlibref sync.ZLibReader
 	hasher  plumbing.Hasher
-
-	remaining int64
-	end       error
-	closed    bool
+	pending int64 // number of unread bytes of the declared size
+	readErr error // returned by every Read after the stream ends or fails
+	closed  bool
 
 	// The result of the first Header call, returned by every later call.
 	headerRead bool
@@ -43,12 +49,18 @@ func NewReader(r io.Reader) (*Reader, error) {
 		return nil, packfile.ErrZLib.AddDetails("source reader is nil")
 	}
 
-	zlib, err := sync.GetZlibReader(r)
+	// A zlib reader given an io.ByteReader reads no further than the end of
+	// the zlib stream, which lets checkEnd find data that follows it.
+	src := sync.GetBufioReader(r)
+	zlib, err := sync.GetZlibReader(src)
 	if err != nil {
+		sync.PutZlibReader(zlib)
+		sync.PutBufioReader(src)
 		return nil, packfile.ErrZLib.AddDetails("%s", err.Error())
 	}
 
 	return &Reader{
+		src:     src,
 		zlib:    zlib.Reader,
 		zlibref: zlib,
 	}, nil
@@ -132,22 +144,21 @@ func (r *Reader) readUntil(delim byte) ([]byte, error) {
 func (r *Reader) prepareForRead(t plumbing.ObjectType, size int64) {
 	r.hasher = plumbing.NewHasher(t, size)
 	r.multi = io.TeeReader(r.zlib, r.hasher)
-	r.remaining = size
+	r.pending = size
 }
 
-// Read reads len(p) bytes into p from the object data stream. It returns
-// the number of bytes read (0 <= n <= len(p)) and any error encountered. Even
-// if Read returns n < len(p), it may use all of p as scratch space during the
-// call.
+// Read reads up to len(p) bytes of the object data into p. It never returns
+// more bytes than the size declared in the header, and returns
+// io.ErrUnexpectedEOF if the data stream holds fewer.
 //
-// If Read encounters the end of the data stream it will return err == io.EOF,
-// either in the current call if n > 0 or in a subsequent call.
+// Once the declared size has been read, the next Read returns io.EOF if the
+// object ends there, ErrOverflow if the data stream holds more bytes, and
+// ErrTrailingData if data follows the zlib stream. A caller that stops after
+// the declared size, as io.ReadFull does, skips these checks. After an error,
+// every later call returns the same error.
 //
 // Read returns ErrHeaderNotRead if Header has not been called successfully,
 // and ErrClosed if the Reader has been closed.
-// The data stream must hold exactly the number of bytes declared in the
-// header: Read returns io.ErrUnexpectedEOF if it ends early and ErrOverflow
-// if it continues past them.
 func (r *Reader) Read(p []byte) (n int, err error) {
 	if r.closed {
 		return 0, ErrClosed
@@ -155,43 +166,57 @@ func (r *Reader) Read(p []byte) (n int, err error) {
 	if r.multi == nil {
 		return 0, ErrHeaderNotRead
 	}
-	if r.remaining == 0 {
-		return 0, r.checkEnd()
+	if r.readErr != nil {
+		return 0, r.readErr
 	}
-	if int64(len(p)) > r.remaining {
-		p = p[:r.remaining]
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.pending == 0 {
+		r.readErr = r.checkEnd()
+		return 0, r.readErr
 	}
 
+	if int64(len(p)) > r.pending {
+		p = p[:r.pending]
+	}
 	n, err = r.multi.Read(p)
-	r.remaining -= int64(n)
+	r.pending -= int64(n)
 	if err == io.EOF {
-		if r.remaining > 0 {
-			return n, io.ErrUnexpectedEOF
+		if r.pending > 0 {
+			err = io.ErrUnexpectedEOF
+		} else {
+			// The last declared bytes came with the end of the data stream.
+			// Return them now and leave checkEnd to the next Read, because
+			// it reads from the source and may block until more data comes.
+			err = nil
 		}
-		r.end = io.EOF
+	}
+	if err != nil {
+		r.readErr = err
 	}
 	return n, err
 }
 
-// checkEnd reports whether the data stream ends where the header says it
-// does. Bytes beyond the declared size make the object malformed, so it
-// reads one more byte to tell the end of the stream from trailing data.
+// checkEnd reports whether the object ends exactly at the declared size.
+// The data stream must end there, and no data may follow the zlib stream.
+// It reads past the hasher, so any extra byte does not affect Hash.
 func (r *Reader) checkEnd() error {
-	if r.end != nil {
-		return r.end
+	var buf [1]byte
+	n, err := io.ReadFull(r.zlib, buf[:])
+	if n > 0 {
+		return ErrOverflow
 	}
-
-	var b [1]byte
-	n, err := io.ReadFull(r.zlib, b[:])
-	switch {
-	case n > 0:
-		r.end = ErrOverflow
-	case err == io.EOF:
-		r.end = io.EOF
-	default:
+	if err != io.EOF {
 		return err
 	}
-	return r.end
+	if _, err := r.src.ReadByte(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return ErrTrailingData
+	}
+	return io.EOF
 }
 
 // Hash returns the hash of the object data stream that has been read so far.
@@ -214,5 +239,6 @@ func (r *Reader) Close() error {
 	}
 	r.closed = true
 	sync.PutZlibReader(r.zlibref)
+	sync.PutBufioReader(r.src)
 	return nil
 }
