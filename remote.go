@@ -531,6 +531,19 @@ func (r *Remote) fetch(ctx context.Context, o *FetchOptions) (sto storer.Referen
 	rRefs, err := sess.GetRemoteRefs(ctx, &transport.GetRemoteRefsOptions{
 		RefPrefixes: fetchRefPrefixes(o.RefSpecs, o.Tags),
 	})
+	if o.adoptEmptyRemoteObjectFormat && errors.Is(err, transport.ErrEmptyRemoteRepository) {
+		// An empty remote sends no pack, so the object format is never
+		// negotiated. Take it from the advertisement instead, as git clone
+		// does since 2.41, so an empty sha256 remote yields a sha256 clone.
+		// A session without an advertisement only speaks sha1.
+		var caps capability.List
+		if advertised := sess.Capabilities(); advertised != nil {
+			caps = *advertised
+		}
+		if ferr := transport.ReconcileObjectFormatV2(r.s, caps); ferr != nil {
+			return nil, ferr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

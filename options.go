@@ -99,10 +99,6 @@ type CloneOptions struct {
 	// will not return an error. The resulting repository will be initialized
 	// with the remote configured but no commits.
 	AllowEmptyRepo bool
-
-	// worktree defines the worktree filesystem for non-bare clone operations.
-	// This is only used internally due to partial inits.
-	worktree billy.Filesystem
 }
 
 // MergeOptions describes how a merge should be performed.
@@ -246,6 +242,11 @@ type FetchOptions struct {
 	// Filter requests that the server to send only a subset of the objects.
 	// See https://git-scm.com/docs/git-clone#Documentation/git-clone.txt-code--filterltfilter-specgtcode
 	Filter packp.Filter
+
+	// adoptEmptyRemoteObjectFormat makes a fetch from an empty remote take
+	// the object format the remote advertises. It is set by clones that
+	// accept an empty remote, the only fetch that may still pick a format.
+	adoptEmptyRemoteObjectFormat bool
 }
 
 // Validate validates the fields and sets the default values.

@@ -36,8 +36,10 @@ import (
 	"github.com/go-git/go-git/v6/internal/test/gitenv"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
+	"github.com/go-git/go-git/v6/plumbing/client"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/plumbing/transport"
@@ -729,16 +731,13 @@ func TestPlainCloneContext_EmptyRemoteDoesNotCleanup(t *testing.T) {
 	assert.NoError(t, statErr,
 		"PlainCloneContext must not remove .git when cloning an empty remote")
 
-	// HEAD must be a valid symbolic reference (not .invalid), because
-	// AllowEmptyRepo skips withPartialInit and fully initialises the repo.
+	// HEAD must not be left at the .invalid placeholder used while cloning.
 	head, err := r.Reference(plumbing.HEAD, false)
 	require.NoError(t, err)
 	assert.Equal(t, plumbing.SymbolicReference, head.Type())
 	assert.NotEqual(t, plumbing.Invalid, head.Target(),
 		"HEAD must not point to .invalid when AllowEmptyRepo is set")
 
-	// The repository should be re-openable — a fully initialised repo has
-	// its config persisted (unlike a partialInit repo).
 	reopened, err := PlainOpen(dest)
 	require.NoError(t, err)
 	defer func() { _ = reopened.Close() }()
@@ -746,6 +745,206 @@ func TestPlainCloneContext_EmptyRemoteDoesNotCleanup(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, reopenedRemotes, 1)
 	assert.Equal(t, "origin", reopenedRemotes[0].Config().Name)
+}
+
+func TestPlainCloneContext_AllowEmptyRepoSHA256Remote(t *testing.T) {
+	t.Parallel()
+
+	t.Run("populated", func(t *testing.T) {
+		t.Parallel()
+
+		f := fixtures.ByTag(".git").ByObjectFormat("sha256").One()
+		require.NotNil(t, f, "fixture not found")
+
+		for _, srv := range server.All(server.Loader(t, f)) {
+			endpoint, err := srv.Start()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, srv.Close()) })
+
+			dest := t.TempDir()
+			r, err := PlainClone(dest, &CloneOptions{URL: endpoint, AllowEmptyRepo: true})
+			require.NoError(t, err)
+			defer func() { _ = r.Close() }()
+
+			head, err := r.Head()
+			require.NoError(t, err)
+			_, err = r.CommitObject(head.Hash())
+			require.NoError(t, err)
+
+			reopened, err := PlainOpen(dest)
+			require.NoError(t, err)
+			defer func() { _ = reopened.Close() }()
+			cfg, err := reopened.Config()
+			require.NoError(t, err)
+			assert.Equal(t, formatcfg.SHA256, cfg.Extensions.ObjectFormat)
+		}
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		t.Parallel()
+
+		remote := filepath.Join(t.TempDir(), "remote.git")
+		remoteRepo, err := PlainInit(remote, true, WithObjectFormat(formatcfg.SHA256))
+		require.NoError(t, err)
+		require.NoError(t, remoteRepo.Close())
+
+		for _, isBare := range []bool{false, true} {
+			t.Run(fmt.Sprintf("bare=%t", isBare), func(t *testing.T) {
+				t.Parallel()
+
+				dest := filepath.Join(t.TempDir(), "clone")
+				r, err := PlainClone(dest, &CloneOptions{
+					URL:            remote,
+					Bare:           isBare,
+					AllowEmptyRepo: true,
+				})
+				require.NoError(t, err)
+				require.NoError(t, r.Close())
+
+				reopened, err := PlainOpen(dest)
+				require.NoError(t, err)
+				defer func() { _ = reopened.Close() }()
+
+				cfg, err := reopened.Config()
+				require.NoError(t, err)
+				assert.Equal(t, formatcfg.SHA256, cfg.Extensions.ObjectFormat)
+				assert.Equal(t, formatcfg.RepositoryFormatVersion(formatcfg.Version1), cfg.Core.RepositoryFormatVersion)
+				assert.Equal(t, isBare, cfg.Core.IsBare)
+
+				head, err := reopened.Reference(plumbing.HEAD, false)
+				require.NoError(t, err)
+				assert.Equal(t, plumbing.Master, head.Target())
+			})
+		}
+	})
+}
+
+func TestClone_RejectedEmptyRemoteKeepsStorerObjectFormat(t *testing.T) {
+	t.Parallel()
+
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	remoteRepo, err := PlainInit(remote, true, WithObjectFormat(formatcfg.SHA256))
+	require.NoError(t, err)
+	require.NoError(t, remoteRepo.Close())
+
+	for _, format := range []formatcfg.ObjectFormat{formatcfg.UnsetObjectFormat, formatcfg.SHA1} {
+		t.Run(fmt.Sprintf("storer=%q", format), func(t *testing.T) {
+			t.Parallel()
+
+			st := memory.NewStorage(memory.WithObjectFormat(format))
+			_, err := Clone(st, nil, &CloneOptions{URL: remote})
+			require.ErrorIs(t, err, transport.ErrEmptyRemoteRepository)
+
+			cfg, err := st.Config()
+			require.NoError(t, err)
+			assert.Equal(t, format, cfg.Extensions.ObjectFormat)
+		})
+	}
+}
+
+func TestPlainClone_ReusedCloneOptionsDoNotCarryWorktree(t *testing.T) {
+	t.Parallel()
+
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	remoteRepo, err := PlainInit(remote, true)
+	require.NoError(t, err)
+	require.NoError(t, remoteRepo.Close())
+
+	opts := &CloneOptions{URL: remote, AllowEmptyRepo: true}
+
+	earlierWorktree := t.TempDir()
+	_, err = Clone(memory.NewStorage(), osfs.New(earlierWorktree), opts)
+	require.ErrorIs(t, err, transport.ErrEmptyRemoteRepository)
+
+	opts.Bare = true
+	bare, err := PlainClone(filepath.Join(t.TempDir(), "clone.git"), opts)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = bare.Close() })
+
+	assert.NoFileExists(t, filepath.Join(earlierWorktree, GitDirName))
+
+	cfg, err := bare.Config()
+	require.NoError(t, err)
+	assert.True(t, cfg.Core.IsBare)
+}
+
+// emptyRemoteTransport answers every ref discovery as an empty remote.
+type emptyRemoteTransport struct {
+	caps        *capability.List
+	onDiscovery func()
+}
+
+func (tr *emptyRemoteTransport) Handshake(context.Context, *transport.Request) (transport.Session, error) {
+	return emptyRemoteSession{tr}, nil
+}
+
+type emptyRemoteSession struct{ *emptyRemoteTransport }
+
+func (s emptyRemoteSession) Capabilities() *capability.List { return s.caps }
+
+func (s emptyRemoteSession) GetRemoteRefs(context.Context, *transport.GetRemoteRefsOptions) (*transport.RemoteRefs, error) {
+	if s.onDiscovery != nil {
+		s.onDiscovery()
+	}
+	return nil, transport.ErrEmptyRemoteRepository
+}
+
+func (emptyRemoteSession) Fetch(context.Context, storage.Storer, *transport.FetchRequest) error {
+	return errors.ErrUnsupported
+}
+
+func (emptyRemoteSession) Push(context.Context, storage.Storer, *transport.PushRequest) error {
+	return errors.ErrUnsupported
+}
+
+func (emptyRemoteSession) Close() error { return nil }
+
+func TestPlainClone_AllowEmptyRepoFailsWhenStorageCannotBeFinalised(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("relies on POSIX file permissions being enforced")
+	}
+
+	for _, file := range []string{"HEAD", "config"} {
+		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+
+			dest := filepath.Join(t.TempDir(), "clone")
+			tr := &emptyRemoteTransport{
+				caps: &capability.List{},
+				onDiscovery: func() {
+					require.NoError(t, os.Chmod(filepath.Join(dest, file), 0o444))
+				},
+			}
+
+			_, err := PlainClone(dest, &CloneOptions{
+				URL:            "fake://example.com/repo.git",
+				Bare:           true,
+				AllowEmptyRepo: true,
+				ClientOptions:  []client.Option{client.WithTransport("fake", tr)},
+			})
+			require.ErrorIs(t, err, os.ErrPermission)
+			assert.NoDirExists(t, dest)
+		})
+	}
+}
+
+func TestPlainClone_AllowEmptyRepoWithoutAdvertisedCapabilities(t *testing.T) {
+	t.Parallel()
+
+	dest := filepath.Join(t.TempDir(), "clone")
+	r, err := PlainClone(dest, &CloneOptions{
+		URL:            "fake://example.com/repo.git",
+		AllowEmptyRepo: true,
+		ClientOptions:  []client.Option{client.WithTransport("fake", &emptyRemoteTransport{})},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+
+	cfg, err := r.Config()
+	require.NoError(t, err)
+	assert.Equal(t, formatcfg.UnsetObjectFormat, cfg.Extensions.ObjectFormat)
 }
 
 // A single-branch clone of a missing branch narrows ls-refs to HEAD, which

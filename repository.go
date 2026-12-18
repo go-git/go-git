@@ -205,8 +205,7 @@ func initStorer(s storer.Storer) error {
 
 func (r *Repository) setWorktreeAndStoragePaths() error {
 	if r.wt == nil {
-		_ = r.setIsBare(true)
-		return nil
+		return r.setIsBare(true)
 	}
 
 	type fsBased interface {
@@ -324,7 +323,7 @@ func CloneContext(
 	if o == nil {
 		o = &CloneOptions{}
 	}
-	o.worktree = worktree
+	r.wt = worktree
 
 	return r, r.clone(ctx, o)
 }
@@ -620,20 +619,21 @@ func PlainCloneContext(ctx context.Context, path string, o *CloneOptions) (*Repo
 	_, preErr := os.Stat(path)
 	dirPreexisted := !os.IsNotExist(preErr)
 
-	var initOptions []InitOption
-	if !o.AllowEmptyRepo {
-		initOptions = append(initOptions, withPartialInit())
-	}
-
-	r, err := PlainInit(path, isBare, initOptions...)
+	// The repository stays partially initialised until the remote has told
+	// us its object format, even when an empty remote is allowed.
+	r, err := PlainInit(path, isBare, withPartialInit())
 	if err != nil {
 		return nil, err
 	}
 
-	if err := r.clone(ctx, o); err != nil {
-		if o.AllowEmptyRepo && errors.Is(err, transport.ErrEmptyRemoteRepository) {
+	err = r.clone(ctx, o)
+	if o.AllowEmptyRepo && errors.Is(err, transport.ErrEmptyRemoteRepository) {
+		err = r.setWorktreeAndStoragePaths()
+		if err == nil {
 			return r, nil
 		}
+	}
+	if err != nil {
 		_ = r.Close()
 		if dirPreexisted {
 			// Restore the directory to its original empty state.
@@ -1116,13 +1116,6 @@ func (r *Repository) clone(ctx context.Context, o *CloneOptions) error {
 		return err
 	}
 
-	// PlainClone and Clone have two different execution paths, the former
-	// populates r.wt, while the latter doesn't. A refactoring is in order to
-	// better align both approaches.
-	if r.wt == nil {
-		r.wt = o.worktree
-	}
-
 	c := &config.RemoteConfig{
 		Name:   o.RemoteName,
 		URLs:   []string{o.URL},
@@ -1167,11 +1160,20 @@ func (r *Repository) clone(ctx context.Context, o *CloneOptions) error {
 		Tags:          o.Tags,
 		RemoteName:    o.RemoteName,
 		Filter:        o.Filter,
+
+		adoptEmptyRemoteObjectFormat: o.AllowEmptyRepo,
 	}, o.ReferenceName)
 
-	hr, err1 := r.Storer.Reference(plumbing.HEAD)
-	if err1 == nil && hr.Target() == plumbing.Invalid {
-		_ = r.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.Master))
+	hr, headErr := r.Storer.Reference(plumbing.HEAD)
+	if headErr == nil && hr.Target() == plumbing.Invalid {
+		headErr = r.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.Master))
+	}
+
+	// A clone that is about to be reported as usable must not keep the
+	// placeholder HEAD. Any other fetch error takes precedence.
+	accepted := err == nil || (o.AllowEmptyRepo && errors.Is(err, transport.ErrEmptyRemoteRepository))
+	if accepted && headErr != nil {
+		return headErr
 	}
 
 	if err != nil {
