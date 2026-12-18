@@ -18,6 +18,39 @@ issue you're facing, or it's a known issue that we're already aware of.
 
 In addition to the channels above, contributors are also able to join the go-git [discord server].
 
+## Licensing and Provenance
+
+go-git is Apache-2.0 licensed. Upstream Git is GPL-2.0-only unless a file
+is explicitly licensed otherwise, and its GPL code cannot be included in
+go-git. The goal is behavioural compatibility through independent
+implementation.
+
+- Establish behaviour from specifications, Git's documentation and by
+  running `git`. Read Git's source only when nothing else answers the
+  question.
+- Do not copy, port or translate code from Git or other incompatibly
+  licensed projects, including libgit2, whose linking exception does not
+  cover copying source. Renaming, restructuring or rewriting in another
+  language does not change that.
+- Git's documentation and its `t/` test suite are GPL-2.0 too. Write your
+  own prose and tests. Values obtained by running `git`, such as object
+  IDs, encoded objects and protocol responses, may be used as expected
+  results, as long as the captured output does not reproduce incompatibly
+  licensed material, such as Git's own sources shown through `git show`.
+- Code from permissively licensed sources (for example the Go standard
+  library, JGit, or the BSD-licensed files in Git's `reftable/`) may be
+  reused if its license is compatible with Apache-2.0 and all of its
+  conditions are met. Check the license of each file you reuse, not just
+  the project or directory, and keep the required copyright, license and
+  NOTICE text. When the source is Apache-2.0, also mark the files you
+  modify, as its section 4 requires.
+- When reusing third-party material, state in the PR its origin, version
+  or commit, license, and what you changed.
+- Check the license of every new or bumped dependency.
+- Cite the references you relied on in the PR. Citing an upstream source
+  location is fine, pasting upstream code is not.
+- If you are unsure, ask before submitting.
+
 ## AI-Assisted Contributions
 
 If you use AI tools as part of your contribution workflow, please read the
@@ -73,9 +106,15 @@ In order for a PR to be accepted it needs to pass a list of requirements:
 When reviewing code (whether you're a human reviewer or using AI tools to assist), please verify:
 
 ### Resource Management
+
 - **Repository cleanup**: All `Repository` instances must have `defer func() { _ = repo.Close() }()` after creation.
 - **Storage cleanup**: All `Storage` instances must have `defer func() { _ = storage.Close() }()` after creation, **except** when passed to repository creation functions (`Init`, `Open`, `PlainInit`, etc.) where the repository takes ownership.
 - **File handles**: All file `Open()` calls must have `defer func() { _ = f.Close() }()`.
+
+### Licensing
+
+- **Provenance**: No code, comments or tests that look ported or translated from Git or other incompatibly licensed sources. Similar code is not proof of copying, since protocols and formats constrain implementations, so ask the author when in doubt.
+- **Attribution**: Copied permissively licensed code keeps its notice, and new or bumped dependencies have compatible licenses.
 
 For detailed review guidelines, see [.github/copilot-instructions.md](.github/copilot-instructions.md).
 
@@ -175,7 +214,8 @@ message should explain *why*.
 - State behaviour changes and compatibility consequences plainly,
   including who is affected.
 - When the change follows upstream Git behaviour, say so and reference
-  the Git source or documentation it relies on.
+  the Git documentation it relies on, or the Git source location when no
+  documentation covers it.
 - Write plain, concise prose in short paragraphs. Avoid filler such as
   "This commit ...". Use bullets only for genuinely parallel items.
 - Put code identifiers, flags, file paths and commands in backticks.
