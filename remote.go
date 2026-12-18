@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -1109,13 +1110,23 @@ func getRemoteRefsFromStorer(remoteRefStorer storer.ReferenceStorer) (
 	return remoteRefs, nil
 }
 
+// haveCandidate is an object offered to the server during negotiation,
+// with the committer date used to order it. when is zero for objects that
+// are not commits.
+type haveCandidate struct {
+	hash plumbing.Hash
+	when time.Time
+}
+
 // getHavesFromRef populates the given `haves` map with the given
-// reference, and up to `maxHavesToVisitPerRef` ancestor commits.
+// reference, and up to `maxHavesToVisitPerRef` ancestor commits, and
+// appends each object it adds to `order`.
 func getHavesFromRef(
 	ref *plumbing.Reference,
 	remoteRefs map[plumbing.Hash]bool,
 	s storage.Storer,
 	haves map[plumbing.Hash]bool,
+	order *[]haveCandidate,
 	depth int,
 ) error {
 	h := ref.Hash()
@@ -1128,6 +1139,7 @@ func getHavesFromRef(
 		if !errors.Is(err, plumbing.ErrObjectNotFound) {
 			// Ignore the error if this isn't a commit.
 			haves[ref.Hash()] = true
+			*order = append(*order, haveCandidate{hash: ref.Hash()})
 		}
 		return nil
 	}
@@ -1145,6 +1157,7 @@ func getHavesFromRef(
 	// An example of a legitimate failure is we have a shallow clone and don't have the previous commit(s)
 	_ = walker.ForEach(func(c *object.Commit) error {
 		haves[c.Hash] = true
+		*order = append(*order, haveCandidate{hash: c.Hash, when: c.Committer.When})
 		toVisit--
 		// If toVisit starts out at 0 (indicating there is no
 		// max), then it will be negative here and we won't stop
@@ -1165,6 +1178,7 @@ func getHaves(
 	depth int,
 ) ([]plumbing.Hash, error) {
 	haves := map[plumbing.Hash]bool{}
+	var order []haveCandidate
 
 	// Build a map of all the remote references, to avoid loading too
 	// many parent commits for references we know don't need to be
@@ -1183,15 +1197,23 @@ func getHaves(
 			continue
 		}
 
-		err = getHavesFromRef(ref, remoteRefs, s, haves, depth)
+		err = getHavesFromRef(ref, remoteRefs, s, haves, &order, depth)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	result := make([]plumbing.Hash, 0, len(haves))
-	for h := range haves {
-		result = append(result, h)
+	// Offer the most recent commits first, as git's default negotiator
+	// does: they are the likeliest to be common with the server, so the
+	// server finds a close common base in the first rounds and sends a
+	// smaller pack. Objects that are not commits come last.
+	slices.SortStableFunc(order, func(a, b haveCandidate) int {
+		return b.when.Compare(a.when)
+	})
+
+	result := make([]plumbing.Hash, len(order))
+	for i, h := range order {
+		result[i] = h.hash
 	}
 
 	return result, nil
