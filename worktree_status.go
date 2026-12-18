@@ -822,21 +822,37 @@ func (w *Worktree) Move(from, to string) (plumbing.Hash, error) {
 		return plumbing.ZeroHash, ErrDestinationExists
 	}
 
+	cfg, err := w.r.Config()
+	if err != nil {
+		return plumbing.ZeroHash, err
+	}
+
 	idx, err := w.r.Storer.Index()
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
 
-	hash, err := w.deleteFromIndex(idx, from)
+	src, err := idx.Remove(from)
 	if err != nil {
 		return plumbing.ZeroHash, err
 	}
+	hash := src.Hash
 
 	if err := w.filesystem.Rename(from, to); err != nil {
 		return hash, err
 	}
 
-	if err := w.addOrUpdateFileToIndex(idx, to, hash, true); err != nil {
+	// Like "git mv", carry the source's index mode over, so that under
+	// core.fileMode=false the executable bit on disk does not change it.
+	if _, err := idx.Entry(to); errors.Is(err, index.ErrEntryNotFound) {
+		e, err := idx.Add(to)
+		if err != nil {
+			return hash, err
+		}
+		e.Mode = src.Mode
+	}
+
+	if err := w.addOrUpdateFileToIndex(idx, to, hash, cfg.Core.FileMode); err != nil {
 		return hash, err
 	}
 

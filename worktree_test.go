@@ -3262,7 +3262,7 @@ func (s *WorktreeSuite) TestStatusFileMode() {
 
 // TestStatusFileModeFalseIgnoresExecutableBit matches git with
 // core.fileMode=false: a change of only the executable bit, either way, is
-// not a modification, and Add keeps the mode already in the index.
+// not a modification, and Add and Move keep the mode already in the index.
 func (s *WorktreeSuite) TestStatusFileModeFalseIgnoresExecutableBit() {
 	tests := []struct {
 		name          string
@@ -3309,6 +3309,14 @@ func (s *WorktreeSuite) TestStatusFileModeFalseIgnoresExecutableBit() {
 			idx, err := r.Storer.Index()
 			require.NoError(t, err)
 			e, err := idx.Entry("run.bash")
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedIndex, e.Mode)
+
+			_, err = w.Move("run.bash", "moved.bash")
+			require.NoError(t, err)
+			idx, err = r.Storer.Index()
+			require.NoError(t, err)
+			e, err = idx.Entry("moved.bash")
 			require.NoError(t, err)
 			assert.Equal(t, tc.expectedIndex, e.Mode)
 		})
