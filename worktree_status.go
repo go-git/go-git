@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -16,10 +17,14 @@ import (
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/sync"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/plumbing/format/gitignore"
 	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/plumbing/storer"
+	"github.com/go-git/go-git/v6/plumbing/transport"
+	storagefs "github.com/go-git/go-git/v6/storage/filesystem"
 	"github.com/go-git/go-git/v6/utils/convert"
 	"github.com/go-git/go-git/v6/utils/ioutil"
 	"github.com/go-git/go-git/v6/utils/merkletrie"
@@ -242,6 +247,59 @@ func (w *Worktree) getSubmodulesStatus(cfg *config.Config) (map[string]plumbing.
 		o[s.Path] = s.Current
 	}
 
+	idx, err := w.r.Storer.Index()
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range idx.Entries {
+		if e.Mode != filemode.Submodule {
+			continue
+		}
+		if _, ok := o[e.Name]; ok {
+			continue
+		}
+		info, err := w.filesystem.Lstat(e.Name)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			continue
+		}
+		o[e.Name] = e.Hash
+		s, err := transport.NewFilesystemLoader(w.filesystem.Filesystem, false).Load(&url.URL{Path: e.Name})
+		if errors.Is(err, transport.ErrRepositoryNotFound) {
+			// A Git directory can resolve HEAD without a config file.
+			dotPath := path.Join(e.Name, GitDirName)
+			info, statErr := w.filesystem.Filesystem.Lstat(dotPath)
+			if statErr != nil || !info.IsDir() {
+				continue
+			}
+			dot, chrootErr := w.filesystem.Filesystem.Chroot(dotPath)
+			if chrootErr != nil {
+				return nil, chrootErr
+			}
+			s = storagefs.NewStorage(dot, cache.NewObjectLRUDefault())
+			err = nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if closer, ok := s.(io.Closer); ok {
+			defer func() { _ = closer.Close() }()
+		}
+		head, err := storer.ResolveReference(s, plumbing.HEAD)
+		if errors.Is(err, plumbing.ErrReferenceNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		o[e.Name] = head.Hash()
+	}
+
 	return o, nil
 }
 
@@ -326,6 +384,11 @@ func (w *Worktree) Add(path string) (plumbing.Hash, error) {
 }
 
 func (w *Worktree) doAddDirectory(cfg *config.Config, idx *index.Index, s Status, directory string, ignorePattern []gitignore.Pattern) (added bool, err error) {
+	if e, err := idx.Entry(filepath.ToSlash(filepath.Clean(directory))); err == nil && e.Mode == filemode.Submodule {
+		added, _, err := w.doAddFile(cfg, idx, s, e.Name, ignorePattern)
+		return added, err
+	}
+
 	if len(ignorePattern) > 0 {
 		m := gitignore.NewMatcher(ignorePattern)
 		matchPath := strings.Split(directory, string(os.PathSeparator))
@@ -527,6 +590,21 @@ func (w *Worktree) doAddFile(cfg *config.Config, idx *index.Index, s Status, pat
 		if m.Match(matchPath, true) {
 			// ignore
 			return false, h, nil
+		}
+	}
+
+	if e, err := idx.Entry(path); err == nil && e.Mode == filemode.Submodule {
+		if info, err := w.filesystem.Lstat(path); err == nil && info.IsDir() {
+			submodules, err := w.getSubmodulesStatus(cfg)
+			if err != nil {
+				return false, h, err
+			}
+			h, ok := submodules[path]
+			if !ok {
+				return false, h, ErrSubmoduleNotFound
+			}
+			e.Hash = h
+			return true, h, nil
 		}
 	}
 
