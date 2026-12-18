@@ -2,8 +2,10 @@ package sync
 
 import (
 	"io"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestGetAndPutBufioReader(t *testing.T) {
@@ -23,4 +25,27 @@ func TestGetAndPutBufioReader(t *testing.T) {
 	}
 
 	PutBufioReader(r)
+}
+
+func TestPutBufioReaderReleasesInput(t *testing.T) {
+	t.Parallel()
+	released := make(chan struct{})
+	input := strings.NewReader("someinput")
+	runtime.SetFinalizer(input, func(*strings.Reader) { close(released) })
+
+	r := GetBufioReader(input)
+	input = nil
+	PutBufioReader(r)
+
+	for i := 0; i < 10; i++ {
+		runtime.GC()
+		select {
+		case <-released:
+			runtime.KeepAlive(r)
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	runtime.KeepAlive(r)
+	t.Fatal("pooled bufio.Reader still references its input")
 }
