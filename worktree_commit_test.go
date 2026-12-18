@@ -316,6 +316,27 @@ func (s *WorktreeSuite) TestCommitSkipsIntentToAdd() {
 	hash, err = w.Commit("fifth\n", &CommitOptions{Author: defaultSignature(), All: true, AllowEmptyCommits: true})
 	s.Require().NoError(err)
 	s.assertTreeFile(r, hash, "empty", "")
+
+	// A deleted intent-to-add file: commit -a with nothing else to commit
+	// fails and leaves the index alone, as in git.
+	addIntentToAdd("gone", "x")
+	s.Require().NoError(fs.Remove("gone"))
+	_, err = w.Commit("sixth\n", &CommitOptions{Author: defaultSignature(), All: true})
+	s.ErrorIs(err, ErrEmptyCommit)
+	idx, err = r.Storer.Index()
+	s.Require().NoError(err)
+	e, err = idx.Entry("gone")
+	s.Require().NoError(err)
+	s.True(e.IntentToAdd)
+
+	// Once another change makes the commit, the entry is dropped.
+	s.Require().NoError(util.WriteFile(fs, "foo", []byte("foo2"), 0o644))
+	_, err = w.Commit("sixth\n", &CommitOptions{Author: defaultSignature(), All: true})
+	s.Require().NoError(err)
+	idx, err = r.Storer.Index()
+	s.Require().NoError(err)
+	_, err = idx.Entry("gone")
+	s.ErrorIs(err, index.ErrEntryNotFound)
 }
 
 func (s *WorktreeSuite) assertTreeFile(r *Repository, commitHash plumbing.Hash, name, content string) {
