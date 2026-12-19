@@ -9,55 +9,55 @@ import (
 func TestWindowsValidPath(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		path string
-		want bool
+		path         string
+		posix, win32 bool
 	}{
-		{".git", true},
-		{".git . . .", false},
-		{".git ", false},
-		{".git  ", false},
-		{".git . .", false},
-		{".git . .", false},
-		{".git::$INDEX_ALLOCATION", false},
-		{".git:", false},
-		{"git~1 ", false},
-		{"git~1.", false},
-		{"GIT~1 ", false},
-		{"git~1::$DATA", false},
-		{"CON", false},
-		{"con", false},
-		{"CON.txt", false},
-		{"CON:ads", false},
-		{"CON ", false},
-		{"PRN", false},
-		{"AUX", false},
-		{"NUL", false},
-		{"COM1", false},
-		{"COM9", false},
-		{"LPT1", false},
-		{"LPT9", false},
-		{"CONIN$", false},
-		{"CONOUT$", false},
-		{"a", true},
-		{"a\\b", true},
-		{"a/b", true},
-		{".gitm", true},
-		{"CONNECT", true},
-		{"comic", true},
-		{"COM", true},
-		{"COM0", true},
-		{"LPT0", true},
+		{".git", true, true},
+		{".git . . .", false, false},
+		{".git ", false, false},
+		{".git  ", false, false},
+		{".git . .", false, false},
+		{".git . .", false, false},
+		{".git::$INDEX_ALLOCATION", false, false},
+		{".git:", false, false},
+		{"git~1 ", false, false},
+		{"git~1.", false, false},
+		{"GIT~1 ", false, false},
+		{"git~1::$DATA", false, false},
+		{"CON", true, false},
+		{"con", true, false},
+		{"CON.txt", true, false},
+		{"CON:ads", true, false},
+		{"CON ", true, false},
+		{"PRN", true, false},
+		{"AUX", true, false},
+		{"NUL", true, false},
+		{"COM1", true, false},
+		{"COM9", true, false},
+		{"LPT1", true, false},
+		{"LPT9", true, false},
+		{"CONIN$", true, false},
+		{"CONOUT$", true, false},
+		{"a", true, true},
+		{"a\\b", true, true},
+		{"a/b", true, true},
+		{".gitm", true, true},
+		{"CONNECT", true, true},
+		{"comic", true, true},
+		{"COM", true, true},
+		{"COM0", true, true},
+		{"LPT0", true, true},
 		// Bare ".git" / "git~1" stay valid here; the caller decides
 		// whether they are permissible at the current path position.
-		{".git", true},
-		{"git~1", true},
+		{".git", true, true},
+		{"git~1", true, true},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.path, func(t *testing.T) {
 			t.Parallel()
-			got := WindowsValidPath(tc.path)
-			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.posix, WindowsValidPath(tc.path, false), "non-Windows host")
+			assert.Equal(t, tc.win32, WindowsValidPath(tc.path, true), "Windows host")
 		})
 	}
 }

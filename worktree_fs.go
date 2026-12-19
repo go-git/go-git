@@ -58,10 +58,16 @@ type worktreeFilesystem struct {
 	billy.Filesystem
 	protectNTFS bool
 	protectHFS  bool
+	win32       bool
 }
 
 func newWorktreeFilesystem(fs billy.Filesystem, protectNTFS, protectHFS bool) *worktreeFilesystem {
-	return &worktreeFilesystem{Filesystem: fs, protectNTFS: protectNTFS, protectHFS: protectHFS}
+	return &worktreeFilesystem{
+		Filesystem:  fs,
+		protectNTFS: protectNTFS,
+		protectHFS:  protectHFS,
+		win32:       runtime.GOOS == "windows",
+	}
 }
 
 func (sfs *worktreeFilesystem) Create(filename string) (billy.File, error) {
@@ -260,7 +266,7 @@ func (sfs *worktreeFilesystem) validPath(paths ...string) error {
 				return fmt.Errorf("invalid path component: %q", p)
 			}
 
-			if sfs.protectNTFS && !pathutil.WindowsValidPath(part) {
+			if sfs.protectNTFS && !pathutil.WindowsValidPath(part, sfs.win32) {
 				return fmt.Errorf("invalid path: %q", p)
 			}
 		}
