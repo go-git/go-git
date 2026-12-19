@@ -446,10 +446,13 @@ func (s *ObjectStorage) getFromUnpacked(h plumbing.Hash) (obj plumbing.EncodedOb
 	buf := *bufp
 	_, err = io.CopyBuffer(w, r, buf)
 	copyBufferPool.Put(bufp)
+	if err != nil {
+		return nil, err
+	}
 
 	s.objectCache.Put(obj)
 
-	return obj, err
+	return obj, nil
 }
 
 var copyBufferPool = sync.Pool{

@@ -23,7 +23,9 @@ func GetBufioReader(reader io.Reader) *bufio.Reader {
 	return r
 }
 
-// PutBufioReader puts reader back into its sync.Pool.
+// PutBufioReader puts reader back into its sync.Pool. It first detaches the
+// reader from its input, so the pool does not keep that input alive.
 func PutBufioReader(reader *bufio.Reader) {
+	reader.Reset(nil)
 	bufioReader.Put(reader)
 }
