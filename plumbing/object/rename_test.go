@@ -3,6 +3,7 @@ package object
 import (
 	"context"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	"github.com/go-git/go-git/v6/storage/memory"
+	"github.com/go-git/go-git/v6/utils/ioutil"
 )
 
 type RenameSuite struct {
@@ -395,6 +397,49 @@ type SimilarityIndexSuite struct {
 func TestSimilarityIndexSuite(t *testing.T) {
 	t.Parallel()
 	suite.Run(t, new(SimilarityIndexSuite))
+}
+
+func TestFileSimilarityIndexCancellationBeforeOrAfterSort(t *testing.T) {
+	t.Parallel()
+	for _, checkpoint := range []int{1, 2} {
+		t.Run(fmt.Sprintf("checkpoint=%d", checkpoint), func(t *testing.T) {
+			t.Parallel()
+			obj := &renameCloseObject{EncodedObject: &SortReadObject{
+				cont: []byte("line\n"), sz: 5,
+			}}
+			file := &File{Blob: Blob{Size: obj.Size(), obj: obj}}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			checks := 0
+			ctx = &renameCancelContext{Context: ctx, cancel: cancel, shouldCancel: func() bool {
+				if obj.closes != 2 {
+					return false
+				}
+				checks++
+				return checks == checkpoint
+			}}
+			index, err := fileSimilarityIndex(ctx, file)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Nil(t, index)
+			require.Equal(t, 2, obj.closes)
+		})
+	}
+}
+
+type renameCloseObject struct {
+	plumbing.EncodedObject
+	closes int
+}
+
+func (o *renameCloseObject) Reader() (io.ReadCloser, error) {
+	reader, err := o.EncodedObject.Reader()
+	if err != nil {
+		return nil, err
+	}
+	return ioutil.NewReadCloserWithCloser(reader, func() error {
+		o.closes++
+		return nil
+	}), nil
 }
 
 func (s *SimilarityIndexSuite) SetupSuite() {

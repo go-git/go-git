@@ -630,7 +630,13 @@ func fileSimilarityIndex(ctx context.Context, f *File) (*similarityIndex, error)
 		return nil, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sort.Stable(keyCountPairs(idx.hashes))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	return idx, nil
 }
@@ -647,11 +653,11 @@ func (i *similarityIndex) hash(ctx context.Context, f *File) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	isBin, err := f.IsBinary()
-	if err != nil {
+	isBin, err := f.isBinary(ctx)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err != nil {
 		return err
 	}
 
@@ -666,6 +672,7 @@ func (i *similarityIndex) hash(ctx context.Context, f *File) error {
 }
 
 func (i *similarityIndex) hashContent(ctx context.Context, r io.Reader, size int64, isBin bool) error {
+	r = contextReader{ctx: ctx, reader: r}
 	buf := make([]byte, 4096)
 	var ptr, cnt int
 	remaining := size
