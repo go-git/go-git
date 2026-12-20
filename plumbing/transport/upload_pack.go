@@ -355,12 +355,17 @@ func objectsToUpload(st storage.Storer, wants, haves []plumbing.Hash) ([]plumbin
 
 // getShallowCommits returns the shallow boundary of a fetch limited to depth
 // commits: the commits whose shortest distance from heads is exactly depth (a
-// head is at depth 1), following every parent. It mirrors upstream
-// get_shallows_or_depth (shallow.c), the walk behind get_shallow_commits.
-// Heads that do not peel to a commit are skipped, and an infinite depth
-// (infiniteDepth or more) has no boundary.
+// head is at depth 1) or any commit in serverShallows reached before depth,
+// following every parent. It mirrors upstream get_shallows_or_depth
+// (shallow.c), the walk behind get_shallow_commits. Heads that do not peel to
+// a commit are skipped, and an infinite depth (infiniteDepth or more) has no
+// depth boundary (stopping only at serverShallows).
 func getShallowCommits(ctx context.Context, st storage.Storer, heads []plumbing.Hash, depth int) ([]plumbing.Hash, error) {
-	if depth >= infiniteDepth {
+	return getShallowCommitsBounded(ctx, st, heads, depth, nil)
+}
+
+func getShallowCommitsBounded(ctx context.Context, st storage.Storer, heads []plumbing.Hash, depth int, serverShallows map[plumbing.Hash]struct{}) ([]plumbing.Hash, error) {
+	if depth >= infiniteDepth && len(serverShallows) == 0 {
 		return nil, nil
 	}
 
@@ -380,16 +385,21 @@ func getShallowCommits(ctx context.Context, st storage.Storer, heads []plumbing.
 		level = append(level, c.Hash)
 	}
 
+	var shallows []plumbing.Hash
 	for d := 1; len(level) > 0; d++ {
 		if d == depth {
-			plumbing.HashesSort(level)
-			return level, nil
+			shallows = append(shallows, level...)
+			break
 		}
 
 		var next []plumbing.Hash
 		for _, h := range level {
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			if _, ok := serverShallows[h]; ok {
+				shallows = append(shallows, h)
+				continue
 			}
 			c, err := object.GetCommit(st, h)
 			if err != nil {
@@ -406,7 +416,11 @@ func getShallowCommits(ctx context.Context, st storage.Storer, heads []plumbing.
 		level = next
 	}
 
-	return nil, nil
+	if len(shallows) == 0 {
+		return nil, nil
+	}
+	plumbing.HashesSort(shallows)
+	return shallows, nil
 }
 
 // shallowFrontierDepth returns the depth, counted from the wants (a tip is at
@@ -772,8 +786,14 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		_ = w.Close()
 		return true, fmt.Errorf("resolving deepen-not: %w", err)
 	}
+	serverShallows, err := st.Shallow()
+	if err != nil {
+		_ = w.Close()
+		return true, fmt.Errorf("reading server shallow commits: %w", err)
+	}
 	plan, err := planShallow(ctx, st, wants, shallowRequest{
 		clientShallows: args.Shallows,
+		serverShallows: serverShallows,
 		depth:          args.Deepen,
 		relative:       args.DeepenRelative,
 		since:          args.DeepenSince,
@@ -784,8 +804,8 @@ func serveFetchV2(ctx context.Context, st storage.Storer, w io.WriteCloser, args
 		return true, fmt.Errorf("planning shallow fetch: %w", err)
 	}
 	// Upstream send_shallow_info writes the section, even when empty, when
-	// there is a deepen request or a client shallow line. Serving from a
-	// shallow repository is not handled.
+	// there is a deepen request, a client shallow line, or the server itself is
+	// shallow.
 	if plan != nil {
 		out.ShallowInfo = &packp.ShallowInfo{Shallows: plan.shallows, Unshallows: plan.unshallows}
 	}
@@ -847,6 +867,7 @@ const infiniteDepth = 0x7fffffff
 // both map onto it.
 type shallowRequest struct {
 	clientShallows []plumbing.Hash
+	serverShallows []plumbing.Hash
 	depth          int
 	relative       bool
 	since          time.Time
@@ -888,14 +909,19 @@ func planShallow(ctx context.Context, st storage.Storer, wants []plumbing.Hash, 
 	if req.depth > 0 && revList {
 		return nil, errors.New("deepen and deepen-since (or deepen-not) cannot be used together")
 	}
-	if req.depth <= 0 && !revList && len(req.clientShallows) == 0 {
+	if req.depth <= 0 && !revList && len(req.clientShallows) == 0 && len(req.serverShallows) == 0 {
 		return nil, nil
+	}
+
+	serverShallowSet := make(map[plumbing.Hash]struct{}, len(req.serverShallows))
+	for _, h := range req.serverShallows {
+		serverShallowSet[h] = struct{}{}
 	}
 
 	plan := &shallowPlan{grafts: req.clientShallows}
 	switch {
 	case revList:
-		plan.shallows, err = getShallowCommitsByRevList(ctx, st, wants, req.since, req.notTips)
+		plan.shallows, err = getShallowCommitsByRevList(ctx, st, wants, req.since, req.notTips, serverShallowSet)
 	case req.depth > 0:
 		depth := req.depth
 		if depth >= infiniteDepth && len(req.clientShallows) > 0 {
@@ -907,7 +933,7 @@ func planShallow(ctx context.Context, st storage.Storer, wants []plumbing.Hash, 
 				// Upstream deepen (upload-pack.c): an infinite deepen from a
 				// complete repository unshallows every client shallow commit,
 				// reachable from the wants or not.
-				plan.deepened = true
+				plan.deepened = req.depth > 0 || revList
 				for _, h := range req.clientShallows {
 					if err := ctx.Err(); err != nil {
 						return nil, err
@@ -937,7 +963,9 @@ func planShallow(ctx context.Context, st storage.Storer, wants []plumbing.Hash, 
 			}
 			depth += cur
 		}
-		plan.shallows, err = getShallowCommits(ctx, st, wants, depth)
+		plan.shallows, err = getShallowCommitsBounded(ctx, st, wants, depth, serverShallowSet)
+	case len(serverShallowSet) > 0:
+		plan.shallows, err = getShallowCommitsBounded(ctx, st, wants, infiniteDepth, serverShallowSet)
 	default:
 		// Shallow lines without a deepen: the client's boundary only bounds
 		// what it has.
@@ -947,7 +975,7 @@ func planShallow(ctx context.Context, st storage.Storer, wants []plumbing.Hash, 
 		return nil, fmt.Errorf("computing shallow commits: %w", err)
 	}
 
-	plan.deepened = true
+	plan.deepened = req.depth > 0 || revList
 	plan.unshallows, plan.extraWants, err = unshallowedCommits(ctx, st, wants, req.clientShallows, plan.shallows)
 	if err != nil {
 		return nil, fmt.Errorf("computing unshallowed commits: %w", err)
@@ -1125,7 +1153,7 @@ func reachableCommits(ctx context.Context, st storage.Storer, tips []plumbing.Ha
 // Unlike git's rev-list traversal it does not apply the date "slop" used to
 // tolerate out-of-order committer timestamps, so under clock skew the boundary
 // may differ by a few commits; the resulting shallow clone is still valid.
-func getShallowCommitsByRevList(ctx context.Context, st storage.Storer, heads []plumbing.Hash, since time.Time, notTips []plumbing.Hash) ([]plumbing.Hash, error) {
+func getShallowCommitsByRevList(ctx context.Context, st storage.Storer, heads []plumbing.Hash, since time.Time, notTips []plumbing.Hash, serverShallows map[plumbing.Hash]struct{}) ([]plumbing.Hash, error) {
 	exclude, err := reachableCommits(ctx, st, notTips)
 	if err != nil {
 		return nil, err
@@ -1157,11 +1185,18 @@ func getShallowCommitsByRevList(ctx context.Context, st storage.Storer, heads []
 		}
 		included[h] = struct{}{}
 		parents[h] = c.ParentHashes
+		if _, shallow := serverShallows[h]; shallow {
+			continue
+		}
 		stack = append(stack, c.ParentHashes...)
 	}
 
 	var shallows []plumbing.Hash
 	for h := range included {
+		if _, shallow := serverShallows[h]; shallow {
+			shallows = append(shallows, h)
+			continue
+		}
 		for _, p := range parents[h] {
 			if _, ok := included[p]; !ok {
 				shallows = append(shallows, h)
