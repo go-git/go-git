@@ -2,6 +2,7 @@ package object
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -46,13 +47,30 @@ func (f *File) Contents() (content string, err error) {
 
 // IsBinary returns if the file is binary or not
 func (f *File) IsBinary() (bin bool, err error) {
+	return f.isBinary(context.Background())
+}
+
+func (f *File) isBinary(ctx context.Context) (bin bool, err error) {
 	reader, err := f.Reader()
 	if err != nil {
 		return false, err
 	}
 	defer ioutil.CheckClose(reader, &err)
 
-	return binary.IsBinary(reader)
+	return binary.IsBinary(contextReader{ctx: ctx, reader: reader})
+}
+
+// An active read cannot be interrupted; cancellation prevents the next read.
+type contextReader struct {
+	ctx    context.Context
+	reader io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.reader.Read(p)
 }
 
 // Lines returns a slice of lines from the contents of a file, stripping
