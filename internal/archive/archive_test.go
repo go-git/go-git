@@ -1,7 +1,10 @@
 package archive
 
 import (
+	"archive/zip"
 	"bytes"
+	"io"
+	"io/fs"
 	"strings"
 	"testing"
 	"time"
@@ -494,6 +497,46 @@ func TestWriteTarArchive_RejectsOversizedSymlinkTarget(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrSymlinkTargetTooLarge)
 	assert.Contains(t, err.Error(), "link")
+}
+
+func TestWriteZipArchive_Symlink(t *testing.T) {
+	t.Parallel()
+
+	st := memory.NewStorage()
+
+	blobObj := &plumbing.MemoryObject{}
+	blobObj.SetType(plumbing.BlobObject)
+	_, err := blobObj.Write([]byte("target"))
+	require.NoError(t, err)
+	blobHash, err := st.SetEncodedObject(blobObj)
+	require.NoError(t, err)
+
+	treeObj := &object.Tree{
+		Entries: []object.TreeEntry{{Name: "link", Mode: filemode.Symlink, Hash: blobHash}},
+	}
+	encodedTree := &plumbing.MemoryObject{}
+	encodedTree.SetType(plumbing.TreeObject)
+	require.NoError(t, treeObj.Encode(encodedTree))
+	treeHash, err := st.SetEncodedObject(encodedTree)
+	require.NoError(t, err)
+	tree, err := object.GetTree(st, treeHash)
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	require.NoError(t, WriteZipArchive(st, &buf, tree, nil, "", nil, time.Now()))
+
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	require.NoError(t, err)
+	require.Len(t, zr.File, 1)
+	link := zr.File[0]
+	assert.Equal(t, fs.ModeSymlink|0o777, link.Mode())
+
+	rc, err := link.Open()
+	require.NoError(t, err)
+	defer func() { _ = rc.Close() }()
+	target, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	assert.Equal(t, "target", string(target))
 }
 
 func TestSupportedFormats(t *testing.T) {
