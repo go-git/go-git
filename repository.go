@@ -764,9 +764,16 @@ func (r *Repository) ConfigScoped(scope config.Scope) (*config.Config, error) {
 	return &cfg, nil
 }
 
+func (r *Repository) effectiveConfig() (*config.Config, error) {
+	if plugin.Has(plugin.ConfigLoader()) {
+		return r.ConfigScoped(config.SystemScope)
+	}
+	return r.Config()
+}
+
 // Remote return a remote if exists
 func (r *Repository) Remote(name string) (*Remote, error) {
-	cfg, err := r.Config()
+	cfg, err := r.effectiveConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -781,7 +788,7 @@ func (r *Repository) Remote(name string) (*Remote, error) {
 
 // Remotes returns a list with all the remotes
 func (r *Repository) Remotes() ([]*Remote, error) {
-	cfg, err := r.Config()
+	cfg, err := r.effectiveConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -1138,11 +1145,15 @@ func (r *Repository) clone(ctx context.Context, o *CloneOptions) error {
 	// instead of using hard links, automatically setup .git/objects/info/alternates
 	// to share the objects with the source repository
 	if o.Shared {
-		if !url.IsLocalEndpoint(o.URL) {
+		remoteURL := o.URL
+		if remote, err := r.Remote(o.RemoteName); err == nil && len(remote.Config().URLs) > 0 {
+			remoteURL = remote.Config().URLs[0]
+		}
+		if !url.IsLocalEndpoint(remoteURL) {
 			return ErrAlternatePathNotSupported
 		}
-		altpath := o.URL
-		remoteRepo, err := PlainOpen(o.URL)
+		altpath := remoteURL
+		remoteRepo, err := PlainOpen(remoteURL)
 		if err != nil {
 			return fmt.Errorf("failed to open remote repository: %w", err)
 		}

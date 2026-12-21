@@ -1414,3 +1414,29 @@ func (s *ConfigSuite) TestUnmarshalBoolValues() {
 			"extensions.worktreeConfig = %s", tc.value)
 	}
 }
+
+func TestMergeAppliesURLRulesWithoutMutatingSource(t *testing.T) {
+	t.Parallel()
+
+	global := NewConfig()
+	global.URLs = []*URL{{
+		Name:       "https://github.com/",
+		InsteadOfs: []string{"gh:"},
+	}}
+
+	local := NewConfig()
+	local.Remotes["origin"] = &RemoteConfig{
+		Name: "origin",
+		URLs: []string{"gh:org/repo.git"},
+	}
+
+	merged := Merge(NewConfig(), global, local)
+
+	require.Len(t, merged.URLs, 1)
+	assert.Equal(t, []string{"https://github.com/org/repo.git"}, merged.Remotes["origin"].URLs)
+	assert.Equal(t, []string{"gh:org/repo.git"}, local.Remotes["origin"].URLs)
+
+	b, err := merged.Marshal()
+	require.NoError(t, err)
+	assert.Contains(t, string(b), "url = gh:org/repo.git")
+}
