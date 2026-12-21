@@ -113,7 +113,7 @@ tag fetching; Git's default shallow clone can still fetch tags.
 | `clean`         |             | ✅     |       |          |
 | `gc`            |             | ❌     |       |          |
 | `fsck`          |             | ❌     |       |          |
-| `reflog`        |             | ❌     |       |          |
+| `reflog`        |             | ⚠️ (partial)    | Read, append, and delete reflogs through `ReflogStorer`. Automatic logging is not supported. |          |
 | `filter-branch` |             | ❌     |       |          |
 | `instaweb`      |             | ❌     |       |          |
 | `archive`       |             | ❌     |       |          |
