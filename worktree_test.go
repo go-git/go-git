@@ -3938,6 +3938,175 @@ func (s *WorktreeSuite) TestAddAll() {
 	s.Equal(Untracked, file3.Worktree)
 }
 
+// A pattern that ends in a slash, or in "/**", is about a directory and what
+// is below it. A file of that name is not excluded.
+func (s *WorktreeSuite) TestAddAllExcludesMatchFilesAsFiles() {
+	fs := memfs.New()
+	w := &Worktree{
+		r:          s.Repository,
+		filesystem: newWorktreeFilesystem(fs, defaultProtectNTFS(), defaultProtectHFS()),
+	}
+	s.Require().NoError(w.Checkout(&CheckoutOptions{Force: true}))
+
+	for _, name := range []string{"build", "cache", "out/artifact", "deep/file"} {
+		s.Require().NoError(util.WriteFile(w.filesystem, name, []byte(name), 0o644))
+	}
+	w.Excludes = []gitignore.Pattern{
+		gitignore.ParsePattern("build/", nil),
+		gitignore.ParsePattern("cache/**", nil),
+		gitignore.ParsePattern("out/", nil),
+		gitignore.ParsePattern("deep/**/", nil),
+	}
+
+	s.Require().NoError(w.AddWithOptions(&AddOptions{All: true}))
+
+	status, err := w.Status()
+	s.Require().NoError(err)
+	s.Equal(Added, status.File("build").Staging, "a file named like an excluded directory")
+	s.Equal(Added, status.File("cache").Staging, "a file named like a directory whose content is excluded")
+	s.Equal(Untracked, status.File("out/artifact").Staging, "a file below an excluded directory")
+	s.Equal(Added, status.File("deep/file").Staging, "a file right below the directory of a directory-only double star")
+}
+
+// A directory that a later pattern re-includes leaves its files to their own
+// patterns, while its subdirectories stay with the earlier "a/**/".
+func (s *WorktreeSuite) TestAddAllExcludesWithReincludedDirectory() {
+	fs := memfs.New()
+	w := &Worktree{
+		r:          s.Repository,
+		filesystem: newWorktreeFilesystem(fs, defaultProtectNTFS(), defaultProtectHFS()),
+	}
+	s.Require().NoError(w.Checkout(&CheckoutOptions{Force: true}))
+
+	for _, name := range []string{"a/f", "a/b/file", "a/b/sub/file"} {
+		s.Require().NoError(util.WriteFile(w.filesystem, name, []byte(name), 0o644))
+	}
+	w.Excludes = []gitignore.Pattern{
+		gitignore.ParsePattern("a/**/", nil),
+		gitignore.ParsePattern("!a/b/", nil),
+	}
+
+	s.Require().NoError(w.AddWithOptions(&AddOptions{All: true}))
+
+	status, err := w.Status()
+	s.Require().NoError(err)
+	s.Equal(Added, status.File("a/f").Staging)
+	s.Equal(Added, status.File("a/b/file").Staging, "a file of a re-included directory")
+	s.Equal(Untracked, status.File("a/b/sub/file").Staging, "a file below a directory that stays excluded")
+}
+
+// Ignore rules only keep untracked paths out of an add-all: a tracked file
+// that changed or went away is staged whatever the patterns say.
+func (s *WorktreeSuite) TestAddAllStagesTrackedPathsDespiteExcludes() {
+	fs := memfs.New()
+	w := &Worktree{
+		r:          s.Repository,
+		filesystem: newWorktreeFilesystem(fs, defaultProtectNTFS(), defaultProtectHFS()),
+	}
+	s.Require().NoError(w.Checkout(&CheckoutOptions{Force: true}))
+
+	for _, name := range []string{"deep/sub/changed", "deep/sub/gone", "build/changed", "build/gone"} {
+		s.Require().NoError(util.WriteFile(w.filesystem, name, []byte("one"), 0o644))
+	}
+	s.Require().NoError(w.AddWithOptions(&AddOptions{All: true}))
+	_, err := w.Commit("track the files", &CommitOptions{
+		Author: &object.Signature{Name: "t", Email: "t", When: time.Unix(1, 0)},
+	})
+	s.Require().NoError(err)
+	s.Require().NoError(util.WriteFile(w.filesystem, "deep/sub/changed", []byte("two"), 0o644))
+	s.Require().NoError(util.WriteFile(w.filesystem, "build/changed", []byte("two"), 0o644))
+	s.Require().NoError(w.filesystem.Remove("deep/sub/gone"))
+	s.Require().NoError(w.filesystem.Remove("build/gone"))
+	s.Require().NoError(util.WriteFile(w.filesystem, "deep/sub/new", []byte("one"), 0o644))
+
+	w.Excludes = []gitignore.Pattern{
+		gitignore.ParsePattern("deep/**/", nil),
+		gitignore.ParsePattern("build/", nil),
+	}
+	s.Require().NoError(w.AddWithOptions(&AddOptions{All: true}))
+
+	status, err := w.Status()
+	s.Require().NoError(err)
+	s.Equal(Modified, status.File("deep/sub/changed").Staging)
+	s.Equal(Deleted, status.File("deep/sub/gone").Staging)
+	s.Equal(Modified, status.File("build/changed").Staging)
+	s.Equal(Deleted, status.File("build/gone").Staging)
+	s.Equal(Untracked, status.File("deep/sub/new").Staging, "an untracked file below an excluded directory")
+}
+
+// A submodule is one path in the index, at the commit its repository has
+// checked out. Adding stages the new commit and keeps the gitlink mode, with
+// or without a pattern that names the submodule.
+func (s *WorktreeSuite) TestAddStagesTrackedSubmoduleAtItsHead() {
+	stage := map[string]func(w *Worktree) error{
+		"all": func(w *Worktree) error { return w.AddWithOptions(&AddOptions{All: true}) },
+		"all with excludes": func(w *Worktree) error {
+			w.Excludes = []gitignore.Pattern{gitignore.ParsePattern("basic/", nil), gitignore.ParsePattern("basic", nil)}
+			return w.AddWithOptions(&AddOptions{All: true})
+		},
+		"dot":  func(w *Worktree) error { _, err := w.Add("."); return err },
+		"path": func(w *Worktree) error { _, err := w.Add("basic"); return err },
+		"glob": func(w *Worktree) error { return w.AddGlob("basic") },
+	}
+	for name, add := range stage {
+		s.Run(name, func() {
+			r := s.NewRepository(fixtures.ByURL("https://github.com/git-fixtures/submodule.git").One())
+			defer func() { _ = r.Close() }()
+
+			w, err := r.Worktree()
+			s.Require().NoError(err)
+			submodules, err := w.Submodules()
+			s.Require().NoError(err)
+			s.Require().NoError(submodules.Update(&SubmoduleUpdateOptions{Init: true}))
+
+			basic, err := w.Submodule("basic")
+			s.Require().NoError(err)
+			basicRepo, err := basic.Repository()
+			s.Require().NoError(err)
+			basicWorktree, err := basicRepo.Worktree()
+			s.Require().NoError(err)
+			head, err := basicWorktree.Commit("move the submodule head", &CommitOptions{
+				AllowEmptyCommits: true,
+				Author:            &object.Signature{Name: "t", Email: "t@t", When: time.Unix(1, 0)},
+			})
+			s.Require().NoError(err)
+
+			s.Require().NoError(add(w))
+
+			idx, err := r.Storer.Index()
+			s.Require().NoError(err)
+			entry, err := idx.Entry("basic")
+			s.Require().NoError(err)
+			s.Equal(head, entry.Hash)
+			s.Equal(filemode.Submodule, entry.Mode)
+
+			status, err := w.Status()
+			s.Require().NoError(err)
+			s.Equal(Modified, status.File("basic").Staging)
+			s.Equal(Unmodified, status.File("basic").Worktree)
+		})
+	}
+}
+
+func (s *WorktreeSuite) TestAddAllStagesRemovedSubmodule() {
+	r := s.NewRepository(fixtures.ByURL("https://github.com/git-fixtures/submodule.git").One())
+	defer func() { _ = r.Close() }()
+
+	w, err := r.Worktree()
+	s.Require().NoError(err)
+	submodules, err := w.Submodules()
+	s.Require().NoError(err)
+	s.Require().NoError(submodules.Update(&SubmoduleUpdateOptions{Init: true}))
+	s.Require().NoError(util.RemoveAll(w.filesystem.Filesystem, "basic"))
+
+	w.Excludes = []gitignore.Pattern{gitignore.ParsePattern("basic/", nil)}
+	s.Require().NoError(w.AddWithOptions(&AddOptions{All: true}))
+
+	status, err := w.Status()
+	s.Require().NoError(err)
+	s.Equal(Deleted, status.File("basic").Staging)
+}
+
 func (s *WorktreeSuite) TestAddGlob() {
 	fs := memfs.New()
 	w := &Worktree{
