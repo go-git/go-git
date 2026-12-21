@@ -25,3 +25,21 @@ func (s *MatcherSuite) TestMatcher_Match() {
 	s.True(results["text"].IsSet())
 	s.Equal("crlf", results["eol"].Value())
 }
+
+func (s *MatcherSuite) TestMatcher_MatchBuiltinBinaryMacro() {
+	lines := []string{
+		"*.png binary",
+	}
+
+	ma, err := ReadAttributes(strings.NewReader(strings.Join(lines, "\n")), nil, true)
+	s.NoError(err)
+
+	m := NewMatcher(ma)
+	results, matched := m.Match([]string{"logo.png"}, nil)
+
+	s.True(matched)
+	s.True(results["binary"].IsSet())
+	s.True(results["diff"].IsUnset())
+	s.True(results["merge"].IsUnset())
+	s.True(results["text"].IsUnset())
+}

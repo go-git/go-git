@@ -25,8 +25,23 @@ type matcher struct {
 	macros map[string]MatchAttribute
 }
 
+// builtinMacros returns the macros git defines itself, which can be used in a
+// gitattributes file without being declared there.
+func builtinMacros() map[string]MatchAttribute {
+	return map[string]MatchAttribute{
+		"binary": {
+			Name: "binary",
+			Attributes: []Attribute{
+				attribute{name: "diff", state: attributeUnset},
+				attribute{name: "merge", state: attributeUnset},
+				attribute{name: "text", state: attributeUnset},
+			},
+		},
+	}
+}
+
 func (m *matcher) init() {
-	m.macros = make(map[string]MatchAttribute)
+	m.macros = builtinMacros()
 
 	for _, attr := range m.stack {
 		if attr.Pattern == nil {
