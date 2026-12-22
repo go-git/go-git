@@ -2,6 +2,7 @@ package packp
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 
@@ -93,6 +94,23 @@ func TestLsRefsOutputDecode(t *testing.T) {
 		assert.Equal(t, plumbing.NewHash("6ecf0ef2c2dffb796033e5a02219af86ec6584e5"), resp.References[0].Hash())
 		assert.Equal(t, "refs/heads/develop", resp.References[1].Name().String())
 		assert.Equal(t, "refs/tags/v1.0", resp.References[2].Name().String())
+	})
+
+	t.Run("empty response without flush", func(t *testing.T) {
+		t.Parallel()
+		resp := &LsRefsOutput{}
+		require.NoError(t, resp.Decode(&bytes.Buffer{}))
+		require.Empty(t, resp.References)
+	})
+
+	t.Run("response cut off before flush", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		pktline.Writef(&buf, "6ecf0ef2c2dffb796033e5a02219af86ec6584e5 refs/heads/main\n")
+
+		resp := &LsRefsOutput{}
+		require.ErrorIs(t, resp.Decode(&buf), io.ErrUnexpectedEOF)
+		require.Len(t, resp.References, 1)
 	})
 
 	t.Run("symref-target HEAD decodes to a symbolic reference", func(t *testing.T) {

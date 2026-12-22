@@ -18,7 +18,9 @@ type ShallowUpdate struct {
 // Decode parses shallow update information from the reader.
 func (r *ShallowUpdate) Decode(reader io.Reader) error {
 	s := pktline.NewScanner(reader)
+	sawPkt := false
 	for s.Scan() {
+		sawPkt = true
 		if s.Len() == pktline.Flush {
 			return nil
 		}
@@ -39,7 +41,15 @@ func (r *ShallowUpdate) Decode(reader io.Reader) error {
 		}
 	}
 
-	return s.Err()
+	if err := s.Err(); err != nil {
+		return err
+	}
+	// An empty response is valid; a response that started before EOF without a
+	// flush-pkt is truncated.
+	if sawPkt {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 func (r *ShallowUpdate) decodeShallowLine(line []byte) error {
