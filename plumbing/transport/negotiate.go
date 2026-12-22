@@ -349,15 +349,28 @@ func NegotiatePack(
 
 	upreq.Wants = req.Wants
 
+	// A shallow client has to advertise its shallow boundaries even when it
+	// is not deepening. A HAVE for a commit tells the server the client holds
+	// that commit and all its ancestors, which is untrue past a shallow
+	// boundary, so without the shallow lines the server omits objects the
+	// client still needs - such as the blobs a sibling branch shares with the
+	// shallow commit's parent.
+	shallows, err := st.Shallow()
+	if err != nil {
+		return nil, err
+	}
 	if req.Depth > 0 {
 		if !caps.Supports(capability.Shallow) {
 			return nil, ErrShallowNotSupported
 		}
 		upreq.Depth = packp.DepthRequest{Deepen: req.Depth}
-		upreq.Shallows, err = st.Shallow()
-		if err != nil {
-			return nil, err
+	}
+	if len(shallows) > 0 {
+		if !caps.Supports(capability.Shallow) {
+			return nil, ErrShallowNotSupported
 		}
+		upreq.Shallows = shallows
+		upreq.Capabilities.Set(capability.Shallow)
 	}
 
 	// With every want among the caller's haves there is nothing to fetch.

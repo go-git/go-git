@@ -545,12 +545,13 @@ func (r *Remote) fetch(ctx context.Context, o *FetchOptions) (sto storer.Referen
 		return nil, err
 	}
 
-	var shallows []plumbing.Hash
-	if o.Depth != 0 {
-		shallows, err = r.s.Shallow()
-		if err != nil {
-			return nil, err
-		}
+	// The shallow boundaries matter on every fetch, not only when
+	// deepening: they must be kept out of the haves list below, and the
+	// server must be told about them, or it will treat the ancestors of a
+	// shallow commit as objects the client already holds.
+	shallows, err := r.s.Shallow()
+	if err != nil {
+		return nil, err
 	}
 
 	isWildcard := true

@@ -3076,6 +3076,75 @@ func TestPushCommandsUseZeroIDOfObjectFormat(t *testing.T) {
 	assert.Equal(t, zero, got["refs/heads/gone"].New)
 }
 
+// TestFetchSiblingBranchIntoShallowClone covers a shallow clone fetching a
+// branch that diverged before the shallow boundary. The client reports its
+// shallow commit as a HAVE, which tells the server it holds that commit and
+// all of its ancestors, and it does not: the fetched commit's tree therefore
+// references blobs the server left out of the pack, and checking the commit
+// out fails with "file not found". The shallow boundaries have to be
+// advertised on every fetch, not only when deepening.
+func TestFetchSiblingBranchIntoShallowClone(t *testing.T) {
+	t.Parallel()
+
+	upstream := t.TempDir()
+	up, err := PlainInit(upstream, false)
+	require.NoError(t, err)
+
+	sig := &object.Signature{Name: "a", Email: "a@example.com", When: time.Unix(0, 0)}
+	commitWithFiles := func(msg string, files map[string]string, removed ...string) {
+		t.Helper()
+		wt, err := up.Worktree()
+		require.NoError(t, err)
+		for _, name := range removed {
+			_, err = wt.Remove(name)
+			require.NoError(t, err)
+		}
+		for name, content := range files {
+			require.NoError(t, os.WriteFile(filepath.Join(upstream, name), []byte(content), 0o644))
+			_, err = wt.Add(name)
+			require.NoError(t, err)
+		}
+		_, err = wt.Commit(msg, &CommitOptions{Author: sig, Committer: sig})
+		require.NoError(t, err)
+	}
+
+	// master: a -> c, where c removes the file a added.
+	// other:  a -> b, so b's tree still carries a's blob.
+	commitWithFiles("a", map[string]string{"f.txt": "a"})
+
+	wt, err := up.Worktree()
+	require.NoError(t, err)
+	require.NoError(t, wt.Checkout(&CheckoutOptions{Branch: plumbing.NewBranchReferenceName("other"), Create: true}))
+	commitWithFiles("b", map[string]string{"g.txt": "g"})
+
+	require.NoError(t, wt.Checkout(&CheckoutOptions{Branch: plumbing.NewBranchReferenceName("master")}))
+	commitWithFiles("c", map[string]string{"h.txt": "h"}, "f.txt")
+
+	dir := t.TempDir()
+	repo, err := PlainClone(dir, &CloneOptions{
+		URL:           "file://" + upstream,
+		SingleBranch:  true,
+		ReferenceName: plumbing.NewBranchReferenceName("master"),
+		Depth:         1,
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, repo.Fetch(&FetchOptions{
+		RefSpecs: []config.RefSpec{"+refs/heads/other:refs/remotes/origin/other"},
+	}))
+
+	ref, err := repo.Reference(plumbing.NewRemoteReferenceName("origin", "other"), true)
+	require.NoError(t, err)
+
+	repoWt, err := repo.Worktree()
+	require.NoError(t, err)
+	require.NoError(t, repoWt.Reset(&ResetOptions{Commit: ref.Hash(), Mode: HardReset}))
+
+	content, err := os.ReadFile(filepath.Join(dir, "f.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "a", string(content))
+}
+
 func TestPushSHA256ToFileRemote(t *testing.T) {
 	t.Parallel()
 
