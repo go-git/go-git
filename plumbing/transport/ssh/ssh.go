@@ -2,6 +2,7 @@
 package ssh
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -24,6 +25,9 @@ const DefaultPort = 22
 
 // DefaultUsername is the default username for SSH connections.
 const DefaultUsername = "git"
+
+// stdoutBufferSize matches the largest packet the SSH channel accepts.
+const stdoutBufferSize = 32 * 1024
 
 // Options configures the SSH transport.
 type Options struct {
@@ -135,7 +139,9 @@ func (t *Transport) connect(ctx context.Context, req *transport.Request) (*sshCo
 	}
 
 	conn := &sshConn{
-		stdout:  stdoutPipe,
+		// The SSH channel can send a window update for every read, and pkt-lines
+		// are decoded with two small reads each, so read it in larger chunks.
+		stdout:  bufio.NewReaderSize(stdoutPipe, stdoutBufferSize),
 		stdin:   stdinPipe,
 		session: session,
 		client:  client,
