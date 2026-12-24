@@ -376,6 +376,7 @@ func WriteZipArchive(st storage.Storer, w io.Writer, tree *object.Tree, commitHa
 		case filemode.Executable:
 			fh.SetMode(fs.FileMode(ApplyUmask(unixMode, true)))
 		case filemode.Symlink:
+			// Symlinks always get 0777 per canonical git.
 			fh.SetMode(fs.ModeSymlink | 0o777)
 		default:
 			fh.SetMode(fs.FileMode(ApplyUmask(unixMode, false)))
