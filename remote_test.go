@@ -75,7 +75,7 @@ func (s *RemoteSuite) TestFetchOverriddenEndpoint() {
 
 func (s *RemoteSuite) TestFetchInvalidFetchOptions() {
 	r := NewRemote(nil, &config.RemoteConfig{Name: "foo", URLs: []string{"qux://foo"}})
-	invalid := config.RefSpec("^*$ñ")
+	invalid := config.RefSpec("^refs/heads/private:refs/remotes/origin/private")
 	err := r.Fetch(&FetchOptions{RefSpecs: []config.RefSpec{invalid}})
 	s.ErrorIs(err, config.ErrRefSpecMalformedSeparator)
 }
@@ -3107,4 +3107,84 @@ func TestPushSHA256ToFileRemote(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, commit, ref.Hash())
 	}
+}
+
+func TestFetchNegativeRefSpecs(t *testing.T) {
+	t.Parallel()
+	remoteURL := t.TempDir()
+	src, err := PlainInit(remoteURL, true)
+	require.NoError(t, err)
+	defer func() { _ = src.Close() }()
+	tree := writeEmptyTree(t, src)
+	keep := writeCommitToRef(t, src, "refs/heads/keep", tree, time.Now())
+	writeCommitToRef(t, src, "refs/heads/private/one", tree, time.Now().Add(time.Second))
+	writeCommitToRef(t, src, "refs/heads/private/two", tree, time.Now().Add(2*time.Second))
+	require.NoError(t, src.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, "refs/heads/keep")))
+
+	dest, err := Init(memory.NewStorage(), WithWorkTree(memfs.New()))
+	require.NoError(t, err)
+	defer func() { _ = dest.Close() }()
+	_, err = dest.CreateRemote(&config.RemoteConfig{
+		Name: "origin", URLs: []string{remoteURL},
+		Fetch: []config.RefSpec{
+			"^refs/heads/private/*",
+			"+refs/heads/*:refs/remotes/origin/*",
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, dest.Fetch(&FetchOptions{Tags: plumbing.NoTags}))
+	got, err := dest.Reference("refs/remotes/origin/keep", true)
+	require.NoError(t, err)
+	require.Equal(t, keep, got.Hash())
+	for _, name := range []plumbing.ReferenceName{"refs/remotes/origin/private/one", "refs/remotes/origin/private/two"} {
+		_, err := dest.Reference(name, true)
+		require.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+	}
+	remote, err := dest.Remote("origin")
+	require.NoError(t, err)
+	require.ErrorIs(t, remote.Fetch(&FetchOptions{
+		Tags: plumbing.NoTags,
+		RefSpecs: []config.RefSpec{
+			"refs/heads/private/one:refs/heads/explicit",
+			"^refs/heads/private/*",
+		},
+	}), NoErrAlreadyUpToDate)
+	_, err = dest.Reference("refs/heads/explicit", true)
+	require.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+
+	// Fetch previously excluded branches, then exclude one from pruning.
+	require.NoError(t, dest.Fetch(&FetchOptions{
+		Tags:     plumbing.NoTags,
+		RefSpecs: []config.RefSpec{"+refs/heads/*:refs/remotes/origin/*"},
+	}))
+	privateOne, err := dest.Reference("refs/remotes/origin/private/one", true)
+	require.NoError(t, err)
+	require.NoError(t, src.Storer.RemoveReference("refs/heads/private/one"))
+	require.NoError(t, src.Storer.RemoveReference("refs/heads/private/two"))
+	require.NoError(t, dest.Fetch(&FetchOptions{
+		Tags: plumbing.NoTags, Prune: true,
+		RefSpecs: []config.RefSpec{
+			"+refs/heads/*:refs/remotes/origin/*",
+			"^refs/heads/private/one",
+		},
+	}))
+	got, err = dest.Reference("refs/remotes/origin/private/one", true)
+	require.NoError(t, err)
+	require.Equal(t, privateOne.Hash(), got.Hash())
+	_, err = dest.Reference("refs/remotes/origin/private/two", true)
+	require.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
+
+	require.NoError(t, src.Storer.SetReference(plumbing.NewHashReference("refs/tags/hidden", keep)))
+	require.NoError(t, src.Storer.SetReference(plumbing.NewHashReference("refs/tags/visible", keep)))
+	require.NoError(t, dest.Fetch(&FetchOptions{
+		Tags: plumbing.AllTags,
+		RefSpecs: []config.RefSpec{
+			"+refs/heads/*:refs/remotes/origin/*",
+			"^refs/tags/hidden",
+		},
+	}))
+	_, err = dest.Reference("refs/tags/visible", true)
+	require.NoError(t, err)
+	_, err = dest.Reference("refs/tags/hidden", true)
+	require.ErrorIs(t, err, plumbing.ErrReferenceNotFound)
 }
