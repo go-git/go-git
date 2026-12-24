@@ -2,6 +2,7 @@ package packp
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 
@@ -77,6 +78,20 @@ func (s *ShallowUpdateSuite) TestDecodeUnshallow() {
 		plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
 		plumbing.NewHash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
 	}, su.Unshallows)
+}
+
+func (s *ShallowUpdateSuite) TestDecodeEmptyWithoutFlush() {
+	su := &ShallowUpdate{}
+	s.NoError(su.Decode(bytes.NewBuffer(nil)))
+	s.Empty(su.Shallows)
+	s.Empty(su.Unshallows)
+}
+
+func (s *ShallowUpdateSuite) TestDecodeCutOffBeforeFlush() {
+	raw := "0034shallow aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	su := &ShallowUpdate{}
+	s.ErrorIs(su.Decode(bytes.NewBufferString(raw)), io.ErrUnexpectedEOF)
+	s.Len(su.Shallows, 1)
 }
 
 func (s *ShallowUpdateSuite) TestDecodeMalformed() {

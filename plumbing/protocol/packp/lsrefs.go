@@ -190,19 +190,26 @@ func (r *LsRefsOutput) Encode(w io.Writer) error {
 	return nil
 }
 
-// Decode reads ref lines until a flush-pkt.
+// Decode reads ref lines until a flush-pkt or response-end pkt.
 func (r *LsRefsOutput) Decode(rd io.Reader) error {
 	unbornAt := -1
+	sawPkt := false
 	for {
 		l, pkt, err := pktline.ReadLine(rd)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				// A response with no pkt-lines at all is an empty advertisement;
+				// a response that started and ended before the flush-pkt is cut off.
+				if sawPkt {
+					return io.ErrUnexpectedEOF
+				}
 				return nil
 			}
 			return err
 		}
+		sawPkt = true
 
-		if l == pktline.Flush {
+		if l == pktline.Flush || l == pktline.ResponseEnd {
 			return nil
 		}
 
