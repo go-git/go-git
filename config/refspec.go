@@ -10,6 +10,7 @@ import (
 const (
 	refSpecWildcard  = "*"
 	refSpecForce     = "+"
+	refSpecNegative  = "^"
 	refSpecSeparator = ":"
 )
 
@@ -24,7 +25,8 @@ var (
 // The format of the refspec is an optional +, followed by <src>:<dst>, where
 // <src> is the pattern for references on the remote side and <dst> is where
 // those references will be written locally. The + tells Git to update the
-// reference even if it isn’t a fast-forward.
+// reference even if it isn’t a fast-forward. A negative fetch refspec uses
+// ^<src> to exclude references matched by positive refspecs.
 // eg.: "+refs/heads/*:refs/remotes/origin/*"
 //
 // https://git-scm.com/book/en/v2/Git-Internals-The-Refspec
@@ -33,7 +35,25 @@ type RefSpec string
 // Validate validates the RefSpec
 func (s RefSpec) Validate() error {
 	spec := string(s)
-	if strings.Count(spec, refSpecSeparator) != 1 {
+	if s.IsNegative() {
+		src := s.Src()
+		if src == "" || strings.Contains(src, refSpecSeparator) || plumbing.IsHash(src) {
+			return ErrRefSpecMalformedSeparator
+		}
+		if strings.Count(src, refSpecWildcard) > 1 {
+			return ErrRefSpecMalformedWildcard
+		}
+		// A refspec permits one wildcard and one-level source names.
+		if src == "@" {
+			return plumbing.ErrInvalidReferenceName
+		}
+		name := strings.ReplaceAll(src, refSpecWildcard, "x")
+		if !strings.Contains(name, "/") {
+			name = plumbing.RefPrefix + name
+		}
+		return plumbing.ReferenceName(name).Validate()
+	}
+	if strings.HasPrefix(spec, refSpecForce+refSpecNegative) || strings.Count(spec, refSpecSeparator) != 1 {
 		return ErrRefSpecMalformedSeparator
 	}
 
@@ -51,6 +71,11 @@ func (s RefSpec) Validate() error {
 	return ErrRefSpecMalformedWildcard
 }
 
+// IsNegative reports whether the refspec excludes matching source references.
+func (s RefSpec) IsNegative() bool {
+	return strings.HasPrefix(string(s), refSpecNegative)
+}
+
 // IsForceUpdate returns if update is allowed in non fast-forward merges.
 func (s RefSpec) IsForceUpdate() bool {
 	return s[0] == refSpecForce[0]
@@ -63,12 +88,15 @@ func (s RefSpec) IsDelete() bool {
 
 // IsExactSHA1 returns true if the source is a SHA1 hash.
 func (s RefSpec) IsExactSHA1() bool {
-	return plumbing.IsHash(s.Src())
+	return !s.IsNegative() && plumbing.IsHash(s.Src())
 }
 
 // Src returns the src side.
 func (s RefSpec) Src() string {
 	spec := string(s)
+	if s.IsNegative() {
+		return strings.TrimPrefix(spec, refSpecNegative)
+	}
 
 	var start int
 	if s.IsForceUpdate() {
@@ -116,7 +144,11 @@ func (s RefSpec) matchGlob(n plumbing.ReferenceName) bool {
 }
 
 // Dst returns the destination for the given remote reference.
+// A negative refspec has no destination.
 func (s RefSpec) Dst(n plumbing.ReferenceName) plumbing.ReferenceName {
+	if s.IsNegative() {
+		return ""
+	}
 	spec := string(s)
 	start := strings.Index(spec, refSpecSeparator) + 1
 	dst := spec[start:]
@@ -137,7 +169,11 @@ func (s RefSpec) Dst(n plumbing.ReferenceName) plumbing.ReferenceName {
 // Reverse returns the RefSpec with source and destination swapped.
 // A force marker stays a prefix of the spec rather than swapping into the
 // destination side.
+// A negative refspec has no destination to reverse and is returned unchanged.
 func (s RefSpec) Reverse() RefSpec {
+	if s.IsNegative() {
+		return s
+	}
 	spec := string(s)
 	var force string
 	if strings.HasPrefix(spec, refSpecForce) {

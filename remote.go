@@ -363,8 +363,11 @@ func (r *Remote) updateRemoteReferenceStorage(
 	cmds []*packp.Command,
 ) error {
 	for _, spec := range r.c.Fetch {
+		if spec.IsNegative() {
+			continue
+		}
 		for _, c := range cmds {
-			if !spec.Match(c.Name) {
+			if !spec.Match(c.Name) || excludedFetchRef(r.c.Fetch, c.Name) {
 				continue
 			}
 
@@ -417,6 +420,9 @@ func fetchRefPrefixes(specs []config.RefSpec, tags plumbing.TagMode) []string {
 
 	prefixes := make([]string, 0, len(specs)+2)
 	for _, rs := range specs {
+		if rs.IsNegative() {
+			continue
+		}
 		if rs.IsExactSHA1() {
 			return nil
 		}
@@ -555,7 +561,7 @@ func (r *Remote) fetch(ctx context.Context, o *FetchOptions) (sto storer.Referen
 
 	isWildcard := true
 	for _, s := range o.RefSpecs {
-		if !s.IsWildcard() {
+		if !s.IsNegative() && !s.IsWildcard() {
 			isWildcard = false
 			break
 		}
@@ -834,12 +840,19 @@ func (r *Remote) recordPromisor(filter packp.Filter) error {
 func (r *Remote) pruneRemotes(specs []config.RefSpec, localRefs []*plumbing.Reference, remoteRefs storer.ReferenceStorer) (bool, error) {
 	var updatedPrune bool
 	for _, spec := range specs {
+		if spec.IsNegative() {
+			continue
+		}
 		rev := spec.Reverse()
 		for _, ref := range localRefs {
 			if !rev.Match(ref.Name()) {
 				continue
 			}
-			_, err := remoteRefs.Reference(rev.Dst(ref.Name()))
+			src := rev.Dst(ref.Name())
+			if excludedFetchRef(specs, src) {
+				continue
+			}
+			_, err := remoteRefs.Reference(src)
 			if errors.Is(err, plumbing.ErrReferenceNotFound) {
 				updatedPrune = true
 				err := r.s.RemoveReference(ref.Name())
@@ -1199,6 +1212,15 @@ func getHaves(
 
 const refspecAllTags = "refs/tags/*:refs/tags/*"
 
+func excludedFetchRef(specs []config.RefSpec, name plumbing.ReferenceName) bool {
+	for _, spec := range specs {
+		if spec.IsNegative() && spec.Match(name) {
+			return true
+		}
+	}
+	return false
+}
+
 func calculateRefs(
 	spec []config.RefSpec,
 	remoteRefs storer.ReferenceStorer,
@@ -1212,8 +1234,11 @@ func calculateRefs(
 	// list of references matched for each spec
 	specToRefs := make([][]*plumbing.Reference, len(spec))
 	for i := range spec {
+		if spec[i].IsNegative() {
+			continue
+		}
 		var err error
-		specToRefs[i], err = doCalculateRefs(spec[i], remoteRefs, refs)
+		specToRefs[i], err = doCalculateRefs(spec[i], spec, remoteRefs, refs)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1224,6 +1249,7 @@ func calculateRefs(
 
 func doCalculateRefs(
 	s config.RefSpec,
+	specs []config.RefSpec,
 	remoteRefs storer.ReferenceStorer,
 	refs memory.ReferenceStorage,
 ) ([]*plumbing.Reference, error) {
@@ -1238,6 +1264,10 @@ func doCalculateRefs(
 
 	var matched bool
 	onMatched := func(ref *plumbing.Reference) error {
+		if excludedFetchRef(specs, ref.Name()) {
+			matched = true
+			return nil
+		}
 		if ref.Type() == plumbing.SymbolicReference {
 			target, err := storer.ResolveReference(remoteRefs, ref.Name())
 			if err != nil {
@@ -1455,6 +1485,9 @@ func (r *Remote) updateLocalReferenceStorage(
 	shallows, _ := r.s.Shallow()
 
 	for i, spec := range specs {
+		if spec.IsNegative() {
+			continue
+		}
 		if !spec.IsWildcard() {
 			isWildcard = false
 		}
@@ -1519,7 +1552,7 @@ func (r *Remote) updateLocalReferenceStorage(
 		if isWildcard {
 			tags = remoteRefs
 		}
-		tagUpdated, tagForceNeeded, err := r.buildFetchedTags(tags, tagMode == plumbing.AllTags, force)
+		tagUpdated, tagForceNeeded, err := r.buildFetchedTags(tags, specs, tagMode == plumbing.AllTags, force)
 		if err != nil {
 			return updated, err
 		}
@@ -1539,9 +1572,9 @@ func (r *Remote) updateLocalReferenceStorage(
 	return updated, err
 }
 
-func (r *Remote) buildFetchedTags(refs memory.ReferenceStorage, allTags, force bool) (updated, forceNeeded bool, err error) {
+func (r *Remote) buildFetchedTags(refs memory.ReferenceStorage, specs []config.RefSpec, allTags, force bool) (updated, forceNeeded bool, err error) {
 	for _, ref := range refs {
-		if !ref.Name().IsTag() {
+		if !ref.Name().IsTag() || (allTags && excludedFetchRef(specs, ref.Name())) {
 			continue
 		}
 
@@ -1748,6 +1781,9 @@ func pushHashes(
 
 func (r *Remote) checkRequireRemoteRefs(requires []config.RefSpec, remoteRefs storer.ReferenceStorer) error {
 	for _, require := range requires {
+		if require.IsNegative() {
+			return fmt.Errorf("negative refspecs not supported in RequireRemoteRefs, got %s", require.String())
+		}
 		if require.IsWildcard() {
 			return fmt.Errorf("wildcards not supported in RequireRemoteRefs, got %s", require.String())
 		}

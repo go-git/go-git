@@ -214,3 +214,35 @@ func (s *RefSpecSuite) TestMatchAny() {
 	s.True(MatchAny(specs, plumbing.ReferenceName("refs/heads/bar")))
 	s.False(MatchAny(specs, plumbing.ReferenceName("refs/heads/master")))
 }
+
+func (s *RefSpecSuite) TestNegativeFetchRefSpecValidation() {
+	for _, spec := range []RefSpec{"^refs/heads/private", "^refs/heads/private/*", "^private", "^*", "^*$ñ"} {
+		s.NoError(spec.Validate(), string(spec))
+	}
+	for _, spec := range []RefSpec{
+		"^",
+		"^refs/heads/private:refs/remotes/origin/private",
+		"^refs/heads/*/*",
+		"^refs/heads/a..b",
+		"^refs/heads/a b",
+		"^refs/heads/",
+		"+^refs/heads/private",
+		"^0123456789012345678901234567890123456789",
+	} {
+		s.Error(spec.Validate(), string(spec))
+	}
+}
+
+func (s *RefSpecSuite) TestNegativeFetchRefSpecAccessors() {
+	spec := RefSpec("^refs/heads/private/*")
+	s.True(spec.IsNegative())
+	s.False(spec.IsForceUpdate())
+	s.False(spec.IsDelete())
+	s.False(spec.IsExactSHA1())
+	s.Equal("refs/heads/private/*", spec.Src())
+	s.True(spec.Match("refs/heads/private/one"))
+	s.False(spec.Match("refs/heads/public"))
+	s.Equal(plumbing.ReferenceName(""), spec.Dst("refs/heads/private/one"))
+	s.Equal(spec, spec.Reverse())
+	s.False(RefSpec("refs/heads/main:refs/remotes/origin/main").IsNegative())
+}

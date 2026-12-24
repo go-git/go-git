@@ -1387,7 +1387,7 @@ func (r *Repository) calculateRemoteHeadReference(spec []config.RefSpec,
 	// exist. This is needed when using single branch and HEAD.
 	for _, rs := range spec {
 		name := resolvedHead.Name()
-		if !rs.Match(name) {
+		if rs.IsNegative() || !rs.Match(name) || excludedFetchRef(spec, name) {
 			continue
 		}
 

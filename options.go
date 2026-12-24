@@ -336,6 +336,9 @@ func (o *PushOptions) Validate() error {
 	}
 
 	for _, r := range o.RefSpecs {
+		if r.IsNegative() {
+			return config.ErrRefSpecMalformedSeparator
+		}
 		if err := r.Validate(); err != nil {
 			return err
 		}
