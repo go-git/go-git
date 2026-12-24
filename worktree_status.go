@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -464,6 +465,11 @@ func (w *Worktree) AddGlob(pattern string) error {
 	if err != nil {
 		return err
 	}
+
+	// As in git, a glob never matches the repository's own .git directory.
+	files = slices.DeleteFunc(files, func(file string) bool {
+		return path.Clean(filepath.ToSlash(file)) == GitDirName
+	})
 
 	if len(files) == 0 {
 		return ErrGlobNoMatches
