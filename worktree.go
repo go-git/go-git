@@ -392,8 +392,15 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 		return err
 	}
 
-	if len(opts.SparseDirs) > 0 && !opts.SkipSparseDirValidation {
-		if !treeContainsDirs(t, opts.SparseDirs) {
+	// Sparse directories are repository paths, so "./go" and "go/" name the
+	// same directory as "go", as they do for git sparse-checkout.
+	sparseDirs := make([]string, len(opts.SparseDirs))
+	for i, dir := range opts.SparseDirs {
+		sparseDirs[i] = path.Clean(filepath.ToSlash(dir))
+	}
+
+	if len(sparseDirs) > 0 && !opts.SkipSparseDirValidation {
+		if !treeContainsDirs(t, sparseDirs) {
 			return ErrSparseResetDirectoryNotFound
 		}
 	}
@@ -414,7 +421,7 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 		if err != nil {
 			return err
 		}
-		if err := w.checkKeepResetConflicts(prevTree, t, opts.SparseDirs, opts.Files); err != nil {
+		if err := w.checkKeepResetConflicts(prevTree, t, sparseDirs, opts.Files); err != nil {
 			return err
 		}
 		trackedChanges, err = diffTrees(prevTree, t)
@@ -425,7 +432,7 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 
 	// Mixed resets only update the index.
 	if opts.Mode == MixedReset {
-		_, err := w.resetIndex(t, opts.SparseDirs, opts.Files, nil)
+		_, err := w.resetIndex(t, sparseDirs, opts.Files, nil)
 		return err
 	}
 
@@ -433,7 +440,7 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 	// As for hard and keep resets below, the index is stored only once the
 	// worktree is updated.
 	if opts.Mode == MergeReset {
-		idx, changedFiles, err := w.buildResetIndex(t, opts.SparseDirs, opts.Files, nil)
+		idx, changedFiles, err := w.buildResetIndex(t, sparseDirs, opts.Files, nil)
 		if err != nil {
 			return err
 		}
@@ -457,7 +464,7 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 		// is built from, so it is not computed twice.
 		stagingChanges = trackedChanges
 	}
-	idx, _, err := w.buildResetIndex(t, opts.SparseDirs, opts.Files, stagingChanges)
+	idx, _, err := w.buildResetIndex(t, sparseDirs, opts.Files, stagingChanges)
 	if err != nil {
 		return err
 	}

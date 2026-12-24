@@ -804,6 +804,32 @@ func (s *WorktreeSuite) TestCheckoutSparse() {
 	}
 }
 
+func (s *WorktreeSuite) TestCheckoutSparseDirsWithDotOrTrailingSlash() {
+	fs := memfs.New()
+	r, err := Clone(memory.NewStorage(), fs, &CloneOptions{
+		URL:        s.GetBasicLocalRepositoryURL(),
+		NoCheckout: true,
+	})
+	s.NoError(err)
+	defer func() { _ = r.Close() }()
+
+	w, err := r.Worktree()
+	s.NoError(err)
+
+	s.NoError(w.Checkout(&CheckoutOptions{
+		SparseCheckoutDirectories: []string{"./go", "json/", "./php/"},
+	}))
+
+	fis, err := fs.ReadDir("/")
+	s.NoError(err)
+	var names []string
+	for _, fi := range fis {
+		s.True(fi.IsDir())
+		names = append(names, fi.Name())
+	}
+	s.ElementsMatch([]string{"go", "json", "php"}, names)
+}
+
 func (s *WorktreeSuite) TestCheckoutCRLF() {
 	runTest := func(t *testing.T, autoCRLF string) (result []byte) {
 		r := NewRepositoryWithEmptyWorktree(fixtures.Basic().One())
