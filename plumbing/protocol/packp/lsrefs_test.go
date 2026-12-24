@@ -113,6 +113,17 @@ func TestLsRefsOutputDecode(t *testing.T) {
 		require.Len(t, resp.References, 1)
 	})
 
+	t.Run("response-end terminates like flush", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		pktline.Writef(&buf, "6ecf0ef2c2dffb796033e5a02219af86ec6584e5 refs/heads/main\n")
+		require.NoError(t, pktline.WriteResponseEnd(&buf))
+
+		resp := &LsRefsOutput{}
+		require.NoError(t, resp.Decode(&buf))
+		require.Len(t, resp.References, 1)
+	})
+
 	t.Run("symref-target HEAD decodes to a symbolic reference", func(t *testing.T) {
 		t.Parallel()
 		for _, headLine := range []string{

@@ -190,7 +190,7 @@ func (r *LsRefsOutput) Encode(w io.Writer) error {
 	return nil
 }
 
-// Decode reads ref lines until a flush-pkt.
+// Decode reads ref lines until a flush-pkt or response-end pkt.
 func (r *LsRefsOutput) Decode(rd io.Reader) error {
 	unbornAt := -1
 	sawPkt := false
@@ -209,7 +209,7 @@ func (r *LsRefsOutput) Decode(rd io.Reader) error {
 		}
 		sawPkt = true
 
-		if l == pktline.Flush {
+		if l == pktline.Flush || l == pktline.ResponseEnd {
 			return nil
 		}
 
