@@ -60,14 +60,21 @@ func DecodeListV2(r io.Reader, l *capability.List) (int, error) {
 // request's capability lines as Git does: each value is kept whole,
 // even when empty, and every object-format line must name a supported format.
 func decodeListV2(r io.Reader, l *capability.List, request bool) (int, error) {
+	sawPkt := false
 	for {
 		length, line, err := pktline.ReadLine(r)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				// A stream with no pkt-lines at all is an empty list; one
+				// that ends after pkt-lines without a flush-pkt is cut off.
+				if sawPkt {
+					return 0, io.ErrUnexpectedEOF
+				}
 				return pktline.Flush, nil
 			}
 			return 0, err
 		}
+		sawPkt = true
 
 		if length == pktline.Flush || length == pktline.Delim || length == pktline.ResponseEnd {
 			return length, nil

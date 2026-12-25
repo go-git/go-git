@@ -2,6 +2,8 @@ package packp
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 
@@ -26,6 +28,7 @@ func TestLsRefsArgsEncode(t *testing.T) {
 
 		var buf bytes.Buffer
 		require.NoError(t, req.Encode(&buf))
+		require.NoError(t, pktline.WriteFlush(&buf))
 
 		got := &LsRefsArgs{}
 		require.NoError(t, got.Decode(&buf))
@@ -44,6 +47,7 @@ func TestLsRefsArgsEncode(t *testing.T) {
 
 		var buf bytes.Buffer
 		require.NoError(t, req.Encode(&buf))
+		require.NoError(t, pktline.WriteFlush(&buf))
 
 		got := &LsRefsArgs{}
 		require.NoError(t, got.Decode(&buf))
@@ -64,6 +68,7 @@ func TestLsRefsArgsEncode(t *testing.T) {
 
 		var buf bytes.Buffer
 		require.NoError(t, req.Encode(&buf))
+		require.NoError(t, pktline.WriteFlush(&buf))
 
 		got := &LsRefsArgs{}
 		require.NoError(t, got.Decode(&buf))
@@ -71,6 +76,31 @@ func TestLsRefsArgsEncode(t *testing.T) {
 		assert.Equal(t, req.Symrefs, got.Symrefs)
 		assert.Equal(t, req.Unborn, got.Unborn)
 		assert.Equal(t, req.RefPrefixes, got.RefPrefixes)
+	})
+}
+
+func TestLsRefsArgsDecodeTruncated(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty request without flush", func(t *testing.T) {
+		t.Parallel()
+
+		var args LsRefsArgs
+		require.NoError(t, args.Decode(&bytes.Buffer{}))
+		assert.False(t, args.Symrefs)
+		assert.Nil(t, args.RefPrefixes)
+	})
+
+	t.Run("request cut off before flush", func(t *testing.T) {
+		t.Parallel()
+
+		var buf bytes.Buffer
+		pktline.WriteString(&buf, "symrefs\n")
+
+		var args LsRefsArgs
+		err := args.Decode(&buf)
+		require.True(t, errors.Is(err, io.ErrUnexpectedEOF), "got %v", err)
+		assert.True(t, args.Symrefs)
 	})
 }
 
