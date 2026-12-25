@@ -2,7 +2,28 @@ package dotgit
 
 import (
 	"os"
+	"testing"
+
+	"github.com/go-git/go-billy/v6/memfs"
+	"github.com/go-git/go-billy/v6/util"
+	"github.com/stretchr/testify/require"
 )
+
+func TestRepositoryFilesystemConfigLocks(t *testing.T) {
+	t.Parallel()
+
+	common, wt := memfs.New(), memfs.New()
+	fs := NewRepositoryFilesystem(wt, common)
+	require.NoError(t, util.WriteFile(fs, "config.lock", []byte("shared"), 0o600))
+	require.NoError(t, util.WriteFile(fs, "config.worktree.lock", []byte("local"), 0o600))
+
+	data, err := util.ReadFile(common, "config.lock")
+	require.NoError(t, err)
+	require.Equal(t, "shared", string(data))
+	data, err = util.ReadFile(wt, "config.worktree.lock")
+	require.NoError(t, err)
+	require.Equal(t, "local", string(data))
+}
 
 func (s *SuiteDotGit) TestRepositoryFilesystem() {
 	fs := s.EmptyFS()
