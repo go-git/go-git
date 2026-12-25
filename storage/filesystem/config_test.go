@@ -1,7 +1,10 @@
 package filesystem
 
 import (
+	"errors"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-git/go-billy/v6"
@@ -228,4 +231,176 @@ func TestSetConfigRefusedNameKeepsConfig(t *testing.T) {
 	data, err := util.ReadFile(fs, "config")
 	require.NoError(t, err)
 	assert.Equal(t, existing, string(data))
+}
+
+type configCreateFS struct {
+	billy.Filesystem
+	afterCreate func()
+}
+
+func (fs configCreateFS) Create(name string) (billy.File, error) {
+	return fs.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o666)
+}
+
+func (fs configCreateFS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, error) {
+	f, err := fs.Filesystem.OpenFile(name, flag, perm)
+	if err == nil && flag&os.O_CREATE != 0 {
+		fs.afterCreate()
+	}
+	return f, err
+}
+
+func TestSetConfigConcurrent(t *testing.T) {
+	t.Parallel()
+
+	fs := osfs.New(t.TempDir())
+	cs := &ConfigStorage{dir: dotgit.New(fs)}
+	cfg := config.NewConfig()
+	cfg.Remotes["origin"] = &config.RemoteConfig{Name: "origin", URLs: []string{"https://example.com/repo"}}
+	require.NoError(t, cs.SetConfig(cfg))
+
+	read := func() *config.Config {
+		cfg, err := cs.Config()
+		if !assert.NoError(t, err) || !assert.NotNil(t, cfg.Remotes["origin"], "lost origin during save") {
+			return nil
+		}
+		return cfg
+	}
+	// Force a read between opening the output and writing its first byte.
+	writer := &ConfigStorage{dir: dotgit.New(configCreateFS{fs, func() { read() }})}
+	var saves atomic.Int32
+	var wg sync.WaitGroup
+	for worker := range 4 {
+		wg.Go(func() {
+			for range 32 {
+				cfg := read()
+				if cfg == nil || t.Failed() {
+					return
+				}
+				switch worker {
+				case 0:
+					cfg.User.Name = "Writer"
+				case 1:
+					cfg.User.Email = "writer@example.com"
+				default:
+					continue
+				}
+				err := writer.SetConfig(cfg)
+				if errors.Is(err, os.ErrExist) {
+					continue
+				}
+				if !assert.NoError(t, err) {
+					return
+				}
+				saves.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	assert.Positive(t, saves.Load())
+	read()
+}
+
+func TestSetConfigLockContention(t *testing.T) {
+	t.Parallel()
+
+	const base = "[extensions]\n\tworktreeConfig = true\n"
+	const overlay = "[user]\n\tname = old\n"
+	for _, name := range []string{"config", "config.worktree"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			common, wt := memfs.New(), memfs.New()
+			require.NoError(t, util.WriteFile(common, "config", []byte(base), 0o644))
+			owner := common
+			if name == "config.worktree" {
+				owner = wt
+				require.NoError(t, util.WriteFile(wt, name, []byte(overlay), 0o644))
+			}
+			lock := name + ".lock"
+			require.NoError(t, util.WriteFile(owner, lock, []byte("held"), 0o600))
+
+			cs := newDualStorer(common, wt)
+			cfg, err := cs.Config()
+			require.NoError(t, err)
+			cfg.User.Name = "new"
+			require.ErrorIs(t, cs.SetConfig(cfg), os.ErrExist)
+
+			if name == "config" {
+				require.NoError(t, util.WriteFile(wt, "config.worktree", []byte(overlay), 0o644))
+				require.NoError(t, cs.SetConfig(cfg))
+				updated, err := cs.Config()
+				require.NoError(t, err)
+				assert.Equal(t, "new", updated.User.Name)
+			} else {
+				data, err := util.ReadFile(wt, name)
+				require.NoError(t, err)
+				assert.Equal(t, overlay, string(data))
+			}
+			data, err := util.ReadFile(common, "config")
+			require.NoError(t, err)
+			assert.Equal(t, base, string(data))
+			data, err = util.ReadFile(owner, lock)
+			require.NoError(t, err)
+			assert.Equal(t, "held", string(data))
+		})
+	}
+}
+
+func TestSetWorktreeConfigInvalidKey(t *testing.T) {
+	t.Parallel()
+
+	const existing = "[user]\n\tname = original\n"
+	fs := memfs.New()
+	require.NoError(t, util.WriteFile(fs, "config.worktree", []byte(existing), 0o644))
+	cs := newDualStorer(memfs.New(), configCreateFS{fs, func() {
+		t.Error("opened worktree config for writing before encoding succeeded")
+	}})
+	cfg := config.NewConfig()
+	cfg.Extensions.WorktreeConfig = true
+	cfg.Raw.AddOption("core", "", "fö", "1")
+	require.ErrorIs(t, cs.SetConfig(cfg), formatcfg.ErrInvalidKey)
+
+	data, err := util.ReadFile(fs, "config.worktree")
+	require.NoError(t, err)
+	assert.Equal(t, existing, string(data))
+	_, err = fs.Lstat("config.worktree.lock")
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestSetConfigLinkedWorktreeSymlinks(t *testing.T) {
+	t.Parallel()
+
+	common, wt := memfs.New(), memfs.New()
+	const base = "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n"
+	require.NoError(t, util.WriteFile(common, "real-config", []byte(base), 0o644))
+	require.NoError(t, common.Symlink("real-config", "config"))
+	cs := newDualStorer(common, wt)
+	cfg, err := cs.Config()
+	require.NoError(t, err)
+	cfg.User.Name = "shared"
+	require.NoError(t, cs.SetConfig(cfg))
+
+	require.NoError(t, util.WriteFile(wt, "real-wt-config", nil, 0o644))
+	require.NoError(t, wt.Symlink("real-wt-config", "config.worktree"))
+	cfg, err = cs.Config()
+	require.NoError(t, err)
+	require.Equal(t, "shared", cfg.User.Name)
+	cfg.User.Name = "local"
+	require.NoError(t, cs.SetConfig(cfg))
+
+	for _, tc := range []struct {
+		fs                  billy.Filesystem
+		name, target, value string
+	}{
+		{common, "config", "real-config", "shared"},
+		{wt, "config.worktree", "real-wt-config", "local"},
+	} {
+		link, err := tc.fs.Readlink(tc.name)
+		require.NoError(t, err)
+		assert.Equal(t, tc.target, link)
+		data, err := util.ReadFile(tc.fs, tc.target)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), "name = "+tc.value)
+	}
 }

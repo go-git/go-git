@@ -1,6 +1,7 @@
 package filesystem
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -74,7 +75,9 @@ func (c *ConfigStorage) Config() (conf *config.Config, err error) {
 	return &merged, nil
 }
 
-// SetConfig saves the repository configuration.
+// SetConfig atomically replaces the repository configuration. If another
+// writer holds the lock, the returned error matches [os.ErrExist]. The
+// lock does not cover a preceding call to [ConfigStorage.Config].
 //
 // When the worktreeConfig extension is active and a config.worktree file
 // already exists, only the delta — options whose values are absent from or
@@ -82,8 +85,8 @@ func (c *ConfigStorage) Config() (conf *config.Config, err error) {
 // config is left untouched in that case. This mirrors the behaviour of
 // `git config --worktree`: worktree-specific overrides live in
 // config.worktree while shared settings remain in the common config.
-func (c *ConfigStorage) SetConfig(cfg *config.Config) (err error) {
-	if err = cfg.Validate(); err != nil {
+func (c *ConfigStorage) SetConfig(cfg *config.Config) error {
+	if err := cfg.Validate(); err != nil {
 		return err
 	}
 
@@ -103,15 +106,7 @@ func (c *ConfigStorage) SetConfig(cfg *config.Config) (err error) {
 		return err
 	}
 
-	f, err := c.dir.ConfigWriter()
-	if err != nil {
-		return err
-	}
-
-	defer ioutil.CheckClose(f, &err)
-
-	_, err = f.Write(b)
-	return err
+	return c.dir.WriteConfig(b)
 }
 
 // setWorktreeConfig writes only the delta between the current base config and
@@ -130,19 +125,13 @@ func (c *ConfigStorage) setWorktreeConfig(cfg *config.Config) error {
 		return fmt.Errorf("marshal updated config: %w", err)
 	}
 
-	f, err := c.dir.ConfigWorktreeWriter()
-	if err != nil {
-		return fmt.Errorf("open worktree config writer: %w", err)
-	}
-	defer ioutil.CheckClose(f, &err)
-
 	delta := rawDiff(baseCfg.Raw, cfg.Raw)
-
-	if err := formatcfg.NewEncoder(f).Encode(delta); err != nil {
+	var buf bytes.Buffer
+	if err := formatcfg.NewEncoder(&buf).Encode(delta); err != nil {
 		return fmt.Errorf("encode worktree config: %w", err)
 	}
 
-	return nil
+	return c.dir.WriteConfigWorktree(buf.Bytes())
 }
 
 func (c *ConfigStorage) readBaseConfig() (*config.Config, error) {

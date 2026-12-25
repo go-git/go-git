@@ -2180,8 +2180,7 @@ func (d *DotGit) resolveCommonDir(p, common string) (billy.Filesystem, string, e
 	return nil, "", fmt.Errorf("submodule common directory %q is outside the filesystem", elide(common))
 }
 
-// errOutsideRoot reports that an absolute commondir path lies outside the
-// filesystem it is resolved in.
+// errOutsideRoot reports that a path leaves the filesystem it is resolved in.
 var errOutsideRoot = errors.New("outside the filesystem")
 
 // maxCommonDirLinks is the most symbolic links a commondir is resolved
@@ -2194,38 +2193,48 @@ const maxCommonDirLinks = 33
 // errOutsideRoot when it lies elsewhere. links counts the symbolic links
 // already followed to reach it; quoted is the commondir errors name.
 func (d *DotGit) resolveAbsoluteCommonDir(common, quoted string, links int) (string, error) {
-	// Rel and Clean clean their arguments. Split before the first ".." so
-	// the component walk can check for symlinks before removing any part
-	// of the path.
-	base, tail := common, ""
 	segments := strings.Split(filepath.ToSlash(common), "/")
-	if i := slices.Index(segments, ".."); i >= 0 {
-		base = strings.Join(segments[:i], "/") + "/"
-		tail = strings.Join(segments[i:], "/")
-	}
-	root, err := filepath.Abs(d.fs.Root())
+	rel, tail, err := rootRelativePath(d.fs.Root(), segments)
 	if err != nil {
-		return "", fmt.Errorf("resolve filesystem root: %w", err)
+		return "", err
+	}
+	if len(tail) == 0 {
+		// The segments as written keep what cleaning drops, such as a
+		// trailing separator after a missing component.
+		return d.resolveCommonDirWithoutParent(rel, ".", quoted, segments, links)
+	}
+	return d.resolveRelativeCommonDir(rel, strings.Join(tail, "/"), quoted, links)
+}
+
+// rootRelativePath makes an absolute path relative to root. It leaves the
+// first ".." and later components to the caller so filepath.Rel cannot
+// clean away a symlink before it is resolved.
+func rootRelativePath(root string, segments []string) (string, []string, error) {
+	var tail []string
+	if i := slices.Index(segments, ".."); i >= 0 {
+		segments, tail = segments[:i], segments[i:]
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve filesystem root: %w", err)
 	}
 	// filepath.Abs resolves a path on Windows through GetFullPathName,
 	// which drops trailing spaces and periods from its components, so
 	// "/common " would name "common". A path that names no volume is
 	// rooted on the filesystem root's instead, and only cleaned.
-	abs := filepath.FromSlash(base)
+	abs := filepath.FromSlash(strings.Join(segments, "/"))
+	if len(tail) > 0 {
+		abs += string(filepath.Separator)
+	}
 	if !filepath.IsAbs(abs) {
 		abs = filepath.VolumeName(root) + abs
 	}
 	abs = filepath.Clean(abs)
 	rel, err := filepath.Rel(root, abs)
 	if err != nil || escapesRoot(rel) {
-		return "", errOutsideRoot
+		return "", nil, errOutsideRoot
 	}
-	if tail == "" {
-		// The segments as written keep what cleaning drops, such as a
-		// trailing separator after a missing component.
-		return d.resolveCommonDirWithoutParent(rel, ".", quoted, segments, links)
-	}
-	return d.resolveRelativeCommonDir(rel, tail, quoted, links)
+	return rel, tail, nil
 }
 
 // resolveRelativeCommonDir resolves common against the filesystem-relative p.
