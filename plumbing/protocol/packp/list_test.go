@@ -2,6 +2,8 @@ package packp
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -44,4 +46,29 @@ func TestDecodeListV2(t *testing.T) {
 			assert.Equal(t, tc.wantValues, l.Get(tc.key))
 		})
 	}
+}
+
+func TestDecodeListV2Truncated(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty stream without flush", func(t *testing.T) {
+		t.Parallel()
+
+		var l capability.List
+		n, err := DecodeListV2(&bytes.Buffer{}, &l)
+		require.NoError(t, err)
+		assert.Equal(t, pktline.Flush, n)
+	})
+
+	t.Run("capability cut off before flush", func(t *testing.T) {
+		t.Parallel()
+
+		var buf bytes.Buffer
+		pktline.WriteString(&buf, "object-format=sha1\n")
+
+		var l capability.List
+		_, err := DecodeListV2(&buf, &l)
+		require.True(t, errors.Is(err, io.ErrUnexpectedEOF), "got %v", err)
+		assert.True(t, l.Supports("object-format"))
+	})
 }

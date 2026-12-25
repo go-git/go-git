@@ -83,14 +83,21 @@ const tooManyRefPrefixes = 65536
 // Decode reads ls-refs arguments from a reader until a flush-pkt is encountered.
 func (r *LsRefsArgs) Decode(rd io.Reader) error {
 	tooMany := false
+	sawPkt := false
 	for {
 		l, pkt, err := pktline.ReadLine(rd)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				// An empty request is valid; a request that started before
+				// EOF without a flush-pkt is truncated.
+				if sawPkt {
+					return io.ErrUnexpectedEOF
+				}
 				return nil
 			}
 			return err
 		}
+		sawPkt = true
 
 		if l == pktline.Flush {
 			return nil
