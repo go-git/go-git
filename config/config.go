@@ -343,7 +343,13 @@ func merge(dst, src any) {
 			if sf.Len() == 0 {
 				continue
 			}
-			df.Set(reflect.AppendSlice(df, sf))
+			// Only Config.URLs accumulates across scopes (url.*.insteadOf rules);
+			// other slice fields (e.g. RemoteConfig.Fetch refspecs) override on merge.
+			if tt.Name() == "Config" && tt.Field(i).Name == "URLs" {
+				df.Set(reflect.AppendSlice(df, sf))
+			} else {
+				df.Set(sf)
+			}
 
 		default:
 			df.Set(sf)

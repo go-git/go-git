@@ -766,7 +766,12 @@ func (r *Repository) ConfigScoped(scope config.Scope) (*config.Config, error) {
 
 func (r *Repository) effectiveConfig() (*config.Config, error) {
 	if plugin.Has(plugin.ConfigLoader()) {
-		return r.ConfigScoped(config.SystemScope)
+		if cfg, err := r.ConfigScoped(config.SystemScope); err == nil {
+			return cfg, nil
+		}
+		if cfg, err := r.ConfigScoped(config.GlobalScope); err == nil {
+			return cfg, nil
+		}
 	}
 	return r.Config()
 }

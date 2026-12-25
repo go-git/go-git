@@ -4980,3 +4980,24 @@ func TestPlainCloneGlobalInsteadOf(t *testing.T) { //nolint:paralleltest // modi
 	require.NoError(t, err)
 	assert.Equal(t, head.Hash(), sharedHead.Hash())
 }
+
+func TestRemoteFallsBackToLocalConfigOnMalformedHostConfig(t *testing.T) { //nolint:paralleltest // modifies environment and ConfigLoader plugin
+	srcFS, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(t.TempDir))
+	require.NoError(t, err)
+
+	dst := filepath.Join(t.TempDir(), "clone")
+	r, err := PlainClone(dst, &CloneOptions{URL: srcFS.Root()})
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+
+	isolateGitConfig(t, "[url \"https://example.com/\"]\n\tinsteadOf\n")
+
+	remote, err := r.Remote("origin")
+	require.NoError(t, err)
+	assert.Equal(t, []string{srcFS.Root()}, remote.Config().URLs)
+
+	remotes, err := r.Remotes()
+	require.NoError(t, err)
+	require.Len(t, remotes, 1)
+	assert.Equal(t, []string{srcFS.Root()}, remotes[0].Config().URLs)
+}

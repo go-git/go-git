@@ -1440,3 +1440,30 @@ func TestMergeAppliesURLRulesWithoutMutatingSource(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(b), "url = gh:org/repo.git")
 }
+
+func TestMergeAccumulatesURLsAcrossScopes(t *testing.T) {
+	t.Parallel()
+
+	global := NewConfig()
+	global.URLs = []*URL{{
+		Name:       "https://github.com/",
+		InsteadOfs: []string{"gh:"},
+	}}
+
+	local := NewConfig()
+	local.URLs = []*URL{{
+		Name:       "ssh://git@github.com/org/",
+		InsteadOfs: []string{"gh:org/"},
+	}}
+	local.Remotes["origin"] = &RemoteConfig{
+		Name: "origin",
+		URLs: []string{"gh:org/repo.git"},
+	}
+
+	merged := Merge(NewConfig(), global, local)
+
+	require.Len(t, merged.URLs, 2)
+	assert.Equal(t, []string{"ssh://git@github.com/org/repo.git"}, merged.Remotes["origin"].URLs)
+	assert.Len(t, global.URLs, 1)
+	assert.Len(t, local.URLs, 1)
+}
