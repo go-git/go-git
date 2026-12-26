@@ -1309,6 +1309,12 @@ func (s *ObjectStorage) DeleteOldObjectPackAndIndex(h plumbing.Hash, t time.Time
 	}
 	delete(s.index, h)
 
+	// Cached FSObjects read lazily from their original pack, even when
+	// the same object is available in the replacement pack.
+	if s.objectCache != nil {
+		s.objectCache.Clear()
+	}
+
 	// Drop the matching s.packs entry. Allocate a fresh slice and
 	// copy the rest (mirror of PackfileWriter.Notify's copy-on-grow)
 	// so readers holding the old slice header keep a stable view.
