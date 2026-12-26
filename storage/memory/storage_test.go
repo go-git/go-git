@@ -24,6 +24,7 @@ var (
 	_ storer.ReferenceStorer      = sto
 	_ storer.ShallowStorer        = sto
 	_ storer.ReflogStorer         = sto
+	_ storer.DescriptionStorer    = sto
 	_ xstorage.ObjectFormatSetter = sto
 	_ xstorage.ExtensionChecker   = sto
 )
@@ -305,4 +306,19 @@ func TestShallowStorageDoesNotAliasCaller(t *testing.T) {
 	again, err := s.Shallow()
 	require.NoError(t, err)
 	assert.Equal(t, []plumbing.Hash{hashA, hashB}, again)
+}
+
+func TestDescriptionStorage(t *testing.T) {
+	t.Parallel()
+	s := memory.NewStorage()
+
+	desc, err := s.Description()
+	require.NoError(t, err)
+	assert.Empty(t, desc)
+
+	require.NoError(t, s.SetDescription("my project\n"))
+
+	desc, err = s.Description()
+	require.NoError(t, err)
+	assert.Equal(t, "my project\n", desc)
 }

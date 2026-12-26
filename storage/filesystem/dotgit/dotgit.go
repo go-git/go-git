@@ -44,6 +44,7 @@ const (
 	configWorktreePath = "config.worktree"
 	indexPath          = "index"
 	shallowPath        = "shallow"
+	descriptionPath    = "description"
 	modulePath         = "modules"
 	objectsPath        = "objects"
 	packPath           = "pack"
@@ -493,6 +494,26 @@ func (d *DotGit) ShallowWriter() (billy.File, error) {
 // Shallow returns a file pointer for read to the shallow file
 func (d *DotGit) Shallow() (billy.File, error) {
 	f, err := d.fs.Open(shallowPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+
+		return nil, err
+	}
+
+	return f, nil
+}
+
+// DescriptionWriter returns a file pointer for write to the description file.
+func (d *DotGit) DescriptionWriter() (billy.File, error) {
+	return d.fs.Create(descriptionPath)
+}
+
+// Description returns a file pointer for read to the description file.
+// Returns nil, nil if the description file does not exist.
+func (d *DotGit) Description() (billy.File, error) {
+	f, err := d.fs.Open(descriptionPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
