@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -389,4 +390,93 @@ func TestPackfileAcceptsEmptyPackWithEmptyIndex(t *testing.T) {
 
 	_, err := p.Get(plumbing.NewHash("1111111111111111111111111111111111111111"))
 	require.ErrorIs(t, err, plumbing.ErrObjectNotFound)
+}
+
+func TestGetSizeByOffsetMalformedDelta(t *testing.T) {
+	t.Parallel()
+
+	ref := plumbing.NewHash("1111111111111111111111111111111111111111")
+	tests := []struct {
+		name         string
+		declaredSize int64
+		content      []byte
+		wantErr      error
+	}{
+		{"shorter than minDeltaSize", 1, []byte{0x01}, ErrInvalidDelta},
+		{"truncated target size LEB128", 2, []byte{0x04, 0x80}, ErrInvalidDelta},
+		{"short zlib payload", 10, []byte{0x04, 0x05}, io.ErrUnexpectedEOF},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			pack, offsets := buildTestPack(t, testPackObject{
+				typ:          plumbing.REFDeltaObject,
+				declaredSize: tc.declaredSize,
+				content:      tc.content,
+				reference:    ref,
+			})
+			entry := &idxfile.Entry{Hash: testObjectHash(plumbing.BlobObject, []byte("unused")), Offset: uint64(offsets[0])}
+			p := NewPackfile(writeTestPackFile(t, pack), WithIdx(&singleEntryIndex{entry: entry}))
+			defer func() { _ = p.Close() }()
+
+			_, err := p.GetSizeByOffset(offsets[0])
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestDeltaChainDepth(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cyclic ref delta", func(t *testing.T) {
+		t.Parallel()
+
+		selfHash := plumbing.NewHash("2222222222222222222222222222222222222222")
+		pack, offsets := buildTestPack(t, testPackObject{
+			typ:       plumbing.REFDeltaObject,
+			content:   buildDelta(1, 1, insertOp([]byte("x"))),
+			reference: selfHash,
+		})
+		entry := &idxfile.Entry{Hash: selfHash, Offset: uint64(offsets[0])}
+		p := NewPackfile(writeTestPackFile(t, pack), WithIdx(&singleEntryIndex{entry: entry}))
+		defer func() { _ = p.Close() }()
+
+		_, err := p.GetByOffset(offsets[0])
+		require.ErrorIs(t, err, ErrMalformedPackfile)
+		require.ErrorContains(t, err, "delta chain depth")
+	})
+
+	content := []byte("base")
+	pack, offsets := buildTestPack(t, testPackObject{typ: plumbing.BlobObject, content: content})
+	entry := &idxfile.Entry{Hash: testObjectHash(plumbing.BlobObject, content), Offset: uint64(offsets[0])}
+
+	for _, tc := range []struct {
+		name   string
+		withFs bool
+	}{
+		{"getAt/without_fs", false},
+		{"getAt/with_fs", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			opts := []PackfileOption{WithIdx(&singleEntryIndex{entry: entry})}
+			if tc.withFs {
+				opts = append(opts, WithFs(osfs.New(t.TempDir())))
+			}
+			p := NewPackfile(writeTestPackFile(t, pack), opts...)
+			defer func() { _ = p.Close() }()
+			require.NoError(t, p.init())
+
+			_, err := p.getAt(entry.Hash, offsets[0], maxDeltaChainDepth+1)
+			require.ErrorIs(t, err, ErrMalformedPackfile)
+			require.ErrorContains(t, err, "delta chain depth")
+
+			obj, err := p.getAt(entry.Hash, offsets[0], maxDeltaChainDepth)
+			require.NoError(t, err)
+			require.Equal(t, entry.Hash, obj.Hash())
+		})
+	}
 }
