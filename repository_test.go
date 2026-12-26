@@ -4946,3 +4946,58 @@ func (s *RepositorySuite) TestRepackPreservesObjectsThroughRootSymref() {
 	s.Require().NoError(r.Storer.HasEncodedObject(commit))
 	s.Require().NoError(r.Storer.HasEncodedObject(tree))
 }
+
+func TestPlainCloneGlobalInsteadOf(t *testing.T) { //nolint:paralleltest // modifies environment and ConfigLoader plugin
+	srcFS, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(t.TempDir))
+	require.NoError(t, err)
+	srcDir := srcFS.Root()
+
+	isolateGitConfig(t, fmt.Sprintf("[url %q]\n\tinsteadOf = fake:repo\n", srcDir))
+
+	dst := filepath.Join(t.TempDir(), "clone")
+	r, err := PlainClone(dst, &CloneOptions{URL: "fake:repo"})
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+
+	cfg, err := r.Config()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"fake:repo"}, cfg.Remotes["origin"].URLs)
+
+	remote, err := r.Remote("origin")
+	require.NoError(t, err)
+	assert.Equal(t, []string{srcDir}, remote.Config().URLs)
+
+	head, err := r.Head()
+	require.NoError(t, err)
+	assert.False(t, head.Hash().IsZero())
+
+	sharedDst := filepath.Join(t.TempDir(), "shared-clone")
+	sharedRepo, err := PlainClone(sharedDst, &CloneOptions{URL: "fake:repo", Shared: true})
+	require.NoError(t, err)
+	defer func() { _ = sharedRepo.Close() }()
+
+	sharedHead, err := sharedRepo.Head()
+	require.NoError(t, err)
+	assert.Equal(t, head.Hash(), sharedHead.Hash())
+}
+
+func TestRemoteFallsBackToLocalConfigOnMalformedHostConfig(t *testing.T) { //nolint:paralleltest // modifies environment and ConfigLoader plugin
+	srcFS, err := fixtures.Basic().One().DotGit(fixtures.WithTargetDir(t.TempDir))
+	require.NoError(t, err)
+
+	dst := filepath.Join(t.TempDir(), "clone")
+	r, err := PlainClone(dst, &CloneOptions{URL: srcFS.Root()})
+	require.NoError(t, err)
+	defer func() { _ = r.Close() }()
+
+	isolateGitConfig(t, "[url \"https://example.com/\"]\n\tinsteadOf\n")
+
+	remote, err := r.Remote("origin")
+	require.NoError(t, err)
+	assert.Equal(t, []string{srcFS.Root()}, remote.Config().URLs)
+
+	remotes, err := r.Remotes()
+	require.NoError(t, err)
+	require.Len(t, remotes, 1)
+	assert.Equal(t, []string{srcFS.Root()}, remotes[0].Config().URLs)
+}

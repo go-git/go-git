@@ -258,6 +258,27 @@ func Merge(src ...*Config) Config {
 		merge(&final, c)
 	}
 
+	if len(final.URLs) > 0 && len(final.Remotes) > 0 {
+		remotes := make(map[string]*RemoteConfig, len(final.Remotes))
+		for k, r := range final.Remotes {
+			if r == nil {
+				remotes[k] = nil
+				continue
+			}
+			clone := *r
+			if r.insteadOfRulesApplied && len(r.originalURLs) > 0 {
+				clone.URLs = append([]string(nil), r.originalURLs...)
+				clone.insteadOfRulesApplied = false
+				clone.originalURLs = nil
+			} else {
+				clone.URLs = append([]string(nil), r.URLs...)
+			}
+			clone.applyURLRules(final.URLs)
+			remotes[k] = &clone
+		}
+		final.Remotes = remotes
+	}
+
 	return final
 }
 
@@ -316,6 +337,18 @@ func merge(dst, src any) {
 			}
 			for _, key := range sf.MapKeys() {
 				df.SetMapIndex(key, sf.MapIndex(key))
+			}
+
+		case reflect.Slice:
+			if sf.Len() == 0 {
+				continue
+			}
+			// Only Config.URLs accumulates across scopes (url.*.insteadOf rules);
+			// other slice fields (e.g. RemoteConfig.Fetch refspecs) override on merge.
+			if tt.Name() == "Config" && tt.Field(i).Name == "URLs" {
+				df.Set(reflect.AppendSlice(df, sf))
+			} else {
+				df.Set(sf)
 			}
 
 		default:
