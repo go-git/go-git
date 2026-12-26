@@ -77,6 +77,9 @@ var (
 	ErrAlternatePathNotSupported = errors.New("alternate path must use the file scheme")
 	// ErrUnsupportedMergeStrategy is returned when an unsupported merge strategy is used.
 	ErrUnsupportedMergeStrategy = errors.New("unsupported merge strategy")
+	// ErrDescriptionNotSupported is returned when the storer does not
+	// support the repository description.
+	ErrDescriptionNotSupported = errors.New("repository description not supported by the storer")
 	// ErrFastForwardMergeNotPossible is returned when it's not possible to fast-forward merge.
 	ErrFastForwardMergeNotPossible = errors.New("not possible to fast-forward merge changes")
 	// ErrTargetDirNotEmpty is returned when the destination path is not empty.
@@ -706,6 +709,30 @@ func (r *Repository) Config() (*config.Config, error) {
 // `Repository.ConfigScoped`.
 func (r *Repository) SetConfig(cfg *config.Config) error {
 	return r.Storer.SetConfig(cfg)
+}
+
+// Description returns the repository description. In a filesystem backed
+// repository this is the contents of the `description` file in the git
+// directory, which tools such as gitweb show as the repository summary. An
+// empty string is returned when the repository has no description.
+func (r *Repository) Description() (string, error) {
+	ds, ok := r.Storer.(storer.DescriptionStorer)
+	if !ok {
+		return "", ErrDescriptionNotSupported
+	}
+
+	return ds.Description()
+}
+
+// SetDescription replaces the repository description. In a filesystem backed
+// repository this means writing the `description` file in the git directory.
+func (r *Repository) SetDescription(desc string) error {
+	ds, ok := r.Storer.(storer.DescriptionStorer)
+	if !ok {
+		return ErrDescriptionNotSupported
+	}
+
+	return ds.SetDescription(desc)
 }
 
 // ConfigScoped returns the repository config, merged with requested scope and

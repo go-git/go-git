@@ -36,6 +36,7 @@ type Storage struct {
 	ConfigStorage
 	ModuleStorage
 	ReflogStorage
+	DescriptionStorage
 }
 
 // Compile-time assertions pin both *Storage and *dotgit.DotGit to
@@ -197,13 +198,14 @@ func NewStorageWithOptions(fs billy.Filesystem, c cache.Object, ops Options) *St
 		dir:    dir,
 		hasher: hasher,
 
-		ObjectStorage:    NewObjectStorageWithOptions(dir, c, ops),
-		ReferenceStorage: ReferenceStorage{dir: dir},
-		IndexStorage:     IndexStorage{dir: dir, h: hasher.Hash, cache: ops.IndexCache, skipHash: skipHash},
-		ShallowStorage:   ShallowStorage{dir: dir, objectFormat: ops.ObjectFormat},
-		ConfigStorage:    ConfigStorage{dir: dir, objectFormat: ops.ObjectFormat},
-		ModuleStorage:    ModuleStorage{dir: dir, objectFormat: ops.ObjectFormat},
-		ReflogStorage:    ReflogStorage{dir: dir},
+		ObjectStorage:      NewObjectStorageWithOptions(dir, c, ops),
+		ReferenceStorage:   ReferenceStorage{dir: dir},
+		IndexStorage:       IndexStorage{dir: dir, h: hasher.Hash, cache: ops.IndexCache, skipHash: skipHash},
+		ShallowStorage:     ShallowStorage{dir: dir, objectFormat: ops.ObjectFormat},
+		ConfigStorage:      ConfigStorage{dir: dir, objectFormat: ops.ObjectFormat},
+		ModuleStorage:      ModuleStorage{dir: dir, objectFormat: ops.ObjectFormat},
+		ReflogStorage:      ReflogStorage{dir: dir},
+		DescriptionStorage: DescriptionStorage{dir: dir},
 	}
 
 	return s

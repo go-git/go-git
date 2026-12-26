@@ -34,6 +34,7 @@ type Storage struct {
 	ReferenceStorage
 	ModuleStorage
 	ReflogStorage
+	DescriptionStorage
 	options options
 }
 
@@ -529,5 +530,21 @@ func (r *ReflogStorage) DeleteReflog(name plumbing.ReferenceName) error {
 	if r.entries != nil {
 		delete(r.entries, name)
 	}
+	return nil
+}
+
+// DescriptionStorage implements storer.DescriptionStorer for in-memory storage.
+type DescriptionStorage struct {
+	description string
+}
+
+// Description returns the repository description.
+func (s *DescriptionStorage) Description() (string, error) {
+	return s.description, nil
+}
+
+// SetDescription replaces the repository description.
+func (s *DescriptionStorage) SetDescription(desc string) error {
+	s.description = desc
 	return nil
 }
