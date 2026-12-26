@@ -102,4 +102,81 @@ func TestScannerReaderWithoutHashWriter(t *testing.T) {
 		require.Equal(t, int64(4), offset)
 		require.Zero(t, cap(sr.pending))
 	})
+
+	t.Run("forward seek inside buffer skips underlying seek", func(t *testing.T) {
+		t.Parallel()
+
+		cr := &countingReadSeeker{ReadSeeker: bytes.NewReader(data)}
+		sr := newScannerReader(cr, nil, bufio.NewReaderSize(nil, 16))
+		baseSeeks := cr.seeks
+
+		var b [2]byte
+		_, err := io.ReadFull(sr, b[:])
+		require.NoError(t, err)
+		require.Equal(t, data[:2], b[:])
+
+		for _, tc := range []struct {
+			offset    int64
+			wantSeeks int
+		}{
+			{offset: 10, wantSeeks: baseSeeks},     // inside buffered [2, 16)
+			{offset: 12, wantSeeks: baseSeeks},     // current offset
+			{offset: 16, wantSeeks: baseSeeks},     // exact buffer end
+			{offset: 4, wantSeeks: baseSeeks + 1},  // backward seek
+			{offset: 30, wantSeeks: baseSeeks + 2}, // past buffer end
+		} {
+			off, err := sr.Seek(tc.offset, io.SeekStart)
+			require.NoError(t, err)
+			require.Equal(t, tc.offset, off)
+			require.Equal(t, tc.wantSeeks, cr.seeks)
+			_, err = io.ReadFull(sr, b[:])
+			require.NoError(t, err)
+			require.Equal(t, data[tc.offset:tc.offset+2], b[:])
+		}
+	})
+
+	t.Run("seek after failed seek hits underlying seeker", func(t *testing.T) {
+		t.Parallel()
+
+		for _, negOnErr := range []bool{false, true} {
+			cr := &countingReadSeeker{ReadSeeker: bytes.NewReader(data), negOnErr: negOnErr}
+			sr := newScannerReader(cr, nil, bufio.NewReaderSize(nil, 16))
+			var b [4]byte
+			_, err := io.ReadFull(sr, b[:])
+			require.NoError(t, err)
+
+			_, err = sr.Seek(-1, io.SeekStart)
+			require.Error(t, err)
+			if negOnErr {
+				seeks := cr.seeks
+				_, err = sr.Seek(-1, io.SeekStart)
+				require.Error(t, err)
+				require.Equal(t, seeks+1, cr.seeks)
+			}
+
+			seeks := cr.seeks
+			off, err := sr.Seek(0, io.SeekStart)
+			require.NoError(t, err)
+			require.Equal(t, int64(0), off)
+			require.Equal(t, seeks+1, cr.seeks)
+			_, err = io.ReadFull(sr, b[:])
+			require.NoError(t, err)
+			require.Equal(t, data[:4], b[:])
+		}
+	})
+}
+
+type countingReadSeeker struct {
+	io.ReadSeeker
+	seeks    int
+	negOnErr bool
+}
+
+func (c *countingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	c.seeks++
+	off, err := c.ReadSeeker.Seek(offset, whence)
+	if err != nil && c.negOnErr {
+		return -1, err
+	}
+	return off, err
 }

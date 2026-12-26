@@ -158,6 +158,22 @@ func (r *scannerReader) Seek(offset int64, whence int) (int64, error) {
 		return r.offset, nil
 	}
 
+	// When checksum tracking is disabled and the target offset is already
+	// within the unread portion of rbuf, advance inside the buffer to avoid
+	// discarding buffered bytes and issuing another Seek+Read.
+	// Requiring r.filled > 0 ensures a resetTracking() after a failed Seek
+	// never matches this path and bypasses the underlying Seeker.
+	if r.crc == nil && whence == io.SeekStart && r.filled > 0 && offset >= r.offset && offset <= r.base+r.filled {
+		if delta := int(offset - r.offset); delta > 0 {
+			if _, err := r.rbuf.Discard(delta); err != nil {
+				return -1, err
+			}
+			r.offset = offset
+			r.committed = r.filled - int64(r.rbuf.Buffered())
+		}
+		return r.offset, nil
+	}
+
 	var err error
 	r.offset, err = r.seeker.Seek(offset, whence)
 	r.resetTracking()
