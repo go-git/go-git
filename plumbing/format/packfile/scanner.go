@@ -10,6 +10,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"math"
 	"sync"
 
 	gogitsync "github.com/go-git/go-git/v6/internal/sync"
@@ -174,7 +175,9 @@ type Scanner struct {
 	// packhash hashes the pack contents so that at the end it is able to
 	// validate the packfile's footer checksum against the calculated hash.
 	packhash gogithash.Hash
-	// objectIdSize holds the object ID size.
+	// objectFormat is the hash format used for object IDs and pack checksums.
+	objectFormat format.ObjectFormat
+	// objectIDSize holds the object ID size.
 	objectIDSize int
 	// packSize holds the size of the pack, set once its checksum is read.
 	packSize int64
@@ -199,21 +202,19 @@ type Scanner struct {
 	lowMemoryMode bool
 	// noChecksums skips the per-object CRC-32 and the pack checksum verification.
 	noChecksums bool
+
+	// deltaHdr is a reusable scratch buffer for reading leading delta size headers
+	// (two 64-bit LEB128 values fit in at most 20 bytes) without per-call heap allocs.
+	deltaHdr [20]byte
 }
 
 // NewScanner creates a new instance of Scanner.
 func NewScanner(rs io.Reader, opts ...ScannerOption) *Scanner {
-	crc := crc32.NewIEEE()
-	packhash := gogithash.New(crypto.SHA1)
-
 	r := &Scanner{
-		objIndex: -1,
-		hasher:   plumbing.NewHasher(format.SHA1, plumbing.AnyObject, 0),
-		crc:      crc,
-		packhash: packhash,
-		nextFn:   packHeaderSignature,
-		// Set the default size, which can be overridden by opts.
-		objectIDSize: packhash.Size(),
+		objIndex:     -1,
+		nextFn:       packHeaderSignature,
+		objectFormat: format.SHA1,
+		objectIDSize: format.SHA1Size,
 	}
 
 	for _, opt := range opts {
@@ -222,10 +223,35 @@ func NewScanner(rs io.Reader, opts ...ScannerOption) *Scanner {
 
 	var hashes io.Writer
 	if !r.noChecksums {
-		hashes = io.MultiWriter(crc, r.packhash)
+		r.crc = crc32.NewIEEE()
+		if r.objectFormat == format.SHA256 {
+			r.packhash = gogithash.New(crypto.SHA256)
+		} else {
+			r.packhash = gogithash.New(crypto.SHA1)
+		}
+		hashes = io.MultiWriter(r.crc, r.packhash)
 	}
 	r.scannerReader = newScannerReader(rs, hashes, r.rbuf)
 
+	return r
+}
+
+// newPackfileScanner constructs a checksum-free Scanner for Packfile random
+// access without allocating ScannerOption closures on the hot per-object path.
+func newPackfileScanner(rs io.Reader, rbuf *bufio.Reader, objectIDSize int) *Scanner {
+	r := &Scanner{
+		objIndex:     -1,
+		nextFn:       packHeaderSignature,
+		objectFormat: format.SHA1,
+		objectIDSize: format.SHA1Size,
+		rbuf:         rbuf,
+		noChecksums:  true,
+	}
+	if objectIDSize == format.SHA256Size {
+		r.objectFormat = format.SHA256
+		r.objectIDSize = format.SHA256Size
+	}
+	r.scannerReader = newScannerReader(rs, nil, rbuf)
 	return r
 }
 
@@ -278,7 +304,9 @@ func (r *Scanner) Reset() error {
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	r.packhash.Reset()
+	if r.packhash != nil {
+		r.packhash.Reset()
+	}
 
 	r.objIndex = -1
 	r.version = 0
@@ -343,11 +371,14 @@ func (r *Scanner) WriteObject(oh *ObjectHeader, writer io.Writer) error {
 }
 
 func (r *Scanner) inflateContent(contentOffset int64, writer io.Writer, declaredSize int64) error {
-	bounded := &boundedWriter{w: writer, limit: declaredSize}
-	_, err := r.Seek(contentOffset, io.SeekStart)
-	if err != nil {
+	if _, err := r.Seek(contentOffset, io.SeekStart); err != nil {
 		return err
 	}
+	return r.inflateCurrent(writer, declaredSize)
+}
+
+func (r *Scanner) inflateCurrent(writer io.Writer, declaredSize int64) error {
+	bounded := &boundedWriter{w: writer, limit: declaredSize}
 
 	// See objectEntry for why zlib reads rbuf directly.
 	zr, err := gogitsync.GetZlibReader(r.scannerReader.rbuf)
@@ -366,6 +397,44 @@ func (r *Scanner) inflateContent(contentOffset int64, writer io.Writer, declared
 	// zlib read rbuf directly, so offset only catches up on a flush. A Scan
 	// that follows reads offset before it flushes.
 	return r.Flush()
+}
+
+// readDeltaTargetSize inflates only the leading LEB128 size headers of the
+// delta stream at the scanner's current position (immediately after the
+// object header) and returns the target object's uncompressed size without
+// inflating the rest of the delta or reading any base object.
+func (r *Scanner) readDeltaTargetSize(declaredSize int64) (int64, error) {
+	limit := min(declaredSize, int64(len(r.deltaHdr)))
+	if limit < minDeltaSize {
+		return 0, ErrInvalidDelta
+	}
+
+	zr, err := gogitsync.GetZlibReader(r.scannerReader.rbuf)
+	if err != nil {
+		return 0, fmt.Errorf("zlib reset error: %w", err)
+	}
+	defer gogitsync.PutZlibReader(zr)
+
+	hdr := r.deltaHdr[:limit]
+	if _, err := io.ReadFull(zr, hdr); err != nil {
+		return 0, err
+	}
+	if err := r.Flush(); err != nil {
+		return 0, err
+	}
+
+	_, rest, err := decodeDeltaSize(hdr)
+	if err != nil {
+		return 0, err
+	}
+	targetSz, _, err := decodeDeltaSize(rest)
+	if err != nil {
+		return 0, err
+	}
+	if targetSz > math.MaxInt {
+		return 0, ErrInvalidDelta
+	}
+	return int64(targetSz), nil
 }
 
 // scan goes through the next stateFn.
@@ -394,9 +463,9 @@ type stateFn func(*Scanner) (stateFn, error)
 // This is always the first state of a packfile and starts the chain
 // that handles the entire packfile header.
 func packHeaderSignature(r *Scanner) (stateFn, error) {
-	start := make([]byte, 4)
+	var start [4]byte
 	// Input too short to hold a signature falls through to ErrBadSignature.
-	_, err := io.ReadFull(r, start)
+	_, err := io.ReadFull(r, start[:])
 	if err == io.EOF {
 		return nil, ErrEmptyPackfile
 	}
@@ -404,7 +473,7 @@ func packHeaderSignature(r *Scanner) (stateFn, error) {
 		return nil, fmt.Errorf("read signature: %w", err)
 	}
 
-	if bytes.Equal(start, signature) {
+	if bytes.Equal(start[:], signature) {
 		return packVersion, nil
 	}
 
@@ -456,18 +525,17 @@ func packObjectsQty(r *Scanner) (stateFn, error) {
 // reader's current position: its type, size and, for a delta, its base. It
 // leaves the reader at the start of the entry's compressed content.
 func (r *Scanner) readObjectHeader(offset int64) (ObjectHeader, error) {
-	b := []byte{0}
-	_, err := r.Read(b)
+	b, err := r.ReadByte()
 	if err != nil {
 		return ObjectHeader{}, err
 	}
 
-	typ := packutil.ObjectType(b[0])
+	typ := packutil.ObjectType(b)
 	if !typ.Valid() {
-		return ObjectHeader{}, fmt.Errorf("%w: invalid object type: %v", ErrMalformedPackfile, b[0])
+		return ObjectHeader{}, fmt.Errorf("%w: invalid object type: %v", ErrMalformedPackfile, b)
 	}
 
-	size, err := packutil.VariableLengthSize(b[0], r)
+	size, err := packutil.VariableLengthSize(b, r)
 	if err != nil {
 		if errors.Is(err, packutil.ErrLengthOverflow) {
 			return ObjectHeader{}, fmt.Errorf("%w: %w", ErrMalformedPackfile, err)
@@ -509,17 +577,17 @@ func (r *Scanner) readObjectHeader(offset int64) (ObjectHeader, error) {
 		}
 	}
 
+	oh.ContentOffset = r.offset
 	return oh, nil
 }
 
 // objectHeaderAt reads the header of the object entry at offset without
-// reading its content, so the content is neither inflated nor hashed. The
-// header's Hash, ContentOffset and Crc32 are not set.
+// reading its content, so the content is neither inflated nor hashed. It
+// leaves the scanner positioned at oh.ContentOffset so an immediate
+// inflate can read directly from the buffered stream without re-seeking.
+// The header's Hash and Crc32 are not set.
 func (r *Scanner) objectHeaderAt(offset int64) (ObjectHeader, error) {
-	if err := r.SeekFromStart(offset); err != nil {
-		return ObjectHeader{}, err
-	}
-	if err := r.Flush(); err != nil {
+	if _, err := r.Seek(offset, io.SeekStart); err != nil {
 		return ObjectHeader{}, err
 	}
 	return r.readObjectHeader(offset)
@@ -543,14 +611,14 @@ func objectEntry(r *Scanner) (stateFn, error) {
 	if err := r.Flush(); err != nil {
 		return nil, err
 	}
-	r.crc.Reset()
+	if r.crc != nil {
+		r.crc.Reset()
+	}
 
 	oh, err := r.readObjectHeader(offset)
 	if err != nil {
 		return nil, err
 	}
-
-	oh.ContentOffset = r.offset
 
 	// zlib must read the *bufio.Reader itself, not scannerReader. flate
 	// decodes a *bufio.Reader without an interface call per byte, and
@@ -566,7 +634,11 @@ func objectEntry(r *Scanner) (stateFn, error) {
 
 	mw := io.Discard
 	if !oh.Type.IsDelta() {
-		r.hasher.Reset(oh.Type, oh.Size)
+		if r.hasher.Hash == nil {
+			r.hasher = plumbing.NewHasher(r.objectFormat, oh.Type, oh.Size)
+		} else {
+			r.hasher.Reset(oh.Type, oh.Size)
+		}
 		mw = r.hasher
 		if r.storage != nil {
 			w, err := r.storage.RawObjectWriter(oh.Type, oh.Size)
@@ -606,7 +678,9 @@ func objectEntry(r *Scanner) (stateFn, error) {
 		return nil, err
 	}
 
-	oh.Crc32 = r.crc.Sum32()
+	if r.crc != nil {
+		oh.Crc32 = r.crc.Sum32()
+	}
 	if !oh.Type.IsDelta() {
 		oh.Hash = r.hasher.Sum()
 	}
@@ -626,7 +700,10 @@ func packFooter(r *Scanner) (stateFn, error) {
 		return nil, err
 	}
 
-	actual := r.packhash.Sum(nil)
+	var actual []byte
+	if !r.noChecksums {
+		actual = r.packhash.Sum(nil)
+	}
 
 	var checksum plumbing.Hash
 	checksum.ResetBySize(r.objectIDSize)

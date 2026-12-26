@@ -46,6 +46,7 @@ type Packfile struct {
 
 	cache cache.Object
 	rbuf  *bufio.Reader
+	oh    *plumbing.ObjectHasher
 
 	id           plumbing.Hash
 	m            sync.Mutex
@@ -102,7 +103,7 @@ func (p *Packfile) Get(h plumbing.Hash) (plumbing.EncodedObject, error) {
 		return nil, fs.ErrClosed
 	}
 
-	return p.get(h)
+	return p.get(h, 0)
 }
 
 // GetByOffset retrieves the encoded object from the packfile at the given
@@ -122,7 +123,7 @@ func (p *Packfile) GetByOffset(offset int64) (plumbing.EncodedObject, error) {
 		return nil, fs.ErrClosed
 	}
 
-	return p.getByOffset(offset)
+	return p.getByOffset(offset, 0)
 }
 
 // ExternalBaseError is returned by [Packfile.GetTypeByOffset] when a delta
@@ -184,7 +185,10 @@ func (p *Packfile) GetTypeByOffset(offset int64) (plumbing.ObjectType, error) {
 }
 
 // GetSizeByOffset retrieves the size of the encoded object from the
-// packfile with the given offset.
+// packfile with the given offset. For non-delta objects the size is
+// read from the object header alone; for delta objects only the leading
+// target-size header of the delta stream is inflated, without resolving
+// any base objects.
 func (p *Packfile) GetSizeByOffset(offset int64) (size int64, err error) {
 	if p.closed.Load() {
 		return 0, fs.ErrClosed
@@ -192,13 +196,24 @@ func (p *Packfile) GetSizeByOffset(offset int64) (size int64, err error) {
 	if err := p.init(); err != nil {
 		return 0, err
 	}
+	p.m.Lock()
+	defer p.m.Unlock()
+	// Re-check after Lock: Close may have flipped closed and torn
+	// down the scanner between the early Load and the Lock.
+	if p.closed.Load() {
+		return 0, fs.ErrClosed
+	}
 
-	d, err := p.GetByOffset(offset)
+	oh, err := p.scanner.objectHeaderAt(offset)
 	if err != nil {
 		return 0, err
 	}
 
-	return d.Size(), nil
+	if !oh.Type.IsDelta() {
+		return oh.Size, nil
+	}
+
+	return p.scanner.readDeltaTargetSize(oh.Size)
 }
 
 // GetAll returns an iterator with all encoded objects in the packfile.
@@ -266,8 +281,8 @@ func (p *Packfile) ID() (plumbing.Hash, error) {
 	return p.id, nil
 }
 
-// get is not threat-safe, and should only be called within packfile.go.
-func (p *Packfile) get(h plumbing.Hash) (plumbing.EncodedObject, error) {
+// get is not thread-safe, and should only be called within packfile.go.
+func (p *Packfile) get(h plumbing.Hash, depth int) (plumbing.EncodedObject, error) {
 	if obj, ok := p.cache.Get(h); ok {
 		return obj, nil
 	}
@@ -277,31 +292,41 @@ func (p *Packfile) get(h plumbing.Hash) (plumbing.EncodedObject, error) {
 		return nil, err
 	}
 
-	oh, err := p.headerFromOffset(offset)
+	return p.getAt(h, offset, depth)
+}
+
+// getByOffset is not thread-safe, and should only be called within packfile.go.
+func (p *Packfile) getByOffset(offset int64, depth int) (plumbing.EncodedObject, error) {
+	h, err := p.FindHash(offset)
 	if err != nil {
 		return nil, err
 	}
 
-	return p.objectFromHeader(&oh)
+	return p.getAt(h, offset, depth)
 }
 
-// getByOffset is not threat-safe, and should only be called within packfile.go.
-func (p *Packfile) getByOffset(offset int64) (plumbing.EncodedObject, error) {
-	h, err := p.FindHash(offset)
-	if err != nil {
-		return nil, err
+// getAt retrieves the object at offset whose hash is already known to be h.
+// It reads only the object header, leaving non-delta FSObjects uninflated
+// until their Reader is called and positioning the scanner at ContentOffset
+// so in-memory and delta reads inflate directly without a second seek.
+func (p *Packfile) getAt(h plumbing.Hash, offset int64, depth int) (plumbing.EncodedObject, error) {
+	if depth > maxDeltaChainDepth {
+		return nil, fmt.Errorf("%w: delta chain depth exceeds %d", ErrMalformedPackfile, maxDeltaChainDepth)
 	}
 
 	if obj, ok := p.cache.Get(h); ok {
 		return obj, nil
 	}
 
-	oh, err := p.headerFromOffset(offset)
+	oh, err := p.scanner.objectHeaderAt(offset)
 	if err != nil {
 		return nil, err
 	}
+	if !oh.Type.IsDelta() {
+		oh.Hash = h
+	}
 
-	return p.objectFromHeader(&oh)
+	return p.objectFromHeader(&oh, depth)
 }
 
 func (p *Packfile) init() error {
@@ -327,12 +352,6 @@ func (p *Packfile) init() error {
 
 		p.rbuf = gogitsync.GetBufioReader(nil)
 
-		opts := []ScannerOption{WithBufioReader(p.rbuf), withoutChecksums()}
-
-		if p.objectIDSize == format.SHA256Size {
-			opts = append(opts, WithSHA256())
-		}
-
 		var scanSrc io.Reader
 		if p.handle != nil {
 			r, err := p.handle.OpenPackReader()
@@ -346,7 +365,7 @@ func (p *Packfile) init() error {
 			scanSrc = p.file
 		}
 
-		p.scanner = NewScanner(scanSrc, opts...)
+		p.scanner = newPackfileScanner(scanSrc, p.rbuf, p.objectIDSize)
 		// Validate packfile signature.
 		if !p.scanner.Scan() {
 			p.onceErr = p.scanner.Error()
@@ -417,22 +436,6 @@ func (p *Packfile) checkObjectCount() error {
 	return nil
 }
 
-func (p *Packfile) headerFromOffset(offset int64) (ObjectHeader, error) {
-	err := p.scanner.SeekFromStart(offset)
-	if err != nil {
-		return ObjectHeader{}, err
-	}
-
-	if !p.scanner.Scan() {
-		if err := p.scanner.Error(); err != nil {
-			return ObjectHeader{}, err
-		}
-		return ObjectHeader{}, plumbing.ErrObjectNotFound
-	}
-
-	return p.scanner.Data().Value().(ObjectHeader), nil
-}
-
 // Close the packfile and its resources. Subsequent calls to [Packfile.Get],
 // [Packfile.GetByOffset], and the other entry points return [fs.ErrClosed].
 // Close is idempotent.
@@ -463,7 +466,7 @@ func (p *Packfile) Close() error {
 	return closer.Close()
 }
 
-func (p *Packfile) objectFromHeader(oh *ObjectHeader) (plumbing.EncodedObject, error) {
+func (p *Packfile) objectFromHeader(oh *ObjectHeader, depth int) (plumbing.EncodedObject, error) {
 	if oh == nil {
 		return nil, plumbing.ErrObjectNotFound
 	}
@@ -501,16 +504,18 @@ func (p *Packfile) objectFromHeader(oh *ObjectHeader) (plumbing.EncodedObject, e
 		return fsObj, nil
 	}
 
-	return p.getMemoryObject(oh)
+	return p.getMemoryObject(oh, depth)
 }
 
-func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, error) {
-	of := format.SHA1
-	if p.objectIDSize == format.SHA256.Size() {
-		of = format.SHA256
+func (p *Packfile) getMemoryObject(oh *ObjectHeader, depth int) (plumbing.EncodedObject, error) {
+	if p.oh == nil {
+		of := format.SHA1
+		if p.objectIDSize == format.SHA256.Size() {
+			of = format.SHA256
+		}
+		p.oh = plumbing.FromObjectFormat(of)
 	}
-	h := plumbing.FromObjectFormat(of)
-	obj := plumbing.NewMemoryObject(h)
+	obj := plumbing.NewMemoryObject(p.oh)
 
 	obj.SetSize(oh.Size)
 	obj.SetType(oh.Type)
@@ -523,9 +528,21 @@ func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, er
 
 	switch oh.Type {
 	case plumbing.CommitObject, plumbing.TreeObject, plumbing.BlobObject, plumbing.TagObject:
-		err = p.scanner.inflateContent(oh.ContentOffset, w, oh.Size)
+		err = p.scanner.inflateCurrent(w, oh.Size)
 
 	case plumbing.REFDeltaObject, plumbing.OFSDeltaObject:
+		// Inflate the delta payload before resolving the parent, while
+		// p.scanner is still positioned at oh.ContentOffset, so we avoid
+		// seeking back and re-reading after parent resolution moves it.
+		deltaBuf := oh.content
+		if deltaBuf == nil {
+			deltaBuf = gogitsync.GetBytesBuffer()
+			defer gogitsync.PutBytesBuffer(deltaBuf)
+			if err = p.scanner.inflateCurrent(deltaBuf, oh.Size); err != nil {
+				return nil, fmt.Errorf("cannot inflate content: %w", err)
+			}
+		}
+
 		var parent plumbing.EncodedObject
 
 		switch oh.Type {
@@ -533,30 +550,18 @@ func (p *Packfile) getMemoryObject(oh *ObjectHeader) (plumbing.EncodedObject, er
 			var ok bool
 			parent, ok = p.cache.Get(oh.Reference)
 			if !ok {
-				parent, err = p.get(oh.Reference)
+				parent, err = p.get(oh.Reference, depth+1)
 			}
 		case plumbing.OFSDeltaObject:
-			parent, err = p.getByOffset(oh.OffsetReference)
+			parent, err = p.getByOffset(oh.OffsetReference, depth+1)
 		}
 
 		if err != nil {
 			return nil, fmt.Errorf("cannot find base object: %w", err)
 		}
 
-		// The scanner pre-populates oh.content for delta objects when
-		// running outside low-memory mode; only inflate when we don't
-		// already hold the bytes, otherwise this would append a
-		// duplicate copy of the delta payload.
-		if oh.content == nil {
-			oh.content = gogitsync.GetBytesBuffer()
-			err = p.scanner.inflateContent(oh.ContentOffset, oh.content, oh.Size)
-			if err != nil {
-				return nil, fmt.Errorf("cannot inflate content: %w", err)
-			}
-		}
-
 		obj.SetType(parent.Type())
-		err = ApplyDelta(obj, parent, oh.content)
+		err = ApplyDelta(obj, parent, deltaBuf)
 
 	default:
 		err = ErrInvalidObject.AddDetails("type %q", oh.Type)

@@ -82,7 +82,9 @@ func ApplyDelta(target, base plumbing.EncodedObject, delta *bytes.Buffer) (err e
 
 	target.SetSize(int64(dst.Len()))
 
-	_, err = ioutil.CopyBufferPool(w, dst)
+	if dst.Len() > 0 {
+		_, err = w.Write(dst.Bytes())
+	}
 	return err
 }
 

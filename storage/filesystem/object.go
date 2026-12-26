@@ -871,11 +871,30 @@ func (s *ObjectStorage) getFromPackfile(h plumbing.Hash, canBeDelta bool) (plumb
 	return s.getFromPackfileAt(pack, idx, h, offset, canBeDelta)
 }
 
+// offsetHintIndex wraps an idxfile.Index with one already-resolved
+// (hash, offset) pair so Packfile.GetByOffset can skip the reverse
+// .rev/.idx lookup for the object ObjectStorage just located.
+type offsetHintIndex struct {
+	idxfile.Index
+	hash   plumbing.Hash
+	offset int64
+}
+
+func (i offsetHintIndex) FindHash(o int64) (plumbing.Hash, error) {
+	if o == i.offset {
+		return i.hash, nil
+	}
+	return i.Index.FindHash(o)
+}
+
 // getFromPackfileAt fetches the object at a pre-located pack
 // position, skipping the membership probe. Used by callers that
 // already ran findObjectInPackfile (e.g. EncodedObject's pack-
 // membership-first fast path) so the lookup is not repeated.
 func (s *ObjectStorage) getFromPackfileAt(pack plumbing.Hash, idx idxfile.Index, h plumbing.Hash, offset int64, canBeDelta bool) (plumbing.EncodedObject, error) {
+	if !canBeDelta {
+		idx = offsetHintIndex{Index: idx, hash: h, offset: offset}
+	}
 	p, err := s.packfile(idx, pack)
 	if err != nil {
 		return nil, err
