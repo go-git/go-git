@@ -359,7 +359,7 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 	if trace.Performance.Enabled() {
 		start := time.Now()
 		defer func() {
-			trace.Performance.Printf("performance: %.9f s: git command: git reset_worktree", time.Since(start).Seconds())
+			trace.Performance.Printf("performance: %.9f s: reset_worktree", time.Since(start).Seconds())
 		}()
 	}
 
@@ -901,7 +901,7 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, 
 
 // resetWorktree updates the worktree to match idx, the index a merge reset
 // built, and then stores idx. files restricts the operation to the named
-// paths; nil means all paths.
+// paths; nil means all files.
 //
 // excludeIgnoredChanges is intentionally false here. The caller is
 // MergeReset, and files contains paths that buildResetIndex just changed
