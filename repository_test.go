@@ -4207,6 +4207,48 @@ func (s *RepositorySuite) TestRepackObjectsWithNoDelete() {
 	s.testRepackObjects(time.Unix(0, 1), 3)
 }
 
+func TestRepackObjectsKeepsMarkedPack(t *testing.T) {
+	t.Parallel()
+
+	fs, err := fixtures.ByTag("unpacked").One().DotGit(fixtures.WithMemFS())
+	require.NoError(t, err)
+	sto := filesystem.NewStorage(fs, cache.NewObjectLRUDefault())
+	r, err := Open(sto, fs)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, r.Close()) }()
+
+	packs, err := sto.ObjectPacks()
+	require.NoError(t, err)
+	require.Greater(t, len(packs), 1)
+	base := "objects/pack/pack-" + packs[0].String()
+	marker, err := fs.Create(base + ".keep")
+	require.NoError(t, err)
+	require.NoError(t, marker.Close())
+
+	require.NoError(t, r.RepackObjects(&RepackConfig{}))
+	for _, ext := range []string{".pack", ".idx", ".keep"} {
+		_, err := fs.Lstat(base + ext)
+		require.NoError(t, err)
+	}
+	remaining, err := sto.ObjectPacks()
+	require.NoError(t, err)
+	require.Len(t, remaining, 2)
+	require.Contains(t, remaining, packs[0])
+	for _, h := range packs[1:] {
+		require.NotContains(t, remaining, h)
+	}
+
+	require.NoError(t, fs.Remove(base+".keep"))
+	reopened, err := Open(filesystem.NewStorage(fs, cache.NewObjectLRUDefault()), fs)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reopened.Close()) }()
+	require.NoError(t, reopened.RepackObjects(&RepackConfig{}))
+	for _, ext := range []string{".pack", ".idx"} {
+		_, err := fs.Lstat(base + ext)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+}
+
 func (s *RepositorySuite) TestRepackObjectsKeepsPackWithoutIndex() {
 	if testing.Short() {
 		s.T().Skip("skipping test in short mode.")
