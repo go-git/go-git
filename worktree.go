@@ -359,7 +359,7 @@ func (w *Worktree) reset(opts *ResetOptions) error {
 	if trace.Performance.Enabled() {
 		start := time.Now()
 		defer func() {
-			trace.Performance.Printf("performance: %.9f s: reset_worktree", time.Since(start).Seconds())
+			trace.Performance.Printf("performance: %.9f s: git command: git reset_worktree", time.Since(start).Seconds())
 		}()
 	}
 
@@ -901,7 +901,7 @@ func (w *Worktree) resetWorktreeToTree(cfg *config.Config, toTree *object.Tree, 
 
 // resetWorktree updates the worktree to match idx, the index a merge reset
 // built, and then stores idx. files restricts the operation to the named
-// paths; nil means all files.
+// paths; nil means all paths.
 //
 // excludeIgnoredChanges is intentionally false here. The caller is
 // MergeReset, and files contains paths that buildResetIndex just changed
@@ -1102,7 +1102,7 @@ func (w *Worktree) checkoutChangeRegularFile(cfg *config.Config,
 
 		// to apply perm changes the file is deleted, billy doesn't implement
 		// chmod
-		if err := fs.Remove(name); err != nil {
+		if err := removeBlockingEntry(fs, name); err != nil {
 			return err
 		}
 
@@ -1165,12 +1165,112 @@ func (w *Worktree) clearBlockingSymlinks(fs *worktreeFilesystem, name string) er
 	return nil
 }
 
+// clearBlockingEntries removes whatever stands in the way of writing the
+// tracked entry name so the checkout writes it instead of failing. It mirrors
+// upstream Git's forced checkout:
+//
+//   - a symlink in a leading component or at name itself is unlinked
+//     (clearBlockingSymlinks), so OpenFile/Symlink/MkdirAll do not follow it
+//     out of the worktree.
+//   - a non-directory on a leading component is unlinked, the way
+//     create_directories() removes a file blocking a directory. Otherwise
+//     OpenFile fails with ENOTDIR when a tracked file was replaced in the
+//     worktree by a file at one of its parent directories.
+//   - a directory at name itself is removed, contents included, the way
+//     checkout_entry() calls remove_subtree() under --force. Otherwise a
+//     tracked file replaced in the worktree by a directory fails with
+//     EISDIR.
+//
+// A missing path is left alone: the checkout creates it.
+func (w *Worktree) clearBlockingEntries(fs *worktreeFilesystem, name string) error {
+	if err := w.clearBlockingSymlinks(fs, name); err != nil {
+		return err
+	}
+
+	var dirs []string
+	for dir := filepath.Dir(name); dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+		dirs = append(dirs, dir)
+	}
+	// Leading components, shallowest-first: removing the shallowest blocker
+	// makes every component below it missing.
+	for _, dir := range slices.Backward(dirs) {
+		fi, err := fs.Lstat(dir)
+		if err != nil {
+			continue
+		}
+		if fi.IsDir() {
+			continue
+		}
+		if err := fs.Remove(dir); err != nil {
+			return err
+		}
+	}
+
+	fi, err := fs.Lstat(name)
+	if err != nil || !fi.IsDir() {
+		return nil
+	}
+
+	return removeDirTree(fs, name)
+}
+
+// removeBlockingEntry removes an existing entry at name before rewriting it.
+// A directory is removed with everything below it; any other entry is unlinked.
+func removeBlockingEntry(fs billy.Filesystem, name string) error {
+	fi, err := fs.Lstat(name)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.IsDir() {
+		return removeDirTree(fs, name)
+	}
+	return fs.Remove(name)
+}
+
+// removeDirTree removes the directory name and everything below it. It never
+// follows symlinks: a symlink to a directory is unlinked, not traversed, so
+// the removal cannot escape the worktree through a link planted in the
+// directory.
+func removeDirTree(fs billy.Filesystem, name string) error {
+	entries, err := fs.ReadDir(name)
+	if err != nil {
+		return err
+	}
+
+	for _, e := range entries {
+		child := fs.Join(name, e.Name())
+		info, err := e.Info()
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
+			if err := removeDirTree(fs, child); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := fs.Remove(child); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	return fs.Remove(name)
+}
+
 func (w *Worktree) checkoutFile(cfg *config.Config, fs *worktreeFilesystem, f *object.File) (fi os.FileInfo, err error) {
 	// checkoutFile is the materialisation boundary for tracked entries.
-	// Remove any blocking symlink first so the subsequent OpenFile or
-	// Symlink call writes the entry itself instead of following a planted
-	// final-component link in the underlying filesystem.
-	if err := w.clearBlockingSymlinks(fs, f.Name); err != nil {
+	// Clear any blocking entry first so the subsequent OpenFile or
+	// Symlink call writes the entry itself: symlinks are not followed, a
+	// file blocking a leading directory is unlinked and a directory standing
+	// where the tracked file belongs is removed, as upstream Git's forced
+	// checkout does.
+	if err := w.clearBlockingEntries(fs, f.Name); err != nil {
 		return nil, err
 	}
 
