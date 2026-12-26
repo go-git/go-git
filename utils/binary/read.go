@@ -91,11 +91,16 @@ func ReadUntilFromBufioReader(r *bufio.Reader, delim byte) ([]byte, error) {
 //	while (ofs >>= 7)
 //	    dheader[--pos] = 128 | (--ofs & 127);
 func ReadVariableWidthInt(r io.Reader) (int64, error) {
-	var c byte
-	if err := Read(r, &c); err != nil {
+	if br, ok := r.(io.ByteReader); ok {
+		return readVariableWidthIntByteReader(br)
+	}
+
+	var buf [1]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
 		return 0, err
 	}
 
+	c := buf[0]
 	v := int64(c & maskLength)
 	for c&maskContinue > 0 {
 		// Reject input that, after the v++ and shift below, would
@@ -107,7 +112,32 @@ func ReadVariableWidthInt(r io.Reader) (int64, error) {
 		}
 
 		v++
-		if err := Read(r, &c); err != nil {
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return 0, err
+		}
+
+		c = buf[0]
+		v = (v << lengthBits) + int64(c&maskLength)
+	}
+
+	return v, nil
+}
+
+func readVariableWidthIntByteReader(br io.ByteReader) (int64, error) {
+	c, err := br.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+
+	v := int64(c & maskLength)
+	for c&maskContinue > 0 {
+		if v >= (math.MaxInt64-int64(maskLength))>>lengthBits {
+			return 0, ErrIntegerOverflow
+		}
+
+		v++
+		c, err = br.ReadByte()
+		if err != nil {
 			return 0, err
 		}
 
@@ -123,34 +153,34 @@ const (
 	lengthBits   = uint8(7)   // subsequent bytes has 7 bits to store the length
 )
 
-// ReadUint64 reads 8 bytes and returns them as a BigEndian uint32
+// ReadUint64 reads 8 bytes and returns them as a BigEndian uint64
 func ReadUint64(r io.Reader) (uint64, error) {
-	var v uint64
-	if err := binary.Read(r, binary.BigEndian, &v); err != nil {
+	var buf [8]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
 		return 0, err
 	}
 
-	return v, nil
+	return binary.BigEndian.Uint64(buf[:]), nil
 }
 
 // ReadUint32 reads 4 bytes and returns them as a BigEndian uint32
 func ReadUint32(r io.Reader) (uint32, error) {
-	var v uint32
-	if err := binary.Read(r, binary.BigEndian, &v); err != nil {
+	var buf [4]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
 		return 0, err
 	}
 
-	return v, nil
+	return binary.BigEndian.Uint32(buf[:]), nil
 }
 
 // ReadUint16 reads 2 bytes and returns them as a BigEndian uint16
 func ReadUint16(r io.Reader) (uint16, error) {
-	var v uint16
-	if err := binary.Read(r, binary.BigEndian, &v); err != nil {
+	var buf [2]byte
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
 		return 0, err
 	}
 
-	return v, nil
+	return binary.BigEndian.Uint16(buf[:]), nil
 }
 
 const sniffLen = 8000
