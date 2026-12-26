@@ -4207,6 +4207,20 @@ func (s *RepositorySuite) TestRepackObjectsWithNoDelete() {
 	s.testRepackObjects(time.Unix(0, 1), 3)
 }
 
+func TestRepackObjectsTwice(t *testing.T) {
+	t.Parallel()
+
+	fs, err := fixtures.ByTag("unpacked").One().DotGit(fixtures.WithMemFS())
+	require.NoError(t, err)
+	sto := filesystem.NewStorage(fs, cache.NewObjectLRUDefault())
+	r, err := Open(sto, fs)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, r.Close()) }()
+
+	require.NoError(t, r.RepackObjects(&RepackConfig{}))
+	require.NoError(t, r.RepackObjects(&RepackConfig{}))
+}
+
 func (s *RepositorySuite) TestRepackObjectsKeepsPackWithoutIndex() {
 	if testing.Short() {
 		s.T().Skip("skipping test in short mode.")
