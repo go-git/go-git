@@ -59,6 +59,7 @@ const (
 	tmpPackedRefsPrefix = "._packed-refs"
 	packedRefsHeader    = "# pack-refs with: "
 
+	keepExt    = ".keep"
 	packPrefix = "pack-"
 	packExt    = ".pack"
 	idxExt     = ".idx"
@@ -1043,8 +1044,9 @@ func (a packHandleAdapter) PackHash() (plumbing.Hash, error) {
 }
 
 // DeleteOldObjectPackAndIndex removes the pack-<hash> copy of a pack and its
-// index if older than t. Copies under other names, such as the loose-<hash>
-// packs of `git maintenance run --task=loose-objects`, are left in place, and
+// index if older than t and unprotected by a .keep file. Copies under
+// other names, such as the loose-<hash> packs of
+// `git maintenance run --task=loose-objects`, are left in place, and
 // while they are, pack-<hash> files that are missing are not an error: those
 // packs hold objects that only the index or a reflog reach, which a repack
 // that walks only the refs does not copy into the pack that replaces them.
@@ -1066,6 +1068,13 @@ func (d *DotGit) DeleteOldObjectPackAndIndex(hash plumbing.Hash, t time.Time) er
 	}
 
 	base := packPrefix + hash.String()
+	_, err := d.fs.Lstat(d.packFilePath(base, keepExt))
+	if err == nil {
+		return errors.Join(errs...)
+	}
+	if !os.IsNotExist(err) {
+		return errors.Join(append(errs, err)...)
+	}
 	_, listed, err := d.scanPacks()
 	if err != nil {
 		errs = append(errs, err)
