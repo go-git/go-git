@@ -203,6 +203,8 @@ func (s *ObjectStorage) encodedObjectSizeFromUnpacked(h plumbing.Hash) (
 
 		return 0, err
 	}
+	// The objfile.Reader closes only its zlib stream, not the file.
+	defer ioutil.CheckClose(f, &err)
 
 	r, err := objfile.NewReader(f)
 	if err != nil {
