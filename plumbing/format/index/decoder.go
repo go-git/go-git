@@ -440,10 +440,6 @@ func (d *treeExtensionDecoder) Decode(t *Tree) error {
 			return err
 		}
 
-		if e == nil {
-			continue
-		}
-
 		t.Entries = append(t.Entries, *e)
 	}
 }
@@ -481,11 +477,17 @@ func (d *treeExtensionDecoder) readEntry() (*TreeEntry, error) {
 
 	e.Trees = subtrees
 
+	if subtrees < 0 {
+		return nil, fmt.Errorf("%w: cache-tree entry %q has %d subtrees", ErrMalformedIndexFile, e.Path, subtrees)
+	}
+
 	// A negative entry count marks the entry as invalidated. Such an entry
 	// carries no object name, so the next one follows the newline directly.
+	// It is kept, with its negative count and no hash: its subtrees follow
+	// it and may still be valid, and only the full list says where they are.
 	if i < 0 {
 		trace.Internal.Printf("index: tree extension entry %q invalidated (entry count %d)", e.Path, i)
-		return nil, nil
+		return e, nil
 	}
 
 	e.Hash.ResetBySize(d.h.Size())
