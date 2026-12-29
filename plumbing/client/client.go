@@ -56,6 +56,24 @@ type options struct {
 	file file.Options
 
 	schemes map[string]transport.Transport
+
+	// creds records the HTTP credential sources in the order their
+	// options were supplied, so that New can compose them (latest
+	// first, as documented) and so that BindHTTPAuthToOrigin can
+	// rebind only the WithHTTPAuth sources. httpAuthOrigin, when set
+	// by BindHTTPAuthToOrigin, is the origin a WithHTTPAuth credential
+	// is bound to for the whole operation.
+	creds          []credSource
+	httpAuthOrigin *url.URL
+}
+
+// credSource is one HTTP credential source. auth is true for a source
+// added by WithHTTPAuth; authorizer is set only then, so the source
+// can be rebuilt for a bound origin with transport/http.ForOrigin.
+type credSource struct {
+	fn         xhttp.CredentialsFunc
+	auth       bool
+	authorizer xhttp.Authorizer
 }
 
 func (o *options) ensureTLS() *tls.Config {
@@ -78,11 +96,52 @@ func WithSSHAuth(a SSHAuth) Option {
 // The latest source is tried first, matching option precedence elsewhere in
 // this package. Errors stop the chain; only a decline tries an earlier source.
 func (o *options) addCredentials(fn xhttp.CredentialsFunc) {
+	o.creds = append(o.creds, credSource{fn: fn})
+	o.chainIn(fn)
+}
+
+// addAuthCredentials records a WithHTTPAuth source together with its
+// authorizer, so BindHTTPAuthToOrigin can rebind it.
+func (o *options) addAuthCredentials(a HTTPAuth) {
+	fn := xhttp.ForRepositoryOrigin(a.Authorizer)
+	o.creds = append(o.creds, credSource{
+		fn:         fn,
+		auth:       true,
+		authorizer: a.Authorizer,
+	})
+	o.chainIn(fn)
+}
+
+// chainIn composes fn into the transport credential chain immediately,
+// latest source first, matching option precedence elsewhere in this
+// package.
+func (o *options) chainIn(fn xhttp.CredentialsFunc) {
 	if o.http.Credentials == nil {
 		o.http.Credentials = fn
 		return
 	}
 	o.http.Credentials = xhttp.Chain(fn, o.http.Credentials)
+}
+
+// composeCredentials rebuilds the transport credential chain from the
+// recorded sources for a bound origin: WithHTTPAuth sources are
+// rebuilt with transport/http.ForOrigin for the origin
+// BindHTTPAuthToOrigin supplied; WithHTTPCredentials sources are used
+// exactly as supplied. Latest source first, as in chainIn.
+func (o *options) composeCredentials() {
+	if len(o.creds) == 0 || o.httpAuthOrigin == nil {
+		return
+	}
+	fns := make([]xhttp.CredentialsFunc, 0, len(o.creds))
+	for i := len(o.creds) - 1; i >= 0; i-- {
+		c := o.creds[i]
+		if c.auth {
+			fns = append(fns, xhttp.ForOrigin(o.httpAuthOrigin, c.authorizer))
+			continue
+		}
+		fns = append(fns, c.fn)
+	}
+	o.http.Credentials = xhttp.Chain(fns...)
 }
 
 // WithHTTPAuth sets HTTP authentication. The auth type's Authorizer method is
@@ -101,7 +160,7 @@ func WithHTTPAuth(a HTTPAuth) Option {
 		if a == nil {
 			return
 		}
-		o.addCredentials(xhttp.ForRepositoryOrigin(a.Authorizer))
+		o.addAuthCredentials(a)
 	}
 }
 
@@ -252,7 +311,33 @@ func New(opts ...Option) *Client {
 	for _, opt := range opts {
 		opt(&o)
 	}
+	o.composeCredentials()
 	return &Client{opts: o}
+}
+
+// BindHTTPAuthToOrigin binds any WithHTTPAuth credential in the option
+// list to the origin of rawURL for the rest of the operation, instead
+// of to the origin of whatever repository a later handshake happens to
+// be for. Submodule fetches made with these options therefore decline
+// the credential when the submodule URL points at another origin, while
+// same-origin submodules keep working. WithHTTPCredentials sources are
+// not affected: a caller who supplied one has taken responsibility for
+// its own origin decisions.
+//
+// The first binding in an option list wins, so an operation that
+// recurses into nested submodules stays bound to the operation initial
+// origin. An unparsable or hostless rawURL binds nothing.
+func BindHTTPAuthToOrigin(rawURL string) Option {
+	return func(o *options) {
+		if o.httpAuthOrigin != nil {
+			return
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Host == "" {
+			return
+		}
+		o.httpAuthOrigin = u
+	}
 }
 
 // Handshake resolves the transport for the request URL scheme and performs
