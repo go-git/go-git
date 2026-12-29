@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/pathutil"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/client"
 	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/transport"
 )
@@ -289,6 +290,22 @@ func (s *Submodule) update(ctx context.Context, o *SubmoduleUpdateOptions, force
 		}
 
 		hash = e.Hash
+	}
+
+	// Bind any WithHTTPAuth credential in the caller's options to the
+	// superproject origin before fetching the submodule: the submodule
+	// URL comes from the repository being cloned or pulled, so without
+	// this binding the credential would be supplied to whatever origin
+	// that URL names. Same-origin submodules keep the credential;
+	// explicit WithHTTPCredentials sources are unaffected. The first
+	// binding wins, so nested recursion stays bound to the initial
+	// origin of the whole operation.
+	if base, err := defaultRemote(s.w.r); err == nil && len(base.URLs) > 0 {
+		bound := &SubmoduleUpdateOptions{}
+		*bound = *o
+		bound.ClientOptions = append(append([]client.Option{}, o.ClientOptions...),
+			client.BindHTTPAuthToOrigin(base.URLs[0]))
+		o = bound
 	}
 
 	r, err := s.Repository()
