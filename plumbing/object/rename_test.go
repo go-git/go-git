@@ -5,10 +5,14 @@ import (
 	"strings"
 	"testing"
 
+	fixtures "github.com/go-git/go-git-fixtures/v6"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	"github.com/go-git/go-git/v6/storage/filesystem"
 	"github.com/go-git/go-git/v6/storage/memory"
 )
 
@@ -158,6 +162,45 @@ func (s *RenameSuite) TestContentRename_OnePair() {
 
 	result := detectRenames(s, changes, nil, 1)
 	assertRename(s, changes[1], changes[0], result[0])
+}
+
+func (s *RenameSuite) TestContentRenameReusesDestinationIndex() {
+	dst := makeAdd(s, makeFile(s, pathA, filemode.Regular, "a\nb\nc\nd\n"))
+	store := newCountingStorer(dst.To.Tree.s)
+	dst.To.Tree.s = store
+	unrelated := makeDelete(s, makeFile(s, pathB, filemode.Regular, "a\nb\nx\ny\n"))
+	match := makeDelete(s, makeFile(s, pathH, filemode.Regular, "a\nb\nc\nx\n"))
+	other := makeDelete(s, makeFile(s, pathQ, filemode.Regular, "x\ny\nz\nw\n"))
+
+	result, err := DetectRenames(Changes{unrelated, match, other, dst}, nil)
+	s.Require().NoError(err)
+	s.Require().Len(result, 3)
+	s.Equal(unrelated, result[0])
+	assertRename(s, match, dst, result[1])
+	s.Equal(other, result[2])
+	s.Equal(1, store.calls[dst.To.TreeEntry.Hash])
+}
+
+func BenchmarkTreeDiffRenames(b *testing.B) {
+	fixture := fixtures.ByURL("https://github.com/src-d/go-git.git").One()
+	fs, err := fixture.DotGit()
+	require.NoError(b, err)
+	store := filesystem.NewStorage(fs, cache.NewObjectLRUDefault())
+	defer func() { _ = store.Close() }()
+
+	// From v3.1.1 to the fixture's HEAD, the seekable storage package
+	// moved to filesystem with both exact and edited renames.
+	from, err := GetTree(store, plumbing.NewHash("417ad7de6f446f4b4bfad21986c35c8d19233afb"))
+	require.NoError(b, err)
+	to, err := GetTree(store, plumbing.NewHash("e9645a880919adcd3a4958917b8ca6f6a23e08cf"))
+	require.NoError(b, err)
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := from.Diff(to); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func (s *RenameSuite) TestContentRename_OneRenameTwoUnrelatedFiles() {
