@@ -11,6 +11,7 @@ import (
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/reference"
 	"github.com/go-git/go-git/v6/internal/repository"
+	internal "github.com/go-git/go-git/v6/internal/transport"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/client"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
@@ -146,7 +147,7 @@ func (r *Remote) PushContext(ctx context.Context, o *PushOptions) (err error) {
 	}
 
 	req.Command = transport.ReceivePackService
-	sess, err := cl.Handshake(ctx, req)
+	sess, err := cl.Handshake(r.packContext(ctx, req), req)
 	if err != nil {
 		return err
 	}
@@ -517,8 +518,7 @@ func (r *Remote) fetch(ctx context.Context, o *FetchOptions) (sto storer.Referen
 	}
 
 	req.Command = transport.UploadPackService
-	req.Protocol = r.transportProtocol()
-	sess, err := cl.Handshake(ctx, req)
+	sess, err := cl.Handshake(r.packContext(ctx, req), req)
 	if err != nil {
 		return nil, err
 	}
@@ -752,19 +752,35 @@ func newClient(rawURL string, opts []client.Option) (*client.Client, *transport.
 	return cl, &transport.Request{URL: u}, nil
 }
 
-// transportProtocol returns the wire protocol version configured for this
-// remote's repository (the protocol.version setting), defaulting to
-// config.DefaultProtocolVersion. It is used for ref discovery and fetch;
-// push always uses v0/v1, since protocol v2 has no push.
+// packContext configures a fetch or push from one repository snapshot.
+// List and archive share newClient but do not inherit these headers.
+func (r *Remote) packContext(ctx context.Context, req *transport.Request) context.Context {
+	isHTTP := req.URL.Scheme == "http" || req.URL.Scheme == "https"
+	if !isHTTP && req.Command == transport.ReceivePackService {
+		return ctx
+	}
+	cfg := r.transportConfig()
+	if req.Command == transport.UploadPackService {
+		req.Protocol = cfg.Protocol.Version
+	}
+	if !isHTTP {
+		return ctx
+	}
+	return internal.WithHTTPExtraHeaders(ctx, cfg.HTTPExtraHeaders(req.URL))
+}
+
+func (r *Remote) transportConfig() *config.Config {
+	if r.s != nil {
+		if cfg, err := r.s.Config(); err == nil && cfg != nil {
+			return cfg
+		}
+	}
+	return config.NewConfig()
+}
+
+// transportProtocol returns the wire protocol version used by ref discovery.
 func (r *Remote) transportProtocol() protocol.Version {
-	if r.s == nil {
-		return config.DefaultProtocolVersion
-	}
-	cfg, err := r.s.Config()
-	if err != nil || cfg == nil {
-		return config.DefaultProtocolVersion
-	}
-	return cfg.Protocol.Version
+	return r.transportConfig().Protocol.Version
 }
 
 // recordPromisor marks this remote as a promisor remote and stores the filter

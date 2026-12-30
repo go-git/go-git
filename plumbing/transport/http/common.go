@@ -661,7 +661,7 @@ func redactClientError(err error) error {
 func doRequest(client *http.Client, req *http.Request) (*http.Response, error) {
 	traceHTTP := trace.HTTP.Enabled()
 	if traceHTTP {
-		trace.HTTP.Printf("requesting %s %s %v", req.Method, redactedURL(req.URL), filterHeaders(req.Header))
+		trace.HTTP.Printf("requesting %s %s %v", req.Method, redactedURL(req.URL), filteredRequestHeaders(req))
 	}
 
 	res, err := client.Do(req)
