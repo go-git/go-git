@@ -16,6 +16,7 @@ type contextKey int
 const (
 	initialRequestKey contextKey = iota
 	redirectRecordKey
+	originalHeadersKey
 )
 
 // originOf returns u's origin as a fresh URL carrying scheme and host only. It
@@ -338,7 +339,7 @@ func stripCredentials(req *http.Request, via []*http.Request) {
 	// Recorded on every path that strips, including the defensive one: a record
 	// that could disagree with the strip is the divergence it exists to remove.
 	redirectRecordFrom(req).note(origin, req.URL)
-	req.Header = filterHeaders(req.Header)
+	req.Header = filteredRequestHeaders(req)
 	if req.URL != nil {
 		req.URL.User = nil
 	}

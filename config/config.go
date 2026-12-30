@@ -220,6 +220,10 @@ type Config struct {
 	// preserve the parsed information from the original format, to avoid
 	// dropping unsupported fields.
 	Raw *format.Config
+
+	// httpHeaders keeps the interleaving of extraHeader entries from
+	// different URL scopes, which Raw groups by subsection.
+	httpHeaders []httpHeader
 }
 
 type user struct {
@@ -256,6 +260,7 @@ func Merge(src ...*Config) Config {
 		}
 
 		merge(&final, c)
+		final.httpHeaders = append(final.httpHeaders, c.orderedHeaders()...)
 	}
 
 	return final
@@ -512,6 +517,9 @@ func (c *Config) Unmarshal(b []byte) error {
 		return err
 	}
 
+	if err := c.unmarshalHTTPHeaders(b); err != nil {
+		return err
+	}
 	c.unmarshalCore()
 	c.unmarshalExtensions()
 	c.unmarshalIndex()
@@ -753,6 +761,9 @@ func (c *Config) unmarshalUploadArchive() {
 func (c *Config) Marshal() ([]byte, error) {
 	if c.Raw == nil {
 		c.Raw = format.New()
+		for _, h := range c.httpHeaders {
+			c.Raw.AddOption("http", h.scope, "extraHeader", h.value)
+		}
 	}
 
 	c.marshalCore()
@@ -772,7 +783,7 @@ func (c *Config) Marshal() ([]byte, error) {
 	c.marshalUploadArchive()
 
 	buf := bytes.NewBuffer(nil)
-	if err := format.NewEncoder(buf).Encode(c.Raw); err != nil {
+	if err := format.NewEncoder(buf).Encode(c.rawWithOrderedHeaders()); err != nil {
 		return nil, err
 	}
 

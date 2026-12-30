@@ -71,12 +71,17 @@ type sessionBase struct {
 	baseURL    *url.URL
 	service    string
 	authorizer Authorizer
+	extra      extraHeaders
 	dropped    *redirectRecord
 }
 
 // Handshake implements transport.Transport. GETs /info/refs to discover
 // refs. Only the smart HTTP protocol is supported.
 func (t *Transport) Handshake(ctx context.Context, req *transport.Request) (transport.Session, error) {
+	extra, err := parseExtraHeaders(internal.HTTPExtraHeaders(ctx))
+	if err != nil {
+		return nil, err
+	}
 	service := req.Command
 	// The caller's URL with its path in the spelling the requests will carry;
 	// everything downstream compares against this base. See effectiveBase.
@@ -118,13 +123,13 @@ func (t *Transport) Handshake(ctx context.Context, req *transport.Request) (tran
 	authorizer := combine(basicAuth(baseURL.User), configured)
 	// Recorded before the request goes out, and read back only on an
 	// authentication failure. See redirectRecord.held.
-	rec.holdsCredential(authorizer != nil)
+	rec.holdsCredential(authorizer != nil || len(extra["Authorization"]) > 0)
 	if err := applyAuth(httpReq, authorizer); err != nil {
 		return nil, fmt.Errorf("http transport: authorize: %w", err)
 	}
 
 	client := t.resolveClient()
-	resp, err := doRequest(client, httpReq)
+	resp, err := doRequest(client, extra.apply(httpReq))
 
 	// Retry once at the origin a redirect reached, if it challenged. See
 	// reauthenticate.
@@ -217,11 +222,15 @@ func (t *Transport) Handshake(ctx context.Context, req *transport.Request) (tran
 		dropped = nil
 	}
 
+	if rec.crossed() {
+		extra = nil
+	}
 	base := sessionBase{
 		client:     client,
 		baseURL:    sessURL,
 		service:    req.Command,
 		authorizer: authorizer,
+		extra:      extra,
 		dropped:    dropped,
 	}
 	return finishHandshake(resp, base, d)
@@ -614,7 +623,7 @@ func (r *httpRequester) doPost() error {
 	if err := applyAuth(httpReq, r.session.authorizer); err != nil {
 		return err
 	}
-	r.resp, err = doRequest(r.session.client, httpReq)
+	r.resp, err = doRequest(r.session.client, r.session.extra.apply(httpReq))
 	if err != nil {
 		if r.resp != nil {
 			_ = r.resp.Body.Close()
