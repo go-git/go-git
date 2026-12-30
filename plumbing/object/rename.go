@@ -391,16 +391,23 @@ type similarityPair struct {
 	score int
 }
 
-const maxMatrixSize = 10000
+const (
+	maxMatrixSize = 10000
+	// Limit cached destination tables to 8 MiB per matrix. Each keyCountPair
+	// is a uint64. An index that does not fit is recomputed when needed.
+	maxCachedHashPairs = 1 << 20
+)
 
 func buildSimilarityMatrix(srcs, dsts []*Change, renameScore int) (similarityMatrix, error) {
 	// Allocate for the worst-case scenario where every pair has a score
 	// that we need to consider. We might not need that many.
 	matrixSize := min(len(srcs)*len(dsts), maxMatrixSize)
 	matrix := make(similarityMatrix, 0, matrixSize)
-	srcSizes := make([]int64, len(srcs))
 	dstSizes := make([]int64, len(dsts))
-	dstTooLarge := make(map[int]bool)
+
+	// A destination's sorted index is read-only across source rows.
+	remainingPairs := maxCachedHashPairs
+	dstIndexes := make(map[int]*similarityIndex)
 
 	// Consider each pair of files, if the score is above the minimum
 	// threshold we need to record that scoring in the matrix so we can
@@ -417,6 +424,7 @@ outerLoop:
 		// not be needed later. They will be initialized inside the inner
 		// loop if and only if they're needed and reused in subsequent passes.
 		var from *File
+		var srcSize int64
 		var s *similarityIndex
 		var err error
 		for dstIdx, dst := range dsts {
@@ -424,19 +432,13 @@ outerLoop:
 				continue
 			}
 
-			if dstTooLarge[dstIdx] {
-				continue
-			}
-
 			var to *File
-			srcSize := srcSizes[srcIdx]
 			if srcSize == 0 {
 				from, _, err = src.Files()
 				if err != nil {
 					return nil, err
 				}
 				srcSize = from.Size + 1
-				srcSizes[srcIdx] = srcSize
 			}
 
 			dstSize := dstSizes[dstIdx]
@@ -469,20 +471,23 @@ outerLoop:
 				}
 			}
 
-			if to == nil {
-				_, to, err = dst.Files()
+			di := dstIndexes[dstIdx]
+			if di == nil {
+				if to == nil {
+					_, to, err = dst.Files()
+					if err != nil {
+						return nil, err
+					}
+				}
+
+				di, err = fileSimilarityIndex(to)
 				if err != nil {
 					return nil, err
 				}
-			}
-
-			di, err := fileSimilarityIndex(to)
-			if err != nil {
-				if errors.Is(err, errIndexFull) {
-					dstTooLarge[dstIdx] = true
+				if srcIdx+1 < len(srcs) && cap(di.hashes) <= remainingPairs {
+					dstIndexes[dstIdx] = di
+					remainingPairs -= cap(di.hashes)
 				}
-
-				return nil, err
 			}
 
 			contentScore := s.score(di, 10000)
