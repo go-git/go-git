@@ -225,3 +225,55 @@ func TestGitTransport_Archive(t *testing.T) {
 	}
 	assert.Greater(t, len(names), 0)
 }
+
+func TestGitTransport_HandshakeCancel(t *testing.T) {
+	t.Parallel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	requestRead := make(chan struct{})
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = conn.Read(make([]byte, 1024))
+		close(requestRead)
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	tr := NewTransport(Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errc := make(chan error, 1)
+	go func() {
+		_, err := tr.Handshake(ctx, &transport.Request{
+			URL: &url.URL{
+				Scheme: "git",
+				Host:   ln.Addr().String(),
+				Path:   "/repo.git",
+			},
+			Command: transport.UploadPackService,
+		})
+		errc <- err
+	}()
+
+	select {
+	case <-requestRead:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not receive the git request")
+	}
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errc:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Handshake did not return after context cancellation")
+	}
+}
