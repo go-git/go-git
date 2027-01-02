@@ -286,3 +286,90 @@ func TestStreamSessionFetchMatchesErrNoChangeWithStderr(t *testing.T) {
 	require.ErrorAs(t, err, &remoteErr)
 	assert.Equal(t, "warning: permanently added the host key", remoteErr.Reason)
 }
+
+func TestNewStreamSessionContextCancelDuringHandshake(t *testing.T) {
+	t.Parallel()
+
+	clientR, serverW := io.Pipe()
+	t.Cleanup(func() {
+		_ = serverW.Close()
+		_ = clientR.Close()
+	})
+
+	var closes atomic.Int32
+	conn := &testConn{
+		r: clientR,
+		w: ioutil.WriteNopCloser(io.Discard),
+		close: func() error {
+			closes.Add(1)
+			return clientR.Close()
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errc := make(chan error, 1)
+	go func() {
+		_, err := NewStreamSessionContext(ctx, conn, UploadPackService)
+		errc <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errc:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("handshake did not return after context cancellation")
+	}
+	assert.GreaterOrEqual(t, closes.Load(), int32(1), "connection should be closed")
+}
+
+func TestNewStreamSessionContextAlreadyCanceled(t *testing.T) {
+	t.Parallel()
+
+	clientR, serverW := io.Pipe()
+	t.Cleanup(func() {
+		_ = serverW.Close()
+		_ = clientR.Close()
+	})
+
+	var closes atomic.Int32
+	conn := &testConn{
+		r: clientR,
+		w: ioutil.WriteNopCloser(io.Discard),
+		close: func() error {
+			closes.Add(1)
+			return clientR.Close()
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := NewStreamSessionContext(ctx, conn, UploadPackService)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.GreaterOrEqual(t, closes.Load(), int32(1), "connection should be closed")
+}
+
+func TestNewStreamSessionContextSuccessKeepsConnectionOpen(t *testing.T) {
+	t.Parallel()
+	st := basicV2Storage(t)
+
+	var adv bytes.Buffer
+	require.NoError(t, AdvertiseCapabilities(context.Background(), st, &adv, UploadPackService))
+
+	var closes atomic.Int32
+	conn := &testConn{
+		r:     &adv,
+		w:     ioutil.WriteNopCloser(io.Discard),
+		close: func() error { closes.Add(1); return nil },
+	}
+
+	s, err := NewStreamSessionContext(context.Background(), conn, UploadPackService)
+	require.NoError(t, err)
+	require.Equal(t, protocol.V2, s.version)
+	assert.Zero(t, closes.Load(), "successful handshake should not close the connection")
+}

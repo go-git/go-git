@@ -37,6 +37,32 @@ type StreamSession struct {
 // and advertised refs from the stream. For upload-archive, it skips
 // that — the archive protocol has no ref advertisement.
 func NewStreamSession(conn Conn, service string) (*StreamSession, error) {
+	return newStreamSession(conn, service)
+}
+
+// NewStreamSessionContext is like NewStreamSession, but closes conn and
+// returns ctx.Err() if ctx is done before the handshake completes.
+func NewStreamSessionContext(ctx context.Context, conn Conn, service string) (*StreamSession, error) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	s, err := newStreamSession(conn, service)
+	stopped := stop()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	if !stopped {
+		return nil, ctx.Err()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = conn.Close()
+		return nil, ctxErr
+	}
+	return s, nil
+}
+
+func newStreamSession(conn Conn, service string) (*StreamSession, error) {
 	r := bufio.NewReader(conn.Reader())
 	w := conn.Writer()
 

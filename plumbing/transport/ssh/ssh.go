@@ -64,7 +64,7 @@ func (t *Transport) Connect(ctx context.Context, req *transport.Request) (transp
 	return conn, nil
 }
 
-func (t *Transport) connect(ctx context.Context, req *transport.Request) (*sshConn, error) {
+func (t *Transport) connect(ctx context.Context, req *transport.Request) (conn *sshConn, err error) {
 	config, agentConn, err := t.resolveConfig(ctx, req)
 	if err != nil {
 		return nil, err
@@ -102,6 +102,17 @@ func (t *Transport) connect(ctx context.Context, req *transport.Request) (*sshCo
 		return nil, err
 	}
 
+	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer func() {
+		if !stop() {
+			_ = client.Close()
+			conn = nil
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
+		}
+	}()
+
 	session, err := client.NewSession()
 	if err != nil {
 		_ = client.Close()
@@ -134,7 +145,7 @@ func (t *Transport) connect(ctx context.Context, req *transport.Request) (*sshCo
 		return nil, err
 	}
 
-	conn := &sshConn{
+	c := &sshConn{
 		stdout:  stdoutPipe,
 		stdin:   stdinPipe,
 		session: session,
@@ -144,7 +155,7 @@ func (t *Transport) connect(ctx context.Context, req *transport.Request) (*sshCo
 	go func() {
 		var buf bytes.Buffer
 		_, _ = ioutil.CopyBufferPool(&buf, stderrPipe)
-		conn.stderrBuf.Store(&buf)
+		c.stderrBuf.Store(&buf)
 	}()
 
 	cmd := buildCommand(req)
@@ -154,7 +165,7 @@ func (t *Transport) connect(ctx context.Context, req *transport.Request) (*sshCo
 		return nil, err
 	}
 
-	return conn, nil
+	return c, nil
 }
 
 // resolveConfig returns the SSH client config for req. When it falls back to
@@ -216,9 +227,19 @@ func (t *Transport) dial(ctx context.Context, network, addr string, config *goss
 		return nil, err
 	}
 
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	c, chans, reqs, err := gossh.NewClientConn(conn, addr, config)
+	stopped := stop()
 	if err != nil {
+		_ = conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
+	}
+	if !stopped {
+		_ = conn.Close()
+		return nil, ctx.Err()
 	}
 	return gossh.NewClient(c, chans, reqs), nil
 }
