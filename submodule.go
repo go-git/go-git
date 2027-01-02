@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v6/config"
 	"github.com/go-git/go-git/v6/internal/pathutil"
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/index"
 	"github.com/go-git/go-git/v6/plumbing/transport"
 )
@@ -328,13 +329,53 @@ func (s *Submodule) doRecursiveUpdate(ctx context.Context, r *Repository, o *Sub
 
 func (s *Submodule) fetchAndCheckout(
 	ctx context.Context, r *Repository, o *SubmoduleUpdateOptions, hash plumbing.Hash,
-) error {
+) (retErr error) {
+	cfg, err := r.Config()
+	if err != nil {
+		return err
+	}
+
 	if !o.NoFetch {
-		err := r.FetchContext(ctx, &FetchOptions{ClientOptions: o.ClientOptions, Depth: o.Depth})
+		// Temporarily mark HEAD as .invalid on an unborn submodule with no
+		// configured object format so transport negotiation can adopt sha256
+		// from the remote (see plumbing/transport/negotiate.go).
+		var prevHead *plumbing.Reference
+		if cfg.Extensions.ObjectFormat == formatcfg.UnsetObjectFormat {
+			ref, err := r.Reference(plumbing.HEAD, false)
+			if err != nil && !errors.Is(err, plumbing.ErrReferenceNotFound) {
+				return err
+			}
+			if err == nil && ref.Type() == plumbing.SymbolicReference && ref.Target() != plumbing.Invalid {
+				_, targetErr := r.Reference(ref.Target(), true)
+				if targetErr != nil && !errors.Is(targetErr, plumbing.ErrReferenceNotFound) {
+					return targetErr
+				}
+				if errors.Is(targetErr, plumbing.ErrReferenceNotFound) {
+					if err := r.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, plumbing.Invalid)); err != nil {
+						return err
+					}
+					prevHead = ref
+					defer func() {
+						if retErr != nil {
+							_ = r.Storer.SetReference(prevHead)
+						}
+					}()
+				}
+			}
+		}
+
+		err = r.FetchContext(ctx, &FetchOptions{ClientOptions: o.ClientOptions, Depth: o.Depth})
 		if err != nil && !errors.Is(err, NoErrAlreadyUpToDate) {
 			return err
 		}
+
+		cfg, err = r.Config()
+		if err != nil {
+			return err
+		}
 	}
+
+	hash = normalizeSubmoduleHash(hash, cfg.Extensions.ObjectFormat)
 
 	w, err := r.Worktree()
 	if err != nil {
@@ -366,6 +407,28 @@ func (s *Submodule) fetchAndCheckout(
 
 	head := plumbing.NewHashReference(plumbing.HEAD, hash)
 	return r.Storer.SetReference(head)
+}
+
+// normalizeSubmoduleHash trims trailing zero-padding when a SHA-256
+// superproject stores a SHA-1 gitlink commit ID for a SHA-1 submodule.
+// Non-zero-padded SHA-256 hashes are returned unchanged so object lookup
+// fails with ErrObjectNotFound instead of silently truncating them.
+func normalizeSubmoduleHash(hash plumbing.Hash, submoduleFormat formatcfg.ObjectFormat) plumbing.Hash {
+	if hash.Format() != formatcfg.SHA256 || submoduleFormat == formatcfg.SHA256 {
+		return hash
+	}
+
+	raw := hash.Bytes()
+	var zeroPadding [formatcfg.SHA256Size - formatcfg.SHA1Size]byte
+	if !bytes.Equal(raw[formatcfg.SHA1Size:], zeroPadding[:]) {
+		return hash
+	}
+
+	if trimmed, ok := plumbing.FromBytes(raw[:formatcfg.SHA1Size]); ok {
+		return trimmed
+	}
+
+	return hash
 }
 
 // Submodules list of several submodules from the same repository.
@@ -466,7 +529,15 @@ type SubmoduleStatus struct {
 
 // IsClean is the HEAD of the submodule is equals to the expected commit
 func (s *SubmoduleStatus) IsClean() bool {
-	return s.Current == s.Expected
+	if s.Current == s.Expected {
+		return true
+	}
+
+	if s.Expected.Format() == formatcfg.SHA256 && s.Current.Format() == formatcfg.SHA1 {
+		return s.Current == normalizeSubmoduleHash(s.Expected, formatcfg.SHA1)
+	}
+
+	return false
 }
 
 // String is equivalent to `git submodule status <submodule>`
