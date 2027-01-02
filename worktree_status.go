@@ -234,7 +234,7 @@ func (w *Worktree) getSubmodulesStatus(cfg *config.Config) (map[string]plumbing.
 	}
 
 	for _, s := range status {
-		if s.Current.IsZero() {
+		if s.Current.IsZero() || s.IsClean() {
 			o[s.Path] = s.Expected
 			continue
 		}
